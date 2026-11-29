@@ -1387,20 +1387,36 @@ static GdkPixbuf *shm_fetch_pixbuf(const char *stored) {
         return NULL;
     }
 
+
     int shmid = (int)rep.target_id;
+
     long fsize = rep.timestamp;
+
     if (shmid < 0 || fsize <= 0 || fsize > MAX_FILE_SIZE) {
+
         if (shmid >= 0) {
+
             shmctl(shmid, IPC_RMID, NULL);
+
         }
+
         return NULL;
+
+    }
+
+
+
+    struct shmid_ds ds;
+
+    if (shmctl(shmid, IPC_STAT, &ds) < 0 || (size_t)fsize > ds.shm_segsz) {
+
+        shmctl(shmid, IPC_RMID, NULL);
+
+        return NULL;
+
     }
 
     void *ptr = shmat(shmid, NULL, SHM_RDONLY);
-    if (ptr == (void *)-1) {
-        shmctl(shmid, IPC_RMID, NULL);
-        return NULL;
-    }
 
     GdkPixbufLoader *loader = gdk_pixbuf_loader_new();
     gboolean ok = gdk_pixbuf_loader_write(loader, (const guchar *)ptr, (gsize)fsize, NULL);

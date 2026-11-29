@@ -141,6 +141,9 @@ void server_config_defaults(struct server_config *cfg) {
     cfg->auth_lock_sec = 30;
     snprintf(cfg->file_transport, sizeof(cfg->file_transport), "shm");
     snprintf(cfg->data_socket_path, sizeof(cfg->data_socket_path), "/run/deepspeak/data.sock");
+
+    cfg->allow_debug_users = 0;
+    cfg->seed_demo_users = 0;
 }
 
 int server_config_load(const char *path, struct server_config *cfg) {
@@ -207,12 +210,15 @@ int server_config_load(const char *path, struct server_config *cfg) {
             }
         } else if (strcmp(key, "data_socket_path") == 0) {
             snprintf(cfg->data_socket_path, sizeof(cfg->data_socket_path), "%.*s", CFG_PATH_MAX - 1, val);
+        } else if (strcmp(key, "allow_debug_users") == 0) {
+            parse_int_clamped(val, 0, 1, &cfg->allow_debug_users);
+        } else if (strcmp(key, "seed_demo_users") == 0) {
+            parse_int_clamped(val, 0, 1, &cfg->seed_demo_users);
         }
     }
-
     fclose(fp);
     return 0;
-}
+}   
 
 void server_config_load_auto(struct server_config *cfg) {
     if (cfg == NULL) {

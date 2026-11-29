@@ -26,6 +26,9 @@ struct server_config {
     int auth_lock_sec;
     char file_transport[16];
     char data_socket_path[CFG_PATH_MAX];
+
+    int allow_debug_users;
+    int seed_demo_users;
 };
 
 struct client_config {

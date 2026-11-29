@@ -27,7 +27,8 @@ struct db_room_meta {
     char pinned_text[MAX_TEXT];
 };
 
-int db_init(const char *path);
+
+int db_init(const char *path, int seed_demo);
 void db_close(void);
 
 int db_is_debug_name(const char *username);

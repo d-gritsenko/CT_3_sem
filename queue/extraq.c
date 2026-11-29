@@ -326,6 +326,25 @@ static void remove_room_member_at(struct room_info *r, int pos) {
     r->member_count--;
 }
 
+
+static void remove_client_from_all_rooms(struct room_info *rooms, long client_id) {
+    if (rooms == NULL || client_id <= 0) {
+        return;
+    }
+    for (int i = 0; i < MAX_ROOMS; i++) {
+        if (!rooms[i].used) {
+            continue;
+        }
+        int pos = find_room_member_pos(&rooms[i], client_id);
+        if (pos >= 0) {
+            remove_room_member_at(&rooms[i], pos);
+            if (rooms[i].member_count == 0) {
+                rooms[i].used = 0;
+            }
+        }
+    }
+}
+
 static int alloc_client_slot(struct client_entry *clients) {
     int free_idx = -1;
     int oldest_offline = -1;
@@ -664,7 +683,10 @@ static void save_backlog(const struct pending_msg *pending) {
     FILE *fp = fopen(tmp_path, "wb");
     if (fp == NULL) {
         return;
+
     }
+
+    chmod(tmp_path, 0600);
 
     struct backlog_header hdr;
     hdr.magic = BACKLOG_MAGIC;
@@ -788,7 +810,8 @@ static int deliver_pending(int msqid, struct pending_msg *pending, const char *n
             chat.timestamp = (long)pending[i].created_at;
             snprintf(chat.sender_name, sizeof(chat.sender_name), "%.*s", MAX_NAME - 1, pending[i].from);
             snprintf(chat.text, sizeof(chat.text), "%.*s", MAX_TEXT - 1, pending[i].text);
-            if (msgsnd(msqid, &chat, MSG_SIZE, 0) == 0) {
+
+            if (send_msg_retry(msqid, &chat) == 0) {
                 pending[i].used = 0;
                 delivered++;
             }
@@ -813,7 +836,8 @@ static int send_reply(int msqid, long reply_type, long target_id, const char *te
     if (text != NULL) {
         snprintf(rep.text, sizeof(rep.text), "%.*s", MAX_TEXT - 1, text);
     }
-    return msgsnd(msqid, &rep, MSG_SIZE, 0);
+
+    return send_msg_retry(msqid, &rep);
 }
 
 static int send_reply_id(int msqid, long reply_type, long target_id, long msg_id, const char *text) {
@@ -826,7 +850,8 @@ static int send_reply_id(int msqid, long reply_type, long target_id, long msg_id
     if (text != NULL) {
         snprintf(rep.text, sizeof(rep.text), "%.*s", MAX_TEXT - 1, text);
     }
-    return msgsnd(msqid, &rep, MSG_SIZE, 0);
+
+    return send_msg_retry(msqid, &rep);
 }
 
 
@@ -843,13 +868,18 @@ static int send_auth_reply(int msqid, long reply_type, long target_id, long is_d
     if (text != NULL) {
         snprintf(rep.text, sizeof(rep.text), "%.*s", MAX_TEXT - 1, text);
     }
-    return msgsnd(msqid, &rep, MSG_SIZE, 0);
+
+    return send_msg_retry(msqid, &rep);
 }
 
 static int run_arbiter(int msqid) {
 
-    if (db_init(g_cfg.db_path) != 0) {
 
+
+    if (db_init(g_cfg.db_path, g_cfg.seed_demo_users) != 0) {
+
+
+        msgctl(msqid, IPC_RMID, NULL);
         fprintf(stderr, CLR_RED "! Failed to initialize SQLite database (%s)\n" CLR_RESET, g_cfg.db_path);
         return 1;
     }
@@ -893,6 +923,8 @@ static int run_arbiter(int msqid) {
                 }
                 drain_type(msqid, clients[i].reply_type);
 
+
+                remove_client_from_all_rooms(rooms, clients[i].id);
                 clients[i].session_token = 0;
                 clients[i].active = 0;
             }
@@ -973,10 +1005,11 @@ static int run_arbiter(int msqid) {
 
             } else if (auth_is_locked(auth_limits, msg.name, lock_err, sizeof(lock_err))) {
                 send_auth_reply(msqid, msg.reply_type, -1, 0, 0, 0, lock_err);
+
             } else if (db_is_debug_name(msg.name)) {
-                if (!db_check_debug_pass(msg.text)) {
-
-
+                if (!g_cfg.allow_debug_users) {
+                    send_auth_reply(msqid, msg.reply_type, -1, 0, 0, 0, "debug accounts disabled");
+                } else if (!db_check_debug_pass(msg.text)) {
                     auth_record_fail(auth_limits, msg.name);
                     send_auth_reply(msqid, msg.reply_type, -1, 0, 0, 0, "wrong debug password");
                 } else {
@@ -1066,7 +1099,15 @@ static int run_arbiter(int msqid) {
                 } else {
 
 
+
                 long db_id = db_save_dm(clients[cidx].name, msg.name, msg.text, msg_ts);
+
+                if (db_id < 0) {
+                    if (msg.reply_type > 0) {
+                        send_reply(msqid, msg.reply_type, -1, "db write failed");
+                    }
+                    continue;
+                }
                 long eff_id = (db_id > 0) ? db_id : msg.msg_id;
 
                 int tidx = find_client_by_name(clients, msg.name);
@@ -1116,10 +1157,16 @@ static int run_arbiter(int msqid) {
                 struct db_msg_record recs[MAX_HISTORY_LOAD];
 
                 if (msg.name[0] == '#') {
+
                     const char *rname = msg.name + 1;
-                    int cnt = db_load_room_history(rname, clients[cidx].name, recs, MAX_ROOM_HISTORY_LOAD);
-                    send_history_records(msqid, clients[cidx].id, clients[cidx].name, recs, cnt);
+                    int ridx = find_room_by_name(rooms, rname);
+                    if (ridx >= 0 && find_room_member_pos(&rooms[ridx], msg.sender_id) >= 0) {
+                        int cnt = db_load_room_history(rname, clients[cidx].name, recs, MAX_ROOM_HISTORY_LOAD);
+                        send_history_records(msqid, clients[cidx].id, clients[cidx].name, recs, cnt);
+                    }
+
                 } else if (msg.name[0] != '\0') {
+
                     int cnt = db_load_dm_history(clients[cidx].name, msg.name, recs, MAX_HISTORY_LOAD);
                     send_history_records(msqid, clients[cidx].id, clients[cidx].name, recs, cnt);
                 } else {
@@ -1160,7 +1207,12 @@ static int run_arbiter(int msqid) {
                 send_reply(msqid, msg.reply_type, -1, "invalid peer");
             } else {
                 clients[cidx].last_seen = time(NULL);
-                db_delete_dm_for_user(clients[cidx].name, msg.name);
+
+                if (db_delete_dm_for_user(clients[cidx].name, msg.name) != 0) {
+
+                    send_reply(msqid, msg.reply_type, -1, "db delete failed");
+                    continue;
+                }
                 send_reply(msqid, msg.reply_type, 1, "deleted");
                 char ts[16];
                 get_timestamp(ts, sizeof(ts));
@@ -1210,7 +1262,12 @@ static int run_arbiter(int msqid) {
                     remaining = rooms[ridx].used ? rooms[ridx].member_count : 0;
 
                 }
-                db_delete_room_for_user(clients[cidx].name, msg.name, remaining);
+
+                if (db_delete_room_for_user(clients[cidx].name, msg.name, remaining) != 0) {
+
+                    send_reply(msqid, msg.reply_type, -1, "db delete failed");
+                    continue;
+                }
                 send_reply(msqid, msg.reply_type, 1, "deleted");
                 char ts[16];
                 get_timestamp(ts, sizeof(ts));
@@ -1293,7 +1350,8 @@ static int run_arbiter(int msqid) {
                             ack.mtype = clients[tidx].id;
                             ack.cmd = CMD_ACK;
                             ack.msg_id = 0;
-                            snprintf(ack.sender_name, sizeof(ack.sender_name), "%.*s", MAX_NAME - 1, clients[cidx].name);
+
+                    snprintf(ack.sender_name, sizeof(ack.sender_name), "%.*s", MAX_NAME - 1, clients[cidx].name);
                             msgsnd(msqid, &ack, MSG_SIZE, IPC_NOWAIT);
                         }
                     }
@@ -1597,7 +1655,9 @@ static int run_arbiter(int msqid) {
                     continue;
                 }
 
-                mkdir(g_cfg.uploads_dir, 0755);
+
+                mkdir(g_cfg.uploads_dir, 0700);
+                chmod(g_cfg.uploads_dir, 0700);
                 char orig_clean[64];
                 char safe_suf[32];
                 sanitize_filename(msg.text, orig_clean, sizeof(orig_clean));
@@ -1631,7 +1691,16 @@ static int run_arbiter(int msqid) {
 
                 if (is_room) {
 
+
                     long db_id = db_save_room_msg(rooms[ridx].name, clients[cidx].name, marker, msg_ts);
+
+                    if (db_id < 0) {
+                        unlink(disk_path);
+                        if (msg.reply_type > 0) {
+                            send_reply(msqid, msg.reply_type, -1, "db write failed");
+                        }
+                        continue;
+                    }
                     long eff_id = (db_id > 0) ? db_id : msg.msg_id;
                     int cnt = broadcast_to_room(msqid, clients, &rooms[ridx],
                                                 msg.sender_id, clients[cidx].name, eff_id, msg_ts, marker);
@@ -1640,7 +1709,16 @@ static int run_arbiter(int msqid) {
                     }
                 } else {
 
+
                     long db_id = db_save_dm(clients[cidx].name, target, marker, msg_ts);
+
+                    if (db_id < 0) {
+                        unlink(disk_path);
+                        if (msg.reply_type > 0) {
+                            send_reply(msqid, msg.reply_type, -1, "db write failed");
+                        }
+                        continue;
+                    }
                     long eff_id = (db_id > 0) ? db_id : msg.msg_id;
                     int tidx = find_client_by_name(clients, target);
                     if (tidx >= 0 && clients[tidx].active) {
@@ -1701,7 +1779,8 @@ static int run_arbiter(int msqid) {
                     rep.target_id = shmid;
                     rep.timestamp = fsize;
                     snprintf(rep.text, sizeof(rep.text), "ok");
-                    if (msgsnd(msqid, &rep, MSG_SIZE, 0) < 0) {
+
+                    if (send_msg_retry(msqid, &rep) < 0) {
                         shmctl(shmid, IPC_RMID, NULL);
                     }
                 }
@@ -1729,22 +1808,15 @@ static int run_arbiter(int msqid) {
 
             }
 
+
         } else if (msg.cmd == CMD_WHO) {
-
-            if (msg.sender_id > 0) {
-
-                int cidx = find_authed_client(clients, msg.sender_id, msg.session_token, msg.cmd);
-
-                if (cidx >= 0) {
-
-                    clients[cidx].last_seen = time(NULL);
-
-                }
-
+            int cidx = find_authed_client(clients, msg.sender_id, msg.session_token, msg.cmd);
+            if (cidx < 0) {
+                send_reply(msqid, msg.reply_type, -1, "not logged in");
+                continue;
             }
-
+            clients[cidx].last_seen = time(NULL);
             char list[MAX_TEXT];
-
             size_t pos = 0;
 
             long count = 0;
@@ -1822,7 +1894,12 @@ static int run_arbiter(int msqid) {
                 } else {
 
                     int already = (find_room_member_pos(&rooms[ridx], msg.sender_id) >= 0);
-                    if (!already && rooms[ridx].member_count < MAX_CLIENTS) {
+
+                    if (!already && rooms[ridx].member_count >= MAX_CLIENTS) {
+                        send_reply(msqid, msg.reply_type, -1, "room is full");
+                        continue;
+                    }
+                    if (!already) {
                         rooms[ridx].members[rooms[ridx].member_count++] = msg.sender_id;
                         if (!clients[cidx].is_debug) {
                             db_room_add_member(rooms[ridx].name, clients[cidx].name);
@@ -1895,7 +1972,13 @@ static int run_arbiter(int msqid) {
                         send_reply(msqid, msg.reply_type, -1, ferr);
                     } else {
                     time_t msg_ts = time(NULL);
+
                     long db_id = db_save_room_msg(rooms[ridx].name, clients[cidx].name, msg.text, msg_ts);
+
+                    if (db_id < 0) {
+                        send_reply(msqid, msg.reply_type, -1, "db write failed");
+                        continue;
+                    }
                     long eff_id = (db_id > 0) ? db_id : msg.msg_id;
                     int cnt = broadcast_to_room(msqid, clients, &rooms[ridx],
                                                 msg.sender_id, clients[cidx].name, eff_id, msg_ts, msg.text);
@@ -1959,7 +2042,8 @@ static int run_arbiter(int msqid) {
                     rep.target_id = mcnt;
                     snprintf(rep.sender_name, sizeof(rep.sender_name), "%.*s", MAX_NAME - 1, rooms[ridx].owner);
                     copy_utf8_safe(rep.text, sizeof(rep.text), mlist);
-                    msgsnd(msqid, &rep, MSG_SIZE, 0);
+
+                    send_msg_retry(msqid, &rep);
                 }
             }
         } else if (msg.cmd == CMD_ROOM_KICK) {
@@ -2098,12 +2182,14 @@ static int run_arbiter(int msqid) {
                 msg.sender_name[MAX_NAME - 1] = '\0';
                 msg.name[MAX_NAME - 1] = '\0';
                 msg.text[MAX_TEXT - 1] = '\0';
-                store_pending(pending, msg.msg_id, msg.sender_name, msg.name, msg.text);
+
+                store_pending(pending, msg.msg_id, clients[cidx].name, msg.name, msg.text);
                 save_backlog(pending);
                 char ts[16];
                 get_timestamp(ts, sizeof(ts));
                 printf(CLR_DIM "[%s] " CLR_RESET CLR_YELLOW "~ stored offline: %s -> %s (#%ld)\n" CLR_RESET,
-                       ts, msg.sender_name, msg.name, msg.msg_id);
+
+                       ts, clients[cidx].name, msg.name, msg.msg_id);
                 fflush(stdout);
             }
 
@@ -2125,13 +2211,15 @@ static int run_arbiter(int msqid) {
                     ack.mtype = sender_target;
                     ack.cmd = CMD_ACK;
                     ack.msg_id = msg.msg_id;
-                    snprintf(ack.sender_name, sizeof(ack.sender_name), "%.*s", MAX_NAME - 1, msg.sender_name);
+
+                    snprintf(ack.sender_name, sizeof(ack.sender_name), "%.*s", MAX_NAME - 1, clients[cidx].name);
                     msgsnd(msqid, &ack, MSG_SIZE, IPC_NOWAIT);
                 }
                 char ts[16];
                 get_timestamp(ts, sizeof(ts));
                 printf(CLR_DIM "[%s] " CLR_RESET CLR_BLUE "✓ ack: %s -> %s (#%ld)\n" CLR_RESET,
-                       ts, msg.sender_name, msg.name, msg.msg_id);
+
+                       ts, clients[cidx].name, msg.name, msg.msg_id);
                 fflush(stdout);
             }
 
@@ -2147,6 +2235,8 @@ static int run_arbiter(int msqid) {
                     save_backlog(pending);
                 }
                 drain_type(msqid, clients[cidx].reply_type);
+
+                remove_client_from_all_rooms(rooms, clients[cidx].id);
                 clients[cidx].session_token = 0;
                 clients[cidx].active = 0;
             }
@@ -3200,11 +3290,29 @@ static int run_client(int msqid) {
             pthread_mutex_unlock(&g_mtx);
 
             unsigned char peer_pk[E2E_PK_BYTES];
+
             if (e2e_ok &&
-                cli_fetch_peer_pk(msqid, cur_id, cur_tok, g_reply_type, target_name, peer_pk) &&
-                e2e_encrypt_dm(text, peer_pk, my_sk, chat.text, sizeof(chat.text)) == 0) {
+
+                cli_fetch_peer_pk(msqid, cur_id, cur_tok, g_reply_type, target_name, peer_pk)) {
+
+                if (e2e_encrypt_dm(text, peer_pk, my_sk, chat.text, sizeof(chat.text)) != 0) {
+
+                    e2e_zero(my_sk, sizeof(my_sk));
+
+                    pthread_mutex_lock(&g_io_mtx);
+
+                    printf(CLR_RED "! Message too long for encryption (max ~719 bytes)\n" CLR_RESET);
+
+                    pthread_mutex_unlock(&g_io_mtx);
+
+                    print_prompt();
+
+                    continue;
+                }
                 e2e_zero(my_sk, sizeof(my_sk));
+
             } else {
+
                 e2e_zero(my_sk, sizeof(my_sk));
                 copy_utf8_safe(chat.text, sizeof(chat.text), text);
             }
@@ -3394,7 +3502,8 @@ static int daemonize_and_run(key_t key) {
         _exit(0);
     }
 
-    umask(0027);
+
+    umask(0077);
 
 
     int lock_fd = open(g_cfg.lock_path, O_CREAT | O_RDWR, 0644);

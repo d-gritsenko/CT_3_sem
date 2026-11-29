@@ -5,6 +5,9 @@
 
 #include <fcntl.h>
 #include <sqlite3.h>
+
+#include <sodium.h>
+#include <sys/stat.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,28 +31,6 @@ static uint64_t mix64(uint64_t x) {
     return x;
 }
 
-static void generate_salt_hex(char out_hex[33]) {
-    unsigned char raw[16];
-    int fd = open("/dev/urandom", O_RDONLY);
-    ssize_t got = 0;
-    if (fd >= 0) {
-        got = read(fd, raw, sizeof(raw));
-        close(fd);
-    }
-    if (got != (ssize_t)sizeof(raw)) {
-        uint64_t seed = (uint64_t)time(NULL) ^ ((uint64_t)getpid() << 16);
-        for (size_t i = 0; i < sizeof(raw); i++) {
-            seed = mix64(seed + i);
-            raw[i] = (unsigned char)(seed & 0xffU);
-        }
-    }
-    static const char hex[] = "0123456789abcdef";
-    for (size_t i = 0; i < sizeof(raw); i++) {
-        out_hex[i * 2] = hex[(raw[i] >> 4) & 0x0f];
-        out_hex[i * 2 + 1] = hex[raw[i] & 0x0f];
-    }
-    out_hex[32] = '\0';
-}
 
 static void hash_password(const char *salt, const char *password, char out_hex[65]) {
     uint64_t s[4] = {
@@ -132,7 +113,8 @@ static void seed_default_users_if_empty(void) {
     }
 }
 
-int db_init(const char *path) {
+
+int db_init(const char *path, int seed_demo) {
     if (sqlite3_open(path, &g_db) != SQLITE_OK) {
         fprintf(stderr, "sqlite3_open(%s) failed: %s\n",
                 path, g_db != NULL ? sqlite3_errmsg(g_db) : "out of memory");
@@ -142,6 +124,9 @@ int db_init(const char *path) {
         }
         return -1;
     }
+
+    chmod(path, 0600);
+    sqlite3_exec(g_db, "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;", NULL, NULL, NULL);
 
     const char *sql =
         "CREATE TABLE IF NOT EXISTS users ("
@@ -225,7 +210,10 @@ int db_init(const char *path) {
 
     sqlite3_exec(g_db, "ALTER TABLE users ADD COLUMN pubkey TEXT NOT NULL DEFAULT '';", NULL, NULL, NULL);
 
-    seed_default_users_if_empty();
+
+    if (seed_demo) {
+        seed_default_users_if_empty();
+    }
     return 0;
 }
 
@@ -258,28 +246,33 @@ int db_register_user(const char *username, const char *password, char *err_buf, 
         return -1;
     }
 
-    char salt[33];
-    char hash[65];
-    generate_salt_hex(salt);
-    hash_password(salt, password, hash);
+
+    char argon_hash[crypto_pwhash_STRBYTES];
+    if (crypto_pwhash_str(argon_hash, password, strlen(password),
+                          crypto_pwhash_OPSLIMIT_INTERACTIVE,
+                          crypto_pwhash_MEMLIMIT_INTERACTIVE) != 0) {
+        snprintf(err_buf, err_size, "hashing failed");
+        return -1;
+    }
 
     const char *sql =
         "INSERT INTO users (username, salt, pass_hash, theme_id, created_at) "
-        "VALUES (?1, ?2, ?3, 0, ?4);";
+        "VALUES (?1, '', ?2, 0, ?3);";
 
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        sodium_memzero(argon_hash, sizeof(argon_hash));
         snprintf(err_buf, err_size, "db error");
         return -1;
     }
 
     sqlite3_bind_text(stmt, 1, username, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 2, salt, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 3, hash, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(stmt, 4, (sqlite3_int64)time(NULL));
+    sqlite3_bind_text(stmt, 2, argon_hash, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 3, (sqlite3_int64)time(NULL));
 
     int rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
+    sodium_memzero(argon_hash, sizeof(argon_hash));
 
     if (rc == SQLITE_CONSTRAINT || rc == SQLITE_CONSTRAINT_UNIQUE) {
         snprintf(err_buf, err_size, "username already registered");
@@ -325,14 +318,43 @@ int db_verify_user(const char *username, const char *password, int *out_theme_id
     const char *stored_hash = (const char *)sqlite3_column_text(stmt, 1);
     int theme_id = sqlite3_column_int(stmt, 2);
 
-    char calc_hash[65];
-    hash_password(salt != NULL ? salt : "", password, calc_hash);
-    int ok = (stored_hash != NULL) && const_time_eq(calc_hash, stored_hash);
+
+    int ok = 0;
+    int need_upgrade = 0;
+    if (stored_hash != NULL && strncmp(stored_hash, "$argon2id$", 10) == 0) {
+        ok = (crypto_pwhash_str_verify(stored_hash, password, strlen(password)) == 0);
+    } else if (stored_hash != NULL) {
+        char calc_hash[65];
+        hash_password(salt != NULL ? salt : "", password, calc_hash);
+        ok = const_time_eq(calc_hash, stored_hash);
+        sodium_memzero(calc_hash, sizeof(calc_hash));
+        if (ok) {
+            need_upgrade = 1;
+        }
+    }
     sqlite3_finalize(stmt);
 
     if (!ok) {
         snprintf(err_buf, err_size, "wrong password");
         return -1;
+    }
+
+    if (need_upgrade) {
+        char new_hash[crypto_pwhash_STRBYTES];
+        if (crypto_pwhash_str(new_hash, password, strlen(password),
+                              crypto_pwhash_OPSLIMIT_INTERACTIVE,
+                              crypto_pwhash_MEMLIMIT_INTERACTIVE) == 0) {
+            sqlite3_stmt *ustmt = NULL;
+            if (sqlite3_prepare_v2(g_db, "UPDATE users SET salt = '', pass_hash = ?1 WHERE username = ?2;",
+                                   -1, &ustmt, NULL) == SQLITE_OK) {
+                sqlite3_bind_text(ustmt, 1, new_hash, -1, SQLITE_TRANSIENT);
+
+                sqlite3_bind_text(ustmt, 2, username, -1, SQLITE_TRANSIENT);
+                sqlite3_step(ustmt);
+                sqlite3_finalize(ustmt);
+            }
+            sodium_memzero(new_hash, sizeof(new_hash));
+        }
     }
 
     if (out_theme_id != NULL) {
@@ -521,49 +543,118 @@ int db_load_dm_history(const char *username, const char *peer_filter,
     return count;
 }
 
+
 int db_delete_dm_for_user(const char *username, const char *peer) {
+
     if (g_db == NULL || username == NULL || peer == NULL || peer[0] == '\0') {
+
         return 0;
+
     }
+
     if (db_is_debug_name(username)) {
+
         return 0;
+
     }
+
+
+
+    if (sqlite3_exec(g_db, "BEGIN IMMEDIATE;", NULL, NULL, NULL) != SQLITE_OK) {
+
+        return -1;
+
+    }
+
+
+
+    int ok = 1;
 
     sqlite3_stmt *stmt = NULL;
 
+
+
     const char *sql1 = "UPDATE messages SET deleted_by_sender = 1 WHERE sender = ?1 AND receiver = ?2;";
+
     if (sqlite3_prepare_v2(g_db, sql1, -1, &stmt, NULL) == SQLITE_OK) {
+
         sqlite3_bind_text(stmt, 1, username, -1, SQLITE_TRANSIENT);
+
         sqlite3_bind_text(stmt, 2, peer, -1, SQLITE_TRANSIENT);
-        sqlite3_step(stmt);
+
+        if (sqlite3_step(stmt) != SQLITE_DONE) {
+
+            ok = 0;
+
+        }
+
         sqlite3_finalize(stmt);
+
+    } else {
+
+        ok = 0;
+
     }
 
-    const char *sql2 = "UPDATE messages SET deleted_by_receiver = 1 WHERE receiver = ?1 AND sender = ?2;";
-    if (sqlite3_prepare_v2(g_db, sql2, -1, &stmt, NULL) == SQLITE_OK) {
-        sqlite3_bind_text(stmt, 1, username, -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 2, peer, -1, SQLITE_TRANSIENT);
-        sqlite3_step(stmt);
-        sqlite3_finalize(stmt);
+
+
+    if (ok) {
+
+        const char *sql2 = "UPDATE messages SET deleted_by_receiver = 1 WHERE receiver = ?1 AND sender = ?2;";
+
+        if (sqlite3_prepare_v2(g_db, sql2, -1, &stmt, NULL) == SQLITE_OK) {
+
+            sqlite3_bind_text(stmt, 1, username, -1, SQLITE_TRANSIENT);
+
+            sqlite3_bind_text(stmt, 2, peer, -1, SQLITE_TRANSIENT);
+
+            if (sqlite3_step(stmt) != SQLITE_DONE) {
+
+                ok = 0;
+
+            }
+
+            sqlite3_finalize(stmt);
+
+        } else {
+
+            ok = 0;
+
+        }
+
     }
 
-    sqlite3_exec(g_db, "DELETE FROM messages WHERE deleted_by_sender = 1 AND deleted_by_receiver = 1;",
-                 NULL, NULL, NULL);
-    return 0;
+
+
+    if (ok) {
+
+        if (sqlite3_exec(g_db, "DELETE FROM messages WHERE deleted_by_sender = 1 AND deleted_by_receiver = 1;",
+
+                         NULL, NULL, NULL) != SQLITE_OK) {
+
+            ok = 0;
+
+        }
+
+    }
+
+
+
+    if (ok && sqlite3_exec(g_db, "COMMIT;", NULL, NULL, NULL) == SQLITE_OK) {
+
+        return 0;
+
+    }
+
+    sqlite3_exec(g_db, "ROLLBACK;", NULL, NULL, NULL);
+    return -1;
+
 }
-
-
 int db_mark_dm_read(const char *username, const char *peer) {
-    if (g_db == NULL || username == NULL || peer == NULL || peer[0] == '\0') {
+    if (g_db == NULL || username == NULL || peer == NULL || peer[0] == '\0' || db_is_debug_name(username)) {
         return 0;
     }
-    if (db_is_debug_name(username)) {
-        return 0;
-    }
-
-    const char *sql =
-        "UPDATE messages SET is_read = 1 "
-        "WHERE receiver = ?1 AND sender = ?2 AND is_read = 0;";
+    const char *sql = "UPDATE messages SET is_read = 1 WHERE receiver = ?1 AND sender = ?2 AND is_read = 0;";
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
         return -1;
@@ -572,7 +663,6 @@ int db_mark_dm_read(const char *username, const char *peer) {
     sqlite3_bind_text(stmt, 2, peer, -1, SQLITE_TRANSIENT);
     int rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
-
     return (rc == SQLITE_DONE) ? sqlite3_changes(g_db) : -1;
 }
 
@@ -742,81 +832,176 @@ int db_load_room_history(const char *room, const char *username,
 }
 
 
-static void db_exec_delete_by_room(const char *sql, const char *room) {
+
+static int db_exec_delete_by_room(const char *sql, const char *room) {
+
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) == SQLITE_OK) {
-        sqlite3_bind_text(stmt, 1, room, -1, SQLITE_TRANSIENT);
-        sqlite3_step(stmt);
-        sqlite3_finalize(stmt);
+
+    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+
+        return -1;
+
     }
+
+    sqlite3_bind_text(stmt, 1, room, -1, SQLITE_TRANSIENT);
+
+    int rc = sqlite3_step(stmt);
+
+    sqlite3_finalize(stmt);
+
+    return (rc == SQLITE_DONE) ? 0 : -1;
+
 }
+
+
 
 int db_delete_room_for_user(const char *username, const char *room, int remaining_active_members) {
+
     if (g_db == NULL || username == NULL || room == NULL || room[0] == '\0') {
+
         return 0;
-    }
-    if (db_is_debug_name(username)) {
-        return 0;
+
     }
 
-    db_room_remove_member(room, username);
+    if (db_is_debug_name(username)) {
+
+        return 0;
+
+    }
+
+
+
+    if (sqlite3_exec(g_db, "BEGIN IMMEDIATE;", NULL, NULL, NULL) != SQLITE_OK) {
+
+        return -1;
+
+    }
+
+
+
+    int ok = 1;
+
+    if (db_room_remove_member(room, username) != 0) {
+
+        ok = 0;
+
+    }
+
+
 
     sqlite3_stmt *stmt = NULL;
-    const char *sql_clr =
-        "INSERT OR REPLACE INTO room_cleared (room, username, cleared_at) VALUES (?1, ?2, ?3);";
-    if (sqlite3_prepare_v2(g_db, sql_clr, -1, &stmt, NULL) == SQLITE_OK) {
-        sqlite3_bind_text(stmt, 1, room, -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 2, username, -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int64(stmt, 3, (sqlite3_int64)time(NULL));
-        sqlite3_step(stmt);
-        sqlite3_finalize(stmt);
+
+    if (ok) {
+
+        const char *sql_clr =
+
+            "INSERT OR REPLACE INTO room_cleared (room, username, cleared_at) VALUES (?1, ?2, ?3);";
+
+        if (sqlite3_prepare_v2(g_db, sql_clr, -1, &stmt, NULL) == SQLITE_OK) {
+
+            sqlite3_bind_text(stmt, 1, room, -1, SQLITE_TRANSIENT);
+
+            sqlite3_bind_text(stmt, 2, username, -1, SQLITE_TRANSIENT);
+
+            sqlite3_bind_int64(stmt, 3, (sqlite3_int64)time(NULL));
+
+            if (sqlite3_step(stmt) != SQLITE_DONE) {
+
+                ok = 0;
+
+            }
+
+            sqlite3_finalize(stmt);
+
+        } else {
+
+            ok = 0;
+
+        }
+
     }
+
+
 
     int db_members = 0;
-    if (sqlite3_prepare_v2(g_db, "SELECT COUNT(*) FROM room_members WHERE room = ?1;",
-                           -1, &stmt, NULL) == SQLITE_OK) {
-        sqlite3_bind_text(stmt, 1, room, -1, SQLITE_TRANSIENT);
-        if (sqlite3_step(stmt) == SQLITE_ROW) {
-            db_members = sqlite3_column_int(stmt, 0);
+
+    if (ok) {
+
+        if (sqlite3_prepare_v2(g_db, "SELECT COUNT(*) FROM room_members WHERE room = ?1;",
+
+                               -1, &stmt, NULL) == SQLITE_OK) {
+
+            sqlite3_bind_text(stmt, 1, room, -1, SQLITE_TRANSIENT);
+
+            if (sqlite3_step(stmt) == SQLITE_ROW) {
+
+                db_members = sqlite3_column_int(stmt, 0);
+
+            } else {
+
+                ok = 0;
+
+            }
+
+            sqlite3_finalize(stmt);
+
+        } else {
+
+            ok = 0;
+
         }
-        sqlite3_finalize(stmt);
+
     }
 
-    if (db_members == 0 && remaining_active_members <= 0) {
 
-        db_exec_delete_by_room("DELETE FROM room_messages WHERE room = ?1;", room);
 
-        db_exec_delete_by_room("DELETE FROM room_cleared WHERE room = ?1;", room);
-        db_exec_delete_by_room("DELETE FROM room_read WHERE room = ?1;", room);
+    if (ok && db_members == 0 && remaining_active_members <= 0) {
 
-        db_exec_delete_by_room("DELETE FROM room_meta WHERE room = ?1;", room);
+        if (db_exec_delete_by_room("DELETE FROM room_messages WHERE room = ?1;", room) != 0 ||
+
+            db_exec_delete_by_room("DELETE FROM room_cleared WHERE room = ?1;", room) != 0 ||
+
+            db_exec_delete_by_room("DELETE FROM room_read WHERE room = ?1;", room) != 0 ||
+
+            db_exec_delete_by_room("DELETE FROM room_meta WHERE room = ?1;", room) != 0) {
+
+            ok = 0;
+
+        }
+
     }
 
-    return 0;
+
+
+    if (ok && sqlite3_exec(g_db, "COMMIT;", NULL, NULL, NULL) == SQLITE_OK) {
+
+        return 0;
+
+    }
+
+    sqlite3_exec(g_db, "ROLLBACK;", NULL, NULL, NULL);
+
+
+    return -1;
 }
-
-
 int db_mark_room_read(const char *username, const char *room) {
-    if (g_db == NULL || username == NULL || room == NULL || room[0] == '\0') {
+    if (g_db == NULL || username == NULL || room == NULL || room[0] == '\0' || db_is_debug_name(username)) {
         return 0;
     }
-    if (db_is_debug_name(username)) {
-        return 0;
-    }
-
     sqlite3_int64 max_id = 0;
-    sqlite3_stmt *stmt = NULL;
+    sqlite3_stmt *mstmt = NULL;
     if (sqlite3_prepare_v2(g_db, "SELECT COALESCE(MAX(id), 0) FROM room_messages WHERE room = ?1;",
-                           -1, &stmt, NULL) == SQLITE_OK) {
-        sqlite3_bind_text(stmt, 1, room, -1, SQLITE_TRANSIENT);
-        if (sqlite3_step(stmt) == SQLITE_ROW) {
-            max_id = sqlite3_column_int64(stmt, 0);
+                           -1, &mstmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(mstmt, 1, room, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(mstmt) == SQLITE_ROW) {
+            max_id = sqlite3_column_int64(mstmt, 0);
         }
-        sqlite3_finalize(stmt);
+        sqlite3_finalize(mstmt);
     }
-
     const char *sql =
         "INSERT OR REPLACE INTO room_read (room, username, last_read_id) VALUES (?1, ?2, ?3);";
+    sqlite3_stmt *stmt = NULL;
+
     if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
         return -1;
     }

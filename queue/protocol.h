@@ -16,7 +16,6 @@
 #define QUEUE_KEY_PATH "/tmp"
 #define ARBITER_LOCK_PATH "/tmp/queue_arbiter.lock"
 #define QUEUE_KEY_PROJ 'Q'
-
 #define USERS_DB_PATH "users.db"
 #define DEBUG_PASS_DEFAULT "debug123"
 #define UPLOADS_DIR "uploads"
@@ -147,8 +146,11 @@ static inline int is_valid_ident(const char *s, size_t max_len) {
     if (s == NULL || s[0] == '\0' || strlen(s) >= max_len) {
         return 0;
     }
-    if (strchr(s, '#') != NULL || strchr(s, ',') != NULL || strchr(s, ' ') != NULL) {
-        return 0;
+    for (size_t i = 0; s[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c <= 32 || c == 127 || c == '#' || c == ',') {
+            return 0;
+        }
     }
     return 1;
 }
@@ -250,18 +252,15 @@ static inline int parse_file_marker(const char *text, char *stored_out, size_t s
     if (p3 >= end) {
         return 0;
     }
-
     size_t slen = (size_t)(bar1 - p1);
     if (slen >= stored_sz) {
         slen = stored_sz - 1;
     }
     memcpy(stored_out, p1, slen);
     stored_out[slen] = '\0';
-
     if (size_out != NULL) {
         *size_out = strtol(p2, NULL, 10);
     }
-
     size_t olen = (size_t)(end - p3);
     if (olen >= orig_sz) {
         olen = orig_sz - 1;
@@ -289,20 +288,17 @@ static inline int shm_alloc_from_file(const char *filepath, long *out_size, char
         snprintf(err_buf, err_size, "file too large (max %d MB)", MAX_FILE_SIZE / (1024 * 1024));
         return -1;
     }
-
     FILE *fp = fopen(filepath, "rb");
     if (fp == NULL) {
         snprintf(err_buf, err_size, "cannot open file");
         return -1;
     }
-
-    int shmid = shmget(IPC_PRIVATE, (size_t)st.st_size, IPC_CREAT | 0666);
+    int shmid = shmget(IPC_PRIVATE, (size_t)st.st_size, IPC_CREAT | 0600);
     if (shmid < 0) {
         fclose(fp);
         snprintf(err_buf, err_size, "shmget failed");
         return -1;
     }
-
     void *ptr = shmat(shmid, NULL, 0);
     if (ptr == (void *)-1) {
         shmctl(shmid, IPC_RMID, NULL);
@@ -310,17 +306,14 @@ static inline int shm_alloc_from_file(const char *filepath, long *out_size, char
         snprintf(err_buf, err_size, "shmat failed");
         return -1;
     }
-
     size_t nread = fread(ptr, 1, (size_t)st.st_size, fp);
     fclose(fp);
     shmdt(ptr);
-
     if (nread != (size_t)st.st_size) {
         shmctl(shmid, IPC_RMID, NULL);
         snprintf(err_buf, err_size, "read error");
         return -1;
     }
-
     if (out_size != NULL) {
         *out_size = (long)st.st_size;
     }
@@ -334,13 +327,16 @@ static inline int shm_save_to_file(int shmid, long fsize, const char *dest_path)
         }
         return -1;
     }
-
+    struct shmid_ds ds;
+    if (shmctl(shmid, IPC_STAT, &ds) < 0 || (size_t)fsize > ds.shm_segsz) {
+        shmctl(shmid, IPC_RMID, NULL);
+        return -1;
+    }
     void *ptr = shmat(shmid, NULL, SHM_RDONLY);
     if (ptr == (void *)-1) {
         shmctl(shmid, IPC_RMID, NULL);
         return -1;
     }
-
     FILE *fp = fopen(dest_path, "wb");
     int ok = 0;
     if (fp != NULL) {
@@ -348,8 +344,10 @@ static inline int shm_save_to_file(int shmid, long fsize, const char *dest_path)
         if (fclose(fp) != 0) {
             ok = 0;
         }
+        if (ok) {
+            chmod(dest_path, 0600);
+        }
     }
-
     shmdt(ptr);
     shmctl(shmid, IPC_RMID, NULL);
     return ok ? 0 : -1;
