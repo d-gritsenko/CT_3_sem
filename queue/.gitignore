@@ -15,5 +15,6 @@ users.db-journal
 users.db-wal
 users.db-shm
 uploads/
-downloads/arbiter.log
+downloads/
+arbiter.log
 *.jpg
