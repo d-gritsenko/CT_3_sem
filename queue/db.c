@@ -191,6 +191,13 @@ int db_init(const char *path, int seed_demo) {
         "  owner TEXT NOT NULL DEFAULT '',"
         "  topic TEXT NOT NULL DEFAULT '',"
         "  pinned_text TEXT NOT NULL DEFAULT ''"
+        ");"
+        "CREATE TABLE IF NOT EXISTS files ("
+        "  stored_name TEXT PRIMARY KEY,"
+        "  is_room INTEGER NOT NULL DEFAULT 0,"
+        "  owner TEXT NOT NULL,"
+        "  target TEXT NOT NULL,"
+        "  created_at INTEGER NOT NULL"
         ");";
 
     char *errmsg = NULL;
@@ -361,6 +368,21 @@ int db_verify_user(const char *username, const char *password, int *out_theme_id
         *out_theme_id = theme_id;
     }
     return 0;
+}
+
+int db_user_exists(const char *username) {
+    if (g_db == NULL || username == NULL || username[0] == '\0' || db_is_debug_name(username)) {
+        return 0;
+    }
+    const char *sql = "SELECT 1 FROM users WHERE username = ?1 LIMIT 1;";
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        return 0;
+    }
+    sqlite3_bind_text(stmt, 1, username, -1, SQLITE_TRANSIENT);
+    int exists = (sqlite3_step(stmt) == SQLITE_ROW) ? 1 : 0;
+    sqlite3_finalize(stmt);
+    return exists;
 }
 
 int db_set_theme(const char *username, int theme_id) {
@@ -1175,4 +1197,69 @@ int db_room_load_members(const char *room, char members_out[][MAX_NAME], int max
     }
     sqlite3_finalize(stmt);
     return count;
+}
+
+int db_register_file(const char *stored_name, int is_room, const char *owner, const char *target, time_t ts) {
+    if (g_db == NULL || stored_name == NULL || stored_name[0] == '\0' ||
+        owner == NULL || owner[0] == '\0' || target == NULL || target[0] == '\0') {
+        return -1;
+    }
+    const char *sql =
+        "INSERT OR REPLACE INTO files (stored_name, is_room, owner, target, created_at) "
+        "VALUES (?1, ?2, ?3, ?4, ?5);";
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    sqlite3_bind_text(stmt, 1, stored_name, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 2, is_room ? 1 : 0);
+    sqlite3_bind_text(stmt, 3, owner, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 4, target, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 5, (sqlite3_int64)ts);
+    int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    return (rc == SQLITE_DONE) ? 0 : -1;
+}
+
+int db_get_file_acl(const char *stored_name, int *is_room_out,
+                    char *owner_out, size_t owner_sz,
+                    char *target_out, size_t target_sz) {
+    if (is_room_out != NULL) {
+        *is_room_out = 0;
+    }
+    if (owner_out != NULL && owner_sz > 0) {
+        owner_out[0] = '\0';
+    }
+    if (target_out != NULL && target_sz > 0) {
+        target_out[0] = '\0';
+    }
+    if (g_db == NULL || stored_name == NULL || stored_name[0] == '\0') {
+        return -1;
+    }
+    const char *sql = "SELECT is_room, owner, target FROM files WHERE stored_name = ?1;";
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    sqlite3_bind_text(stmt, 1, stored_name, -1, SQLITE_TRANSIENT);
+    int found = 0;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        int is_room = sqlite3_column_int(stmt, 0);
+        const char *o = (const char *)sqlite3_column_text(stmt, 1);
+        const char *t = (const char *)sqlite3_column_text(stmt, 2);
+        if (o != NULL && t != NULL) {
+            if (is_room_out != NULL) {
+                *is_room_out = (is_room != 0) ? 1 : 0;
+            }
+            if (owner_out != NULL && owner_sz > 0) {
+                snprintf(owner_out, owner_sz, "%.*s", (int)owner_sz - 1, o);
+            }
+            if (target_out != NULL && target_sz > 0) {
+                snprintf(target_out, target_sz, "%.*s", (int)target_sz - 1, t);
+            }
+            found = 1;
+        }
+    }
+    sqlite3_finalize(stmt);
+    return found ? 0 : -1;
 }

@@ -313,8 +313,138 @@ void e2e_fingerprint(const unsigned char pk_a[E2E_PK_BYTES],
     sodium_memzero(hash, sizeof(hash));
 }
 
+
+static int build_tofu_paths(const char *my_user,
+                            char *dir_out, size_t dir_sz,
+                            char *path_out, size_t path_sz,
+                            char *tmp_out, size_t tmp_sz) {
+    if (!is_safe_key_user(my_user)) {
+        return -1;
+    }
+    const char *home = getenv("HOME");
+    if (home != NULL && home[0] != '\0') {
+        snprintf(dir_out, dir_sz, "%s/.deepspeak", home);
+    } else {
+        snprintf(dir_out, dir_sz, ".deepspeak");
+    }
+    snprintf(path_out, path_sz, "%s/%s.known_keys", dir_out, my_user);
+    if (tmp_out != NULL && tmp_sz > 0) {
+        snprintf(tmp_out, tmp_sz, "%s/%s.known_keys.tmp", dir_out, my_user);
+    }
+    return 0;
+}
+
+static int e2e_tofu_save_key(const char *my_user, const char *peer, const char *hex) {
+    char dir_path[512];
+    char path[600];
+    char tmp_path[620];
+    if (build_tofu_paths(my_user, dir_path, sizeof(dir_path),
+                         path, sizeof(path), tmp_path, sizeof(tmp_path)) != 0) {
+        return -1;
+    }
+    if (mkdir(dir_path, 0700) < 0 && errno != EEXIST) {
+        return -1;
+    }
+    chmod(dir_path, 0700);
+
+    int wfd = open(tmp_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    if (wfd < 0) {
+        return -1;
+    }
+    fchmod(wfd, 0600);
+
+    FILE *out = fdopen(wfd, "w");
+    if (out == NULL) {
+        close(wfd);
+        unlink(tmp_path);
+        return -1;
+    }
+
+    FILE *in = fopen(path, "r");
+    if (in != NULL) {
+        char line[256];
+        while (fgets(line, sizeof(line), in) != NULL) {
+            char copy[256];
+            snprintf(copy, sizeof(copy), "%s", line);
+            char *eq = strchr(copy, '=');
+            if (eq != NULL) {
+                *eq = '\0';
+                if (strcmp(copy, peer) == 0) {
+                    continue;
+                }
+            }
+            fputs(line, out);
+        }
+        fclose(in);
+    }
+
+    fprintf(out, "%s=%s\n", peer, hex);
+
+    int ok = !ferror(out);
+    if (fclose(out) != 0) {
+        ok = 0;
+    }
+    if (!ok || rename(tmp_path, path) != 0) {
+        unlink(tmp_path);
+        return -1;
+    }
+    return 0;
+}
+
+int e2e_tofu_verify(const char *my_user,
+                    const char *peer,
+                    const unsigned char peer_pk[E2E_PK_BYTES]) {
+    if (!is_safe_key_user(my_user) || !is_safe_key_user(peer) || peer_pk == NULL) {
+        return -1;
+    }
+    char hex[E2E_PK_HEX_SIZE];
+    e2e_pk_to_hex(peer_pk, hex);
+
+    char dir_path[512];
+    char path[600];
+    if (build_tofu_paths(my_user, dir_path, sizeof(dir_path),
+                         path, sizeof(path), NULL, 0) != 0) {
+        return -1;
+    }
+
+    FILE *fp = fopen(path, "r");
+    if (fp != NULL) {
+        char line[256];
+        while (fgets(line, sizeof(line), fp) != NULL) {
+            line[strcspn(line, "\r\n")] = '\0';
+            char *eq = strchr(line, '=');
+            if (eq == NULL) {
+                continue;
+            }
+            *eq = '\0';
+            if (strcmp(line, peer) == 0) {
+                int match = (strcmp(eq + 1, hex) == 0);
+                fclose(fp);
+                return match ? E2E_TOFU_MATCH : E2E_TOFU_MISMATCH;
+            }
+        }
+        fclose(fp);
+    }
+
+    if (e2e_tofu_save_key(my_user, peer, hex) != 0) {
+        return -1;
+    }
+    return E2E_TOFU_NEW;
+}
+
+int e2e_tofu_trust(const char *my_user,
+                   const char *peer,
+                   const unsigned char peer_pk[E2E_PK_BYTES]) {
+    if (!is_safe_key_user(my_user) || !is_safe_key_user(peer) || peer_pk == NULL) {
+        return -1;
+    }
+    char hex[E2E_PK_HEX_SIZE];
+    e2e_pk_to_hex(peer_pk, hex);
+    return e2e_tofu_save_key(my_user, peer, hex);
+}
+
 void e2e_zero(void *ptr, size_t len) {
     if (ptr != NULL && len > 0) {
         sodium_memzero(ptr, len);
     }
-}   
+}

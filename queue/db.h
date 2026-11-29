@@ -36,6 +36,8 @@ int db_check_debug_pass(const char *password);
 
 int db_register_user(const char *username, const char *password, char *err_buf, size_t err_size);
 int db_verify_user(const char *username, const char *password, int *out_theme_id, char *err_buf, size_t err_size);
+
+int db_user_exists(const char *username);
 int db_set_theme(const char *username, int theme_id);
 
 int db_set_pubkey(const char *username, const char *pubkey_hex);
@@ -70,5 +72,11 @@ int db_room_get_meta(const char *room, struct db_room_meta *out);
 int db_room_set_topic(const char *room, const char *topic);
 int db_room_set_pin(const char *room, const char *pinned_text);
 int db_room_load_members(const char *room, char members_out[][MAX_NAME], int max_members);
+
+
+int db_register_file(const char *stored_name, int is_room, const char *owner, const char *target, time_t ts);
+int db_get_file_acl(const char *stored_name, int *is_room_out,
+                    char *owner_out, size_t owner_sz,
+                    char *target_out, size_t target_sz);
 
 #endif

@@ -113,6 +113,8 @@ struct dialog_entry {
 
     int has_peer_pk;
     unsigned char peer_pk[E2E_PK_BYTES];
+
+    int pk_mismatch;
 };
 
 struct room_list_item {
@@ -534,17 +536,22 @@ static int fetch_peer_pubkey(const char *peer, unsigned char out_pk[E2E_PK_BYTES
     return (rep.target_id > 0 && e2e_hex_to_pk(rep.text, out_pk) == 0) ? 1 : 0;
 }
 
+
 static int ensure_dialog_peer_pk(struct dialog_entry *d, int force_refresh) {
     if (d == NULL || d->is_room) {
         return 0;
     }
 
+    char cur_name[MAX_NAME];
+    int ready = 0;
     pthread_mutex_lock(&g_mtx);
-    int ready = g_e2e_ready;
+    ready = g_e2e_ready;
+    snprintf(cur_name, sizeof(cur_name), "%.*s", MAX_NAME - 1, g_my_name);
     pthread_mutex_unlock(&g_mtx);
 
     if (!ready) {
         d->has_peer_pk = 0;
+        d->pk_mismatch = 0;
         return 0;
     }
     if (d->has_peer_pk && !force_refresh) {
@@ -555,14 +562,16 @@ static int ensure_dialog_peer_pk(struct dialog_entry *d, int force_refresh) {
     if (fetch_peer_pubkey(d->peer, pk)) {
         memcpy(d->peer_pk, pk, E2E_PK_BYTES);
         d->has_peer_pk = 1;
+        int tofu = e2e_tofu_verify(cur_name, d->peer, pk);
+        d->pk_mismatch = (tofu == E2E_TOFU_MISMATCH) ? 1 : 0;
         return 1;
     }
     if (force_refresh) {
         d->has_peer_pk = 0;
+        d->pk_mismatch = 0;
     }
     return 0;
 }
-
 static void decrypt_dm_for_dialog(struct dialog_entry *d, const char *raw_text,
                                   char *out, size_t out_size) {
     if (raw_text == NULL || out == NULL || out_size == 0) {
@@ -1416,7 +1425,12 @@ static GdkPixbuf *shm_fetch_pixbuf(const char *stored) {
 
     }
 
+
     void *ptr = shmat(shmid, NULL, SHM_RDONLY);
+    if (ptr == (void *)-1) {
+        shmctl(shmid, IPC_RMID, NULL);
+        return NULL;
+    }
 
     GdkPixbufLoader *loader = gdk_pixbuf_loader_new();
     gboolean ok = gdk_pixbuf_loader_write(loader, (const guchar *)ptr, (gsize)fsize, NULL);
@@ -1919,8 +1933,14 @@ static void ui_update_chat_header(void) {
         pthread_mutex_lock(&g_mtx);
         int e2e_on = g_e2e_ready;
         pthread_mutex_unlock(&g_mtx);
-        const char *lock = (e2e_on && d != NULL && d->has_peer_pk) ? "🔒 " : "";
-        if (d != NULL && d->typing_until > now) {
+
+        const char *lock = "";
+        if (e2e_on && d != NULL && d->has_peer_pk) {
+            lock = d->pk_mismatch ? "⚠ " : "🔒 ";
+        }
+        if (d != NULL && d->pk_mismatch) {
+            snprintf(header, sizeof(header), "%sChat with %s [KEY CHANGED]", lock, g_active_peer);
+        } else if (d != NULL && d->typing_until > now) {
             snprintf(header, sizeof(header), "%sChat with %s — typing...", lock, g_active_peer);
         } else {
             snprintf(header, sizeof(header), "%sChat with %s (%s)", lock, g_active_peer, online ? "online" : "offline");
@@ -3388,10 +3408,13 @@ static void on_enc_info_activate(GtkMenuItem *item, gpointer data) {
         return;
     }
 
+
     unsigned char my_pk[E2E_PK_BYTES];
+    char cur_name[MAX_NAME];
     int ready = 0;
     pthread_mutex_lock(&g_mtx);
     ready = g_e2e_ready;
+    snprintf(cur_name, sizeof(cur_name), "%.*s", MAX_NAME - 1, g_my_name);
     if (ready) {
         memcpy(my_pk, g_my_pk, E2E_PK_BYTES);
     }
@@ -3403,6 +3426,39 @@ static void on_enc_info_activate(GtkMenuItem *item, gpointer data) {
     char fp[32];
     e2e_fingerprint(my_pk, d->peer_pk, fp, sizeof(fp));
 
+    if (d->pk_mismatch) {
+        GtkWidget *dlg = gtk_message_dialog_new(
+            GTK_WINDOW(w_window),
+            GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+            GTK_MESSAGE_WARNING,
+            GTK_BUTTONS_NONE,
+            "Public key for %s has changed!",
+            d->peer
+        );
+        gtk_message_dialog_format_secondary_text(
+            GTK_MESSAGE_DIALOG(dlg),
+            "The server returned a different public key than the one previously pinned (TOFU).\n"
+            "Verify the new fingerprint out-of-band before trusting:\n\n%s",
+            fp
+        );
+        gtk_dialog_add_buttons(GTK_DIALOG(dlg),
+                               "_Cancel", GTK_RESPONSE_CANCEL,
+                               "_Trust New Key", GTK_RESPONSE_ACCEPT,
+                               NULL);
+        gint resp = gtk_dialog_run(GTK_DIALOG(dlg));
+        gtk_widget_destroy(dlg);
+        if (resp == GTK_RESPONSE_ACCEPT) {
+            if (e2e_tofu_trust(cur_name, d->peer, d->peer_pk) == 0) {
+                d->pk_mismatch = 0;
+                ui_update_chat_header();
+                char note[MAX_NAME + 48];
+                snprintf(note, sizeof(note), "Trusted new public key for %s.", d->peer);
+                ui_append_sys("sys", note);
+            }
+        }
+        return;
+    }
+
     GtkWidget *dlg = gtk_message_dialog_new(
         GTK_WINDOW(w_window),
         GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
@@ -3413,11 +3469,12 @@ static void on_enc_info_activate(GtkMenuItem *item, gpointer data) {
     );
     gtk_message_dialog_format_secondary_text(
         GTK_MESSAGE_DIALOG(dlg),
-        "Algorithm: X25519 + XSalsa20-Poly1305\nShared key fingerprint:\n\n%s",
+        "Algorithm: X25519 + XSalsa20-Poly1305\nShared key fingerprint (TOFU verified):\n\n%s",
         fp
     );
     gtk_dialog_run(GTK_DIALOG(dlg));
     gtk_widget_destroy(dlg);
+
 }
 
 
@@ -3499,6 +3556,28 @@ static void on_new_chat_clicked(GtkWidget *widget, gpointer data) {
     if (strcasecmp(p, "arbiter") == 0) {
         ui_append_error("Cannot start chat with arbiter.");
         return;
+    }
+
+
+    pthread_mutex_lock(&g_mtx);
+    uint64_t cur_tok = g_session_token;
+    pthread_mutex_unlock(&g_mtx);
+
+    drain_type(g_msqid, g_reply_type);
+    struct qmsg ureq;
+    memset(&ureq, 0, sizeof(ureq));
+    ureq.mtype = ARBITER_TYPE;
+    ureq.cmd = CMD_PUBKEY_GET;
+    ureq.sender_id = cur_id;
+    ureq.session_token = cur_tok;
+    ureq.reply_type = g_reply_type;
+    snprintf(ureq.name, sizeof(ureq.name), "%.*s", MAX_NAME - 1, p);
+    if (msgsnd(g_msqid, &ureq, MSG_SIZE, IPC_NOWAIT) == 0) {
+        struct qmsg urep;
+        if (wait_reply(g_msqid, g_reply_type, &urep, 100) == 0 && urep.target_id == -2) {
+            ui_append_error("User not found.");
+            return;
+        }
     }
 
     ui_switch_dialog(p, 0, 1);
@@ -4381,20 +4460,35 @@ static void on_send_clicked(GtkWidget *widget, gpointer data) {
         req.msg_id = g_edit_msg_id;
         snprintf(req.name, sizeof(req.name), "%.*s", MAX_NAME - 1, g_active_peer);
 
+
         if (!g_active_is_room) {
             struct dialog_entry *ed = find_dialog(g_active_peer, 0);
             unsigned char my_sk[E2E_SK_BYTES];
             int ready = 0;
+            int is_dbg = 0;
             pthread_mutex_lock(&g_mtx);
             ready = g_e2e_ready;
+            is_dbg = g_is_debug;
             if (ready) {
                 memcpy(my_sk, g_my_sk, E2E_SK_BYTES);
             }
             pthread_mutex_unlock(&g_mtx);
-            if (ready && ed != NULL && ensure_dialog_peer_pk(ed, 0)) {
+            int is_dbg_pair = is_dbg || (strncasecmp(g_active_peer, "user", 4) == 0);
+            if (!is_dbg_pair) {
+                if (!ready || ed == NULL || !ensure_dialog_peer_pk(ed, 0)) {
+                    e2e_zero(my_sk, sizeof(my_sk));
+                    ui_append_error("Recipient public key unavailable; edit not sent in plaintext.");
+                    return;
+                }
+                if (ed->pk_mismatch) {
+                    e2e_zero(my_sk, sizeof(my_sk));
+                    ui_update_chat_header();
+                    ui_append_error("Recipient key changed (TOFU mismatch)! Verify via Encryption Info before editing.");
+                    return;
+                }
                 if (e2e_encrypt_dm(final_text, ed->peer_pk, my_sk, req.text, sizeof(req.text)) != 0) {
                     e2e_zero(my_sk, sizeof(my_sk));
-                    ui_append_error("Message too long for encryption.");
+                    ui_append_error("Message too long for encryption (max ~719 bytes).");
                     return;
                 }
             } else {
@@ -4524,27 +4618,41 @@ static void on_send_clicked(GtkWidget *widget, gpointer data) {
         return;
     }
 
+
     char wire_text[MAX_TEXT];
     unsigned char my_sk[E2E_SK_BYTES];
     int ready = 0;
+    int is_dbg = 0;
     pthread_mutex_lock(&g_mtx);
     ready = g_e2e_ready;
+    is_dbg = g_is_debug;
     if (ready) {
         memcpy(my_sk, g_my_sk, E2E_SK_BYTES);
     }
     pthread_mutex_unlock(&g_mtx);
 
-    if (ready && ensure_dialog_peer_pk(d, 0)) {
+    int is_dbg_pair = is_dbg || (strncasecmp(target, "user", 4) == 0);
+    if (!is_dbg_pair) {
+        if (!ready || !ensure_dialog_peer_pk(d, 0)) {
+            e2e_zero(my_sk, sizeof(my_sk));
+            ui_append_error("Recipient public key unavailable; message not sent in plaintext.");
+            return;
+        }
+        if (d->pk_mismatch) {
+            e2e_zero(my_sk, sizeof(my_sk));
+            ui_update_chat_header();
+            ui_append_error("Recipient key changed (TOFU mismatch)! Verify via Encryption Info before sending.");
+            return;
+        }
         if (e2e_encrypt_dm(payload, d->peer_pk, my_sk, wire_text, sizeof(wire_text)) != 0) {
             e2e_zero(my_sk, sizeof(my_sk));
-            ui_append_error("Message too long for encryption.");
+            ui_append_error("Message too long for encryption (max ~719 bytes).");
             return;
         }
     } else {
         copy_utf8_safe(wire_text, sizeof(wire_text), payload);
     }
     e2e_zero(my_sk, sizeof(my_sk));
-
     copy_utf8_safe(chat.text, sizeof(chat.text), wire_text);
 
     if (msgsnd(g_msqid, &chat, MSG_SIZE, IPC_NOWAIT) < 0) {

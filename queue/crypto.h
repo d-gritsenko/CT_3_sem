@@ -9,6 +9,10 @@
 #define E2E_PREFIX "[[E2E:"
 #define E2E_SUFFIX "]]"
 
+#define E2E_TOFU_MATCH 0
+#define E2E_TOFU_NEW 1
+#define E2E_TOFU_MISMATCH 2
+
 int e2e_init(void);
 int e2e_load_or_create_keypair(const char *username,
                                unsigned char pk[E2E_PK_BYTES],
@@ -29,6 +33,15 @@ int e2e_decrypt_dm(const char *encoded,
 void e2e_fingerprint(const unsigned char pk_a[E2E_PK_BYTES],
                      const unsigned char pk_b[E2E_PK_BYTES],
                      char *out, size_t out_size);
+
+int e2e_tofu_verify(const char *my_user,
+                    const char *peer,
+                    const unsigned char peer_pk[E2E_PK_BYTES]);
+
+int e2e_tofu_trust(const char *my_user,
+                   const char *peer,
+                   const unsigned char peer_pk[E2E_PK_BYTES]);
+
 void e2e_zero(void *ptr, size_t len);
 
 #endif
