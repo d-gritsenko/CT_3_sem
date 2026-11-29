@@ -23,24 +23,18 @@
 #include "db.h"
 
 #include "crypto.h"
+
+#include "config.h"
 #include "protocol.h"
 
-#define BACKLOG_FILE "chat_backlog.dat"
-#define BACKLOG_TMP  "chat_backlog.dat.tmp"
 #define BACKLOG_MAGIC 0x51424B4CU
 #define BACKLOG_VERSION 1U
 
-#define ARBITER_LOG_PATH "arbiter.log"
 
 #define MAX_HISTORY_LOAD 64
 #define MAX_ROOM_HISTORY_LOAD 32
 
-#define FLOOD_WINDOW_SEC 5
-#define FLOOD_MAX_MSGS 8
-#define FLOOD_MUTE_SEC 10
 #define MAX_AUTH_TRACK 64
-#define AUTH_MAX_FAILS 5
-#define AUTH_LOCK_SEC 30
 
 #define CLR_RESET   "\033[0m"
 #define CLR_BOLD    "\033[1m"
@@ -103,6 +97,8 @@ struct auth_limit_entry {
 };
 
 static volatile sig_atomic_t running = 1;
+
+static struct server_config g_cfg;
 static int g_msqid = -1;
 static long g_my_id = 0;
 
@@ -137,22 +133,27 @@ static int check_flood_limit(struct client_entry *c, char *err, size_t err_sz) {
         snprintf(err, err_sz, "rate limited, wait %lds", left);
         return 1;
     }
-    if (c->flood_win_start == 0 || (now - c->flood_win_start) >= FLOOD_WINDOW_SEC) {
+
+    if (c->flood_win_start == 0 || (now - c->flood_win_start) >= g_cfg.flood_window_sec) {
         c->flood_win_start = now;
         c->flood_count = 1;
         return 0;
     }
     c->flood_count++;
-    if (c->flood_count > FLOOD_MAX_MSGS) {
-        c->mute_until = now + FLOOD_MUTE_SEC;
+
+    if (c->flood_count > g_cfg.flood_max_msgs) {
+
+        c->mute_until = now + g_cfg.flood_mute_sec;
         c->flood_count = 0;
         c->flood_win_start = 0;
         char ts[16];
         get_timestamp(ts, sizeof(ts));
         printf(CLR_DIM "[%s] " CLR_RESET CLR_RED "! flood mute: %s (id=%ld) for %ds\n" CLR_RESET,
-               ts, c->name, c->id, FLOOD_MUTE_SEC);
+
+               ts, c->name, c->id, g_cfg.flood_mute_sec);
         fflush(stdout);
-        snprintf(err, err_sz, "flood detected, muted for %ds", FLOOD_MUTE_SEC);
+
+        snprintf(err, err_sz, "flood detected, muted for %ds", g_cfg.flood_mute_sec);
         return 1;
     }
     return 0;
@@ -206,12 +207,15 @@ static void auth_record_fail(struct auth_limit_entry *tab, const char *name) {
     }
     tab[slot].last_try = now;
     tab[slot].fails++;
-    if (tab[slot].fails >= AUTH_MAX_FAILS) {
-        tab[slot].locked_until = now + AUTH_LOCK_SEC;
+
+    if (tab[slot].fails >= g_cfg.auth_max_fails) {
+
+        tab[slot].locked_until = now + g_cfg.auth_lock_sec;
         char ts[16];
         get_timestamp(ts, sizeof(ts));
         printf(CLR_DIM "[%s] " CLR_RESET CLR_RED "! auth lock: %s (%d fails, %ds)\n" CLR_RESET,
-               ts, name, tab[slot].fails, AUTH_LOCK_SEC);
+
+               ts, name, tab[slot].fails, g_cfg.auth_lock_sec);
         fflush(stdout);
     }
 }
@@ -633,8 +637,10 @@ static void print_arbiter_banner(int msqid, int restored) {
     char ts[16];
     get_timestamp(ts, sizeof(ts));
     printf(CLR_DIM "[%s] " CLR_RESET CLR_GREEN "started" CLR_RESET
+
            " (msqid=%d, db=%s, heartbeat=%ds, offline_ttl=%ds, restored=%d)\n",
-           ts, msqid, USERS_DB_PATH, HEARTBEAT_TIMEOUT, OFFLINE_TTL, restored);
+
+           ts, msqid, g_cfg.db_path, g_cfg.heartbeat_timeout, g_cfg.offline_ttl, restored);
     fflush(stdout);
 }
 
@@ -646,11 +652,16 @@ static void save_backlog(const struct pending_msg *pending) {
         }
     }
     if (count == 0) {
-        unlink(BACKLOG_FILE);
+
+        unlink(g_cfg.backlog_file);
         return;
     }
 
-    FILE *fp = fopen(BACKLOG_TMP, "wb");
+
+    char tmp_path[CFG_PATH_MAX + 8];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", g_cfg.backlog_file);
+
+    FILE *fp = fopen(tmp_path, "wb");
     if (fp == NULL) {
         return;
     }
@@ -673,13 +684,16 @@ static void save_backlog(const struct pending_msg *pending) {
         ok = 0;
     }
 
-    if (!ok || rename(BACKLOG_TMP, BACKLOG_FILE) != 0) {
-        unlink(BACKLOG_TMP);
+
+    if (!ok || rename(tmp_path, g_cfg.backlog_file) != 0) {
+
+        unlink(tmp_path);
     }
 }
 
 static int load_backlog(struct pending_msg *pending) {
-    FILE *fp = fopen(BACKLOG_FILE, "rb");
+
+    FILE *fp = fopen(g_cfg.backlog_file, "rb");
     if (fp == NULL) {
         return 0;
     }
@@ -753,7 +767,8 @@ static int salvage_messages(int msqid, long mtype, const char *target_name, stru
 static int expire_pending(struct pending_msg *pending, time_t now) {
     int expired = 0;
     for (int i = 0; i < MAX_PENDING; i++) {
-        if (pending[i].used && (now - pending[i].created_at) > OFFLINE_TTL) {
+
+        if (pending[i].used && (now - pending[i].created_at) > g_cfg.offline_ttl) {
             pending[i].used = 0;
             expired++;
         }
@@ -832,8 +847,10 @@ static int send_auth_reply(int msqid, long reply_type, long target_id, long is_d
 }
 
 static int run_arbiter(int msqid) {
-    if (db_init(USERS_DB_PATH) != 0) {
-        fprintf(stderr, CLR_RED "! Failed to initialize SQLite database (%s)\n" CLR_RESET, USERS_DB_PATH);
+
+    if (db_init(g_cfg.db_path) != 0) {
+
+        fprintf(stderr, CLR_RED "! Failed to initialize SQLite database (%s)\n" CLR_RESET, g_cfg.db_path);
         return 1;
     }
 
@@ -864,7 +881,8 @@ static int run_arbiter(int msqid) {
         }
 
         for (int i = 0; i < MAX_CLIENTS; i++) {
-            if (clients[i].active && (now - clients[i].last_seen) > HEARTBEAT_TIMEOUT) {
+
+            if (clients[i].active && (now - clients[i].last_seen) > g_cfg.heartbeat_timeout) {
                 char ts[16];
                 get_timestamp(ts, sizeof(ts));
                 printf(CLR_DIM "[%s] " CLR_RESET CLR_RED "- timeout: %s (id=%ld)\n" CLR_RESET,
@@ -1578,7 +1596,8 @@ static int run_arbiter(int msqid) {
                     }
                     continue;
                 }
-                mkdir(UPLOADS_DIR, 0755);
+
+                mkdir(g_cfg.uploads_dir, 0755);
                 char orig_clean[64];
                 char safe_suf[32];
                 sanitize_filename(msg.text, orig_clean, sizeof(orig_clean));
@@ -1589,8 +1608,10 @@ static int run_arbiter(int msqid) {
                 snprintf(stored_name, sizeof(stored_name), "%ld_%lu_%s",
                          (long)msg_ts, ++g_file_seq, safe_suf);
 
-                char disk_path[256];
-                snprintf(disk_path, sizeof(disk_path), "%s/%s", UPLOADS_DIR, stored_name);
+
+                char disk_path[CFG_PATH_MAX + 128];
+
+                snprintf(disk_path, sizeof(disk_path), "%s/%s", g_cfg.uploads_dir, stored_name);
 
                 if (shm_save_to_file(shmid, fsize, disk_path) != 0) {
                     if (msg.reply_type > 0) {
@@ -1661,9 +1682,11 @@ static int run_arbiter(int msqid) {
                 send_reply(msqid, msg.reply_type, -1, "invalid file id");
             } else {
                 clients[cidx].last_seen = time(NULL);
-                char disk_path[256];
 
-                snprintf(disk_path, sizeof(disk_path), "%s/%.95s", UPLOADS_DIR, msg.text);
+                char disk_path[CFG_PATH_MAX + 128];
+
+
+                snprintf(disk_path, sizeof(disk_path), "%s/%.95s", g_cfg.uploads_dir, msg.text);
 
                 long fsize = 0;
                 char err[64] = "";
@@ -2414,7 +2437,8 @@ static void *heartbeat_worker(void *arg) {
     while (running) {
         usleep(100000);
         ticks++;
-        if (ticks < HEARTBEAT_INTERVAL * 10) {
+
+        if (ticks < g_cfg.heartbeat_interval * 10) {
             continue;
         }
         ticks = 0;
@@ -3258,7 +3282,8 @@ static long read_pid_from_lock(int fd) {
 }
 
 static int cmd_status(void) {
-    int fd = open(ARBITER_LOCK_PATH, O_RDONLY);
+
+    int fd = open(g_cfg.lock_path, O_RDONLY);
     if (fd < 0) {
         printf("Arbiter is not running.\n");
         return 1;
@@ -3280,7 +3305,8 @@ static int cmd_status(void) {
 }
 
 static int cmd_stop(void) {
-    int fd = open(ARBITER_LOCK_PATH, O_RDONLY);
+
+    int fd = open(g_cfg.lock_path, O_RDONLY);
     if (fd < 0) {
         printf("Arbiter is not running.\n");
         return 1;
@@ -3334,8 +3360,10 @@ static int daemonize_and_run(key_t key) {
         close(pfd[0]);
         waitpid(p1, NULL, 0);
         if (r == (ssize_t)sizeof(dpid) && dpid > 0) {
+
             printf(CLR_GREEN "DeepSpeak daemon started (pid=%ld, log=%s)\n" CLR_RESET,
-                   dpid, ARBITER_LOG_PATH);
+
+                   dpid, g_cfg.log_path);
             return 0;
         }
         fprintf(stderr, CLR_RED "! Failed to start daemon (already running or IPC error).\n" CLR_RESET);
@@ -3368,7 +3396,8 @@ static int daemonize_and_run(key_t key) {
 
     umask(0027);
 
-    int lock_fd = open(ARBITER_LOCK_PATH, O_CREAT | O_RDWR, 0644);
+
+    int lock_fd = open(g_cfg.lock_path, O_CREAT | O_RDWR, 0644);
     if (lock_fd < 0 || flock(lock_fd, LOCK_EX | LOCK_NB) < 0) {
         if (lock_fd >= 0) {
             close(lock_fd);
@@ -3382,7 +3411,8 @@ static int daemonize_and_run(key_t key) {
     write_pid_to_lock(lock_fd);
 
 
-    int msqid = msgget(key, 0600 | IPC_CREAT);
+
+    int msqid = msgget(key, g_cfg.ipc_mode | IPC_CREAT);
     if (msqid < 0) {
         flock(lock_fd, LOCK_UN);
         close(lock_fd);
@@ -3401,7 +3431,8 @@ static int daemonize_and_run(key_t key) {
         }
     }
 
-    int log_fd = open(ARBITER_LOG_PATH, O_CREAT | O_WRONLY | O_APPEND, 0640);
+
+    int log_fd = open(g_cfg.log_path, O_CREAT | O_WRONLY | O_APPEND, 0640);
     if (log_fd >= 0) {
         dup2(log_fd, STDOUT_FILENO);
         dup2(log_fd, STDERR_FILENO);
@@ -3419,7 +3450,8 @@ static int daemonize_and_run(key_t key) {
 
     flock(lock_fd, LOCK_UN);
     close(lock_fd);
-    unlink(ARBITER_LOCK_PATH);
+
+    unlink(g_cfg.lock_path);
     _exit(rc);
 }
 
@@ -3428,6 +3460,8 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "Usage: %s <arbiter|daemon|stop|status|client>\n", argv[0]);
         return 1;
     }
+
+    server_config_load_auto(&g_cfg);
 
     if (strcasecmp(argv[1], "status") == 0) {
         return cmd_status();
@@ -3456,7 +3490,8 @@ int main(int argc, char *argv[]) {
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
 
-    key_t key = ftok(QUEUE_KEY_PATH, QUEUE_KEY_PROJ);
+
+    key_t key = ftok(g_cfg.queue_key_path, g_cfg.queue_key_proj);
     if (key == (key_t)-1) {
         perror("ftok");
         return 1;
@@ -3468,7 +3503,8 @@ int main(int argc, char *argv[]) {
 
     int lock_fd = -1;
     if (is_arbiter) {
-        lock_fd = open(ARBITER_LOCK_PATH, O_CREAT | O_RDWR, 0644);
+
+        lock_fd = open(g_cfg.lock_path, O_CREAT | O_RDWR, 0644);
         if (lock_fd < 0) {
             perror("open lock file");
             return 1;
@@ -3486,7 +3522,8 @@ int main(int argc, char *argv[]) {
     }
 
 
-    int flags = is_arbiter ? (0600 | IPC_CREAT) : 0600;
+
+    int flags = is_arbiter ? (g_cfg.ipc_mode | IPC_CREAT) : g_cfg.ipc_mode;
     int msqid = msgget(key, flags);
     if (msqid < 0) {
         if (!is_arbiter && errno == ENOENT) {
@@ -3506,7 +3543,8 @@ int main(int argc, char *argv[]) {
     if (lock_fd >= 0) {
         flock(lock_fd, LOCK_UN);
         close(lock_fd);
-        unlink(ARBITER_LOCK_PATH);
+
+        unlink(g_cfg.lock_path);
     }
 
     return rc;

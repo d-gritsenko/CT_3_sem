@@ -1,0 +1,390 @@
+#define _DEFAULT_SOURCE
+
+#include "config.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static char *trim_ws(char *s) {
+    while (*s != '\0' && isspace((unsigned char)*s)) {
+        s++;
+    }
+    size_t len = strlen(s);
+    while (len > 0 && isspace((unsigned char)s[len - 1])) {
+        s[--len] = '\0';
+    }
+    return s;
+}
+
+static int parse_int_clamped(const char *s, int min_v, int max_v, int *out) {
+
+    if (s == NULL || s[0] == '\0' || out == NULL) {
+
+        return -1;
+    }
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (end == s || *end != '\0') {
+        return -1;
+    }
+    if (v < min_v) {
+        v = min_v;
+    } else if (v > max_v) {
+        v = max_v;
+    }
+    *out = (int)v;
+    return 0;
+}
+
+static int parse_octal_mode(const char *s, int *out) {
+    if (s == NULL || s[0] == '\0' || out == NULL) {
+        return -1;
+    }
+    char *end = NULL;
+    long v = strtol(s, &end, 8);
+    if (end == s || *end != '\0') {
+        return -1;
+    }
+    if (v != 0600 && v != 0660) {
+        return -1;
+    }
+    *out = (int)v;
+    return 0;
+}
+
+static double clamp_double(double v, double lo, double hi) {
+    if (v < lo) {
+        return lo;
+    }
+    if (v > hi) {
+        return hi;
+    }
+    return v;
+}
+
+static void format_rel_coord(double v, char *buf, size_t sz) {
+    double c = clamp_double(v, 0.0, 1.0);
+    long scaled = (long)(c * 1000000.0 + 0.5);
+    snprintf(buf, sz, "%ld.%06ld", scaled / 1000000L, scaled % 1000000L);
+}
+
+static int parse_rel_coord(const char *s, double *out) {
+    if (s == NULL || s[0] == '\0' || out == NULL) {
+        return -1;
+    }
+    double val = 0.0;
+    double frac = 0.1;
+    int seen_dot = 0;
+    int seen_digit = 0;
+    for (size_t i = 0; s[i] != '\0'; i++) {
+        char c = s[i];
+        if (c >= '0' && c <= '9') {
+            seen_digit = 1;
+            if (!seen_dot) {
+                val = val * 10.0 + (double)(c - '0');
+            } else {
+                val += (double)(c - '0') * frac;
+                frac *= 0.1;
+            }
+        } else if ((c == '.' || c == ',') && !seen_dot) {
+            seen_dot = 1;
+        } else {
+            return -1;
+        }
+    }
+    if (!seen_digit) {
+        return -1;
+    }
+    *out = val;
+    return 0;
+}
+
+static int is_safe_cfg_user(const char *username) {
+    if (username == NULL || username[0] == '\0') {
+        return 0;
+    }
+    for (size_t i = 0; username[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)username[i];
+        if (c == '/' || c == '\\' || c == '.' || c <= 32 || c == 127) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+void server_config_defaults(struct server_config *cfg) {
+    if (cfg == NULL) {
+        return;
+    }
+    memset(cfg, 0, sizeof(*cfg));
+    snprintf(cfg->queue_key_path, sizeof(cfg->queue_key_path), "/tmp");
+    cfg->queue_key_proj = 'Q';
+    cfg->ipc_mode = 0600;
+    snprintf(cfg->db_path, sizeof(cfg->db_path), "users.db");
+    snprintf(cfg->uploads_dir, sizeof(cfg->uploads_dir), "uploads");
+    snprintf(cfg->backlog_file, sizeof(cfg->backlog_file), "chat_backlog.dat");
+    snprintf(cfg->lock_path, sizeof(cfg->lock_path), "/tmp/queue_arbiter.lock");
+    snprintf(cfg->log_path, sizeof(cfg->log_path), "arbiter.log");
+    cfg->heartbeat_timeout = 10;
+    cfg->heartbeat_interval = 4;
+    cfg->offline_ttl = 60;
+    cfg->flood_window_sec = 5;
+    cfg->flood_max_msgs = 8;
+    cfg->flood_mute_sec = 10;
+    cfg->auth_max_fails = 5;
+    cfg->auth_lock_sec = 30;
+    snprintf(cfg->file_transport, sizeof(cfg->file_transport), "shm");
+    snprintf(cfg->data_socket_path, sizeof(cfg->data_socket_path), "/run/deepspeak/data.sock");
+}
+
+int server_config_load(const char *path, struct server_config *cfg) {
+    if (path == NULL || path[0] == '\0' || cfg == NULL) {
+        return -1;
+    }
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) {
+        return -1;
+    }
+
+    char line[512];
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        char *p = trim_ws(line);
+        if (p[0] == '\0' || p[0] == '#' || p[0] == ';') {
+            continue;
+        }
+        char *eq = strchr(p, '=');
+        if (eq == NULL) {
+            continue;
+        }
+        *eq = '\0';
+        char *key = trim_ws(p);
+        char *val = trim_ws(eq + 1);
+        if (key[0] == '\0' || val[0] == '\0') {
+            continue;
+        }
+
+        if (strcmp(key, "queue_key_path") == 0) {
+            snprintf(cfg->queue_key_path, sizeof(cfg->queue_key_path), "%.*s", CFG_PATH_MAX - 1, val);
+        } else if (strcmp(key, "queue_key_proj") == 0) {
+            cfg->queue_key_proj = (unsigned char)val[0];
+        } else if (strcmp(key, "ipc_mode") == 0) {
+            parse_octal_mode(val, &cfg->ipc_mode);
+        } else if (strcmp(key, "db_path") == 0) {
+            snprintf(cfg->db_path, sizeof(cfg->db_path), "%.*s", CFG_PATH_MAX - 1, val);
+        } else if (strcmp(key, "uploads_dir") == 0) {
+            snprintf(cfg->uploads_dir, sizeof(cfg->uploads_dir), "%.*s", CFG_PATH_MAX - 1, val);
+        } else if (strcmp(key, "backlog_file") == 0) {
+            snprintf(cfg->backlog_file, sizeof(cfg->backlog_file), "%.*s", CFG_PATH_MAX - 1, val);
+        } else if (strcmp(key, "lock_path") == 0) {
+            snprintf(cfg->lock_path, sizeof(cfg->lock_path), "%.*s", CFG_PATH_MAX - 1, val);
+        } else if (strcmp(key, "log_path") == 0) {
+            snprintf(cfg->log_path, sizeof(cfg->log_path), "%.*s", CFG_PATH_MAX - 1, val);
+        } else if (strcmp(key, "heartbeat_timeout") == 0) {
+            parse_int_clamped(val, 4, 300, &cfg->heartbeat_timeout);
+        } else if (strcmp(key, "heartbeat_interval") == 0) {
+            parse_int_clamped(val, 1, 120, &cfg->heartbeat_interval);
+        } else if (strcmp(key, "offline_ttl") == 0) {
+            parse_int_clamped(val, 10, 86400, &cfg->offline_ttl);
+        } else if (strcmp(key, "flood_window_sec") == 0) {
+            parse_int_clamped(val, 1, 60, &cfg->flood_window_sec);
+        } else if (strcmp(key, "flood_max_msgs") == 0) {
+            parse_int_clamped(val, 1, 100, &cfg->flood_max_msgs);
+        } else if (strcmp(key, "flood_mute_sec") == 0) {
+            parse_int_clamped(val, 1, 600, &cfg->flood_mute_sec);
+        } else if (strcmp(key, "auth_max_fails") == 0) {
+            parse_int_clamped(val, 1, 50, &cfg->auth_max_fails);
+        } else if (strcmp(key, "auth_lock_sec") == 0) {
+            parse_int_clamped(val, 5, 3600, &cfg->auth_lock_sec);
+        } else if (strcmp(key, "file_transport") == 0) {
+            if (strcmp(val, "shm") == 0 || strcmp(val, "socket") == 0) {
+                snprintf(cfg->file_transport, sizeof(cfg->file_transport), "%s", val);
+            }
+        } else if (strcmp(key, "data_socket_path") == 0) {
+            snprintf(cfg->data_socket_path, sizeof(cfg->data_socket_path), "%.*s", CFG_PATH_MAX - 1, val);
+        }
+    }
+
+    fclose(fp);
+    return 0;
+}
+
+void server_config_load_auto(struct server_config *cfg) {
+    if (cfg == NULL) {
+        return;
+    }
+    server_config_defaults(cfg);
+    const char *env_path = getenv("DEEPSPEAK_CONF");
+    if (env_path != NULL && env_path[0] != '\0') {
+        if (server_config_load(env_path, cfg) == 0) {
+            return;
+        }
+    }
+    if (server_config_load(CFG_DEFAULT_SERVER_PATH, cfg) == 0) {
+        return;
+    }
+    server_config_load(CFG_SYSTEM_SERVER_PATH, cfg);
+}
+
+void client_config_defaults(struct client_config *cfg) {
+    if (cfg == NULL) {
+        return;
+    }
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->has_geometry = 0;
+    cfg->x_rel = 0.22;
+    cfg->y_rel = 0.18;
+    cfg->w_rel = 0.56;
+    cfg->h_rel = 0.62;
+    cfg->manual_font_size = 0;
+}
+
+static int build_client_cfg_paths(const char *username, char *dir_out, size_t dir_sz,
+                                  char *path_out, size_t path_sz,
+                                  char *tmp_out, size_t tmp_sz) {
+    if (!is_safe_cfg_user(username)) {
+        return -1;
+    }
+    const char *home = getenv("HOME");
+    if (home != NULL && home[0] != '\0') {
+        snprintf(dir_out, dir_sz, "%s/.deepspeak", home);
+    } else {
+        snprintf(dir_out, dir_sz, ".deepspeak");
+    }
+    snprintf(path_out, path_sz, "%s/%s.conf", dir_out, username);
+    if (tmp_out != NULL && tmp_sz > 0) {
+        snprintf(tmp_out, tmp_sz, "%s/%s.conf.tmp", dir_out, username);
+    }
+    return 0;
+}
+
+int client_config_load(const char *username, struct client_config *cfg) {
+    if (cfg == NULL) {
+        return -1;
+    }
+    client_config_defaults(cfg);
+
+    char dir_path[512];
+    char cfg_path[600];
+    if (build_client_cfg_paths(username, dir_path, sizeof(dir_path),
+                               cfg_path, sizeof(cfg_path), NULL, 0) != 0) {
+        return -1;
+    }
+
+    FILE *fp = fopen(cfg_path, "r");
+    if (fp == NULL) {
+        return -1;
+    }
+
+    int got_x = 0;
+    int got_y = 0;
+    int got_w = 0;
+    int got_h = 0;
+
+    char line[256];
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        char *p = trim_ws(line);
+        if (p[0] == '\0' || p[0] == '#' || p[0] == ';') {
+            continue;
+        }
+        char *eq = strchr(p, '=');
+        if (eq == NULL) {
+            continue;
+        }
+        *eq = '\0';
+        char *key = trim_ws(p);
+        char *val = trim_ws(eq + 1);
+        if (key[0] == '\0' || val[0] == '\0') {
+            continue;
+        }
+
+        double dv = 0.0;
+        if (strcmp(key, "x_rel") == 0 && parse_rel_coord(val, &dv) == 0) {
+            cfg->x_rel = clamp_double(dv, 0.0, 0.95);
+            got_x = 1;
+        } else if (strcmp(key, "y_rel") == 0 && parse_rel_coord(val, &dv) == 0) {
+            cfg->y_rel = clamp_double(dv, 0.0, 0.95);
+            got_y = 1;
+        } else if (strcmp(key, "w_rel") == 0 && parse_rel_coord(val, &dv) == 0) {
+            cfg->w_rel = clamp_double(dv, 0.15, 1.0);
+            got_w = 1;
+        } else if (strcmp(key, "h_rel") == 0 && parse_rel_coord(val, &dv) == 0) {
+            cfg->h_rel = clamp_double(dv, 0.15, 1.0);
+            got_h = 1;
+        } else if (strcmp(key, "manual_font_size") == 0) {
+            int fs = 0;
+            if (parse_int_clamped(val, 0, 18, &fs) == 0) {
+                if (fs == 0 || (fs >= 10 && fs <= 18)) {
+                    cfg->manual_font_size = fs;
+                }
+            }
+        }
+    }
+
+    fclose(fp);
+    cfg->has_geometry = (got_x && got_y && got_w && got_h) ? 1 : 0;
+    return 0;
+}
+
+int client_config_save(const char *username, const struct client_config *cfg) {
+    if (cfg == NULL) {
+        return -1;
+    }
+
+    char dir_path[512];
+    char cfg_path[600];
+    char tmp_path[620];
+    if (build_client_cfg_paths(username, dir_path, sizeof(dir_path),
+                               cfg_path, sizeof(cfg_path),
+                               tmp_path, sizeof(tmp_path)) != 0) {
+        return -1;
+    }
+
+    if (mkdir(dir_path, 0700) < 0 && errno != EEXIST) {
+        return -1;
+    }
+    chmod(dir_path, 0700);
+
+    int fd = open(tmp_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    if (fd < 0) {
+        return -1;
+    }
+    fchmod(fd, 0600);
+
+    FILE *fp = fdopen(fd, "w");
+    if (fp == NULL) {
+        close(fd);
+        unlink(tmp_path);
+        return -1;
+    }
+
+    char sx[32];
+    char sy[32];
+    char sw[32];
+    char sh[32];
+    format_rel_coord(cfg->x_rel, sx, sizeof(sx));
+    format_rel_coord(cfg->y_rel, sy, sizeof(sy));
+    format_rel_coord(cfg->w_rel, sw, sizeof(sw));
+    format_rel_coord(cfg->h_rel, sh, sizeof(sh));
+
+    fprintf(fp, "x_rel=%s\n", sx);
+    fprintf(fp, "y_rel=%s\n", sy);
+    fprintf(fp, "w_rel=%s\n", sw);
+    fprintf(fp, "h_rel=%s\n", sh);
+    fprintf(fp, "manual_font_size=%d\n", cfg->manual_font_size);
+
+    int ok = !ferror(fp);
+    if (fclose(fp) != 0) {
+        ok = 0;
+    }
+    if (!ok || rename(tmp_path, cfg_path) != 0) {
+        unlink(tmp_path);
+        return -1;
+    }
+    return 0;
+}

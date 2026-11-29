@@ -24,6 +24,8 @@
 
 #include "crypto.h"
 
+#include "config.h"
+
 #define MAX_DIALOGS (MAX_CLIENTS + MAX_ROOMS + 8)
 #define MAX_PENDING_ACKS 128
 
@@ -198,6 +200,13 @@ static const struct ui_theme g_themes[] = {
 
 static volatile sig_atomic_t g_running = 1;
 static volatile sig_atomic_t g_who_force = 0;
+
+static struct server_config g_srv_cfg;
+
+static struct client_config g_cli_cfg;
+static int g_in_chat_mode = 0;
+static gint64 g_geom_lock_until = 0;
+static int g_suppress_scale_save = 0;
 static int g_msqid = -1;
 static long g_my_id = 0;
 
@@ -327,6 +336,11 @@ static void ui_cancel_compose(void);
 static void ui_switch_dialog(const char *peer, int is_room, int set_target);
 
 static void ui_append_sys(const char *tag_name, const char *text);
+
+static void capture_chat_geometry_from_window(void);
+static void save_current_client_config(void);
+static void update_chat_column_margins(int win_w);
+
 static void ui_append_error(const char *text);
 
 
@@ -897,8 +911,22 @@ static int compute_auto_font_size(int width, int height) {
     return sz;
 }
 
+
+static int scale_size_to_combo_idx(int sz) {
+    static const int sizes[] = { 0, 10, 12, 14, 16, 18 };
+    for (int i = 0; i < (int)(sizeof(sizes) / sizeof(sizes[0])); i++) {
+        if (sizes[i] == sz) {
+            return i;
+        }
+    }
+    return 0;
+}
+
 static void on_scale_changed(GtkComboBox *combo, gpointer data) {
     (void)data;
+    if (g_suppress_scale_save) {
+        return;
+    }
     int idx = gtk_combo_box_get_active(combo);
     static const int sizes[] = { 0, 10, 12, 14, 16, 18 };
     if (idx < 0 || idx >= (int)(sizeof(sizes) / sizeof(sizes[0]))) {
@@ -913,8 +941,189 @@ static void on_scale_changed(GtkComboBox *combo, gpointer data) {
         gtk_window_get_size(GTK_WINDOW(w_window), &w, &h);
         apply_font_size(compute_auto_font_size(w, h));
     }
+    g_cli_cfg.manual_font_size = g_manual_font_size;
+    save_current_client_config();
 }
 
+static void get_monitor_workarea(GtkWidget *win, GdkRectangle *wa) {
+    wa->x = 0;
+    wa->y = 0;
+    wa->width = 1920;
+    wa->height = 1080;
+    GdkDisplay *disp = gdk_display_get_default();
+    if (disp == NULL) {
+        return;
+    }
+    GdkMonitor *mon = NULL;
+    if (win != NULL && gtk_widget_get_window(win) != NULL) {
+        mon = gdk_display_get_monitor_at_window(disp, gtk_widget_get_window(win));
+    }
+    if (mon == NULL) {
+        mon = gdk_display_get_primary_monitor(disp);
+    }
+    if (mon == NULL) {
+        mon = gdk_display_get_monitor(disp, 0);
+    }
+    if (mon != NULL) {
+        GdkRectangle tmp;
+        gdk_monitor_get_workarea(mon, &tmp);
+        if (tmp.width > 0 && tmp.height > 0) {
+            *wa = tmp;
+        }
+    }
+}
+
+static void capture_chat_geometry_from_window(void) {
+    if (!g_in_chat_mode || w_window == NULL) {
+        return;
+    }
+    if (gtk_widget_get_window(w_window) == NULL) {
+        return;
+    }
+    GdkRectangle wa;
+    get_monitor_workarea(w_window, &wa);
+    if (wa.width <= 0 || wa.height <= 0) {
+        return;
+    }
+    int x = 0;
+    int y = 0;
+    int w = 0;
+    int h = 0;
+    gtk_window_get_position(GTK_WINDOW(w_window), &x, &y);
+    gtk_window_get_size(GTK_WINDOW(w_window), &w, &h);
+    if (w < 300 || h < 250) {
+        return;
+    }
+    double xr = (double)(x - wa.x) / (double)wa.width;
+    double yr = (double)(y - wa.y) / (double)wa.height;
+    double wr = (double)w / (double)wa.width;
+    double hr = (double)h / (double)wa.height;
+    if (xr < 0.0) xr = 0.0;
+    if (xr > 0.95) xr = 0.95;
+    if (yr < 0.0) yr = 0.0;
+    if (yr > 0.95) yr = 0.95;
+    if (wr < 0.15) wr = 0.15;
+    if (wr > 1.0) wr = 1.0;
+    if (hr < 0.15) hr = 0.15;
+    if (hr > 1.0) hr = 1.0;
+    g_cli_cfg.x_rel = xr;
+    g_cli_cfg.y_rel = yr;
+    g_cli_cfg.w_rel = wr;
+    g_cli_cfg.h_rel = hr;
+    g_cli_cfg.manual_font_size = g_manual_font_size;
+    g_cli_cfg.has_geometry = 1;
+}
+
+static void save_current_client_config(void) {
+    char cur_name[MAX_NAME];
+    long cur_id = 0;
+    int is_dbg = 0;
+    pthread_mutex_lock(&g_mtx);
+    cur_id = g_my_id;
+    is_dbg = g_is_debug;
+    snprintf(cur_name, sizeof(cur_name), "%.*s", MAX_NAME - 1, g_my_name);
+    pthread_mutex_unlock(&g_mtx);
+
+    if (cur_id <= 0 || is_dbg || cur_name[0] == '\0' || !g_in_chat_mode) {
+        return;
+    }
+    if (g_get_monotonic_time() >= g_geom_lock_until) {
+        capture_chat_geometry_from_window();
+    }
+    g_cli_cfg.manual_font_size = g_manual_font_size;
+    if (g_cli_cfg.has_geometry) {
+        client_config_save(cur_name, &g_cli_cfg);
+    }
+}
+
+static void apply_auth_window_geometry(void) {
+    g_in_chat_mode = 0;
+    g_geom_lock_until = g_get_monotonic_time() + 300000;
+    if (w_window == NULL) {
+        return;
+    }
+    g_manual_font_size = 0;
+    apply_font_size(11);
+    gtk_window_unmaximize(GTK_WINDOW(w_window));
+    GdkRectangle wa;
+    get_monitor_workarea(w_window, &wa);
+    int w = 420;
+    int h = 400;
+    if (w > wa.width - 40) {
+        w = wa.width - 40;
+    }
+    if (h > wa.height - 40) {
+        h = wa.height - 40;
+    }
+    int x = wa.x + (wa.width - w) / 2;
+    int y = wa.y + (wa.height - h) / 2;
+    gtk_window_resize(GTK_WINDOW(w_window), w, h);
+    gtk_window_move(GTK_WINDOW(w_window), x, y);
+}
+
+static void apply_chat_window_geometry(const struct client_config *cfg) {
+    if (w_window == NULL || cfg == NULL) {
+        return;
+    }
+    GdkRectangle wa;
+    get_monitor_workarea(w_window, &wa);
+
+    double wr = cfg->w_rel;
+    double hr = cfg->h_rel;
+    if (wr < 0.25) wr = 0.25;
+    if (wr > 1.0) wr = 1.0;
+    if (hr < 0.25) hr = 0.25;
+    if (hr > 1.0) hr = 1.0;
+
+    int w = (int)(wr * (double)wa.width + 0.5);
+    int h = (int)(hr * (double)wa.height + 0.5);
+    if (w < 640) w = 640;
+    if (w > wa.width) w = wa.width;
+    if (h < 420) h = 420;
+    if (h > wa.height) h = wa.height;
+
+    int x = 0;
+    int y = 0;
+    if (cfg->has_geometry) {
+        x = wa.x + (int)(cfg->x_rel * (double)wa.width + 0.5);
+        y = wa.y + (int)(cfg->y_rel * (double)wa.height + 0.5);
+    } else {
+        x = wa.x + (wa.width - w) / 2;
+        y = wa.y + (wa.height - h) / 2;
+    }
+    if (x < wa.x) x = wa.x;
+    if (y < wa.y) y = wa.y;
+    if (x + w > wa.x + wa.width) x = wa.x + wa.width - w;
+    if (y + h > wa.y + wa.height) y = wa.y + wa.height - h;
+    if (x < wa.x) x = wa.x;
+    if (y < wa.y) y = wa.y;
+
+    g_geom_lock_until = g_get_monotonic_time() + 300000;
+    g_in_chat_mode = 1;
+
+    gtk_window_resize(GTK_WINDOW(w_window), w, h);
+    gtk_window_move(GTK_WINDOW(w_window), x, y);
+
+    g_manual_font_size = cfg->manual_font_size;
+    if (w_scale_combo != NULL) {
+        g_suppress_scale_save = 1;
+        gtk_combo_box_set_active(GTK_COMBO_BOX(w_scale_combo), scale_size_to_combo_idx(g_manual_font_size));
+        g_suppress_scale_save = 0;
+    }
+    if (g_manual_font_size > 0) {
+        apply_font_size(g_manual_font_size);
+    } else {
+        apply_font_size(compute_auto_font_size(w, h));
+    }
+    update_chat_column_margins(w);
+
+    g_cli_cfg.x_rel = (double)(x - wa.x) / (double)wa.width;
+    g_cli_cfg.y_rel = (double)(y - wa.y) / (double)wa.height;
+    g_cli_cfg.w_rel = (double)w / (double)wa.width;
+    g_cli_cfg.h_rel = (double)h / (double)wa.height;
+    g_cli_cfg.manual_font_size = g_manual_font_size;
+    g_cli_cfg.has_geometry = 1;
+}
 static void on_menu_btn_clicked(GtkWidget *widget, gpointer data) {
     (void)widget;
     (void)data;
@@ -3367,6 +3576,12 @@ static void ui_set_connected_state(int connected, const char *name, long id, int
         gtk_entry_set_text(GTK_ENTRY(w_auth_pass), "");
         gtk_stack_set_visible_child_name(GTK_STACK(w_main_stack), "chat");
 
+        client_config_defaults(&g_cli_cfg);
+        if (!is_debug) {
+            client_config_load(name, &g_cli_cfg);
+        }
+        apply_chat_window_geometry(&g_cli_cfg);
+
         if (w_acct_info_lbl != NULL) {
             char acct[128];
             snprintf(acct, sizeof(acct), "%s%s\nID: %ld", name, is_debug ? " [DEBUG]" : "", id);
@@ -3382,6 +3597,9 @@ static void ui_set_connected_state(int connected, const char *name, long id, int
         ui_update_users_list(0, "");
         ui_update_rooms_list(0, "");
         gtk_stack_set_visible_child_name(GTK_STACK(w_main_stack), "auth");
+
+        gtk_window_set_title(GTK_WINDOW(w_window), "DeepSpeak");
+        apply_auth_window_geometry();
         gtk_widget_grab_focus(w_auth_user);
     }
 }
@@ -3574,7 +3792,9 @@ static gboolean ui_handle_event(gpointer user_data) {
         ui_update_users_list(ev->msg_id, ev->text);
     } else if (ev->kind == EV_ROOMS) {
         ui_update_rooms_list(ev->msg_id, ev->text);
+
     } else if (ev->kind == EV_LOST) {
+        save_current_client_config();
         pthread_mutex_lock(&g_mtx);
         g_my_id = 0;
         g_is_debug = 0;
@@ -3799,7 +4019,8 @@ static void *heartbeat_worker(void *arg) {
             continue;
         }
 
-        if (hb_ticks >= HEARTBEAT_INTERVAL * 10) {
+
+        if (hb_ticks >= g_srv_cfg.heartbeat_interval * 10) {
             hb_ticks = 0;
             memset(&hb, 0, sizeof(hb));
             hb.mtype = ARBITER_TYPE;
@@ -4088,6 +4309,8 @@ static void on_logout_clicked(GtkWidget *widget, gpointer data) {
     if (w_menu_popover != NULL) {
         gtk_popover_popdown(GTK_POPOVER(w_menu_popover));
     }
+
+    save_current_client_config();
     send_logout();
     ui_set_connected_state(0, "", 0, 0);
 }
@@ -4559,12 +4782,27 @@ static gboolean on_window_configure(GtkWidget *widget, GdkEventConfigure *event,
     if (w <= 0 || h <= 0) {
         return FALSE;
     }
+
+    if (!g_in_chat_mode) {
+        return FALSE;
+    }
     if (g_manual_font_size <= 0) {
         apply_font_size(compute_auto_font_size(w, h));
     }
     update_chat_column_margins(w);
+    if (g_get_monotonic_time() >= g_geom_lock_until) {
+        capture_chat_geometry_from_window();
+    }
     return FALSE;
+}
 
+
+static gboolean on_window_delete_event(GtkWidget *widget, GdkEvent *event, gpointer data) {
+    (void)widget;
+    (void)event;
+    (void)data;
+    save_current_client_config();
+    return FALSE;
 }
 
 static void on_window_destroy(GtkWidget *widget, gpointer data) {
@@ -4627,7 +4865,9 @@ static void on_window_destroy(GtkWidget *widget, gpointer data) {
         g_typing_timer_id = 0;
     }
 
+
     ui_stop_auth_lock_timer();
+    save_current_client_config();
     send_logout();
 
 
@@ -4653,12 +4893,18 @@ static void build_ui(void) {
 
     w_window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(w_window), "DeepSpeak");
-    gtk_window_set_default_size(GTK_WINDOW(w_window), 820, 500);
+
+    gtk_window_set_default_size(GTK_WINDOW(w_window), 420, 400);
+    gtk_window_set_position(GTK_WINDOW(w_window), GTK_WIN_POS_CENTER);
     g_signal_connect(w_window, "destroy", G_CALLBACK(on_window_destroy), NULL);
+
+    g_signal_connect(w_window, "delete-event", G_CALLBACK(on_window_delete_event), NULL);
 
     g_signal_connect(w_window, "configure-event", G_CALLBACK(on_window_configure), NULL);
 
     w_main_stack = gtk_stack_new();
+
+    gtk_stack_set_homogeneous(GTK_STACK(w_main_stack), FALSE);
     gtk_stack_set_transition_type(GTK_STACK(w_main_stack), GTK_STACK_TRANSITION_TYPE_CROSSFADE);
     gtk_stack_set_transition_duration(GTK_STACK(w_main_stack), 150);
     gtk_container_add(GTK_CONTAINER(w_window), w_main_stack);
@@ -5052,14 +5298,19 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    key_t key = ftok(QUEUE_KEY_PATH, QUEUE_KEY_PROJ);
+
+    server_config_load_auto(&g_srv_cfg);
+
+
+    key_t key = ftok(g_srv_cfg.queue_key_path, g_srv_cfg.queue_key_proj);
     if (key == (key_t)-1) {
         perror("ftok");
         return 1;
     }
 
 
-    g_msqid = msgget(key, 0600);
+
+    g_msqid = msgget(key, g_srv_cfg.ipc_mode);
     if (g_msqid < 0) {
         GtkWidget *dlg = gtk_message_dialog_new(
             NULL,

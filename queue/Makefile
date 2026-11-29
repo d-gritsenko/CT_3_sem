@@ -7,13 +7,13 @@ GTK_LIBS = $(shell pkg-config --libs gtk+-3.0)
 
 all: extraq gui_client
 
-extraq: extraq.c db.c crypto.c db.h crypto.h protocol.h
-	$(CC) $(CFLAGS) extraq.c db.c crypto.c -o extraq -lsqlite3 -lsodium
+extraq: extraq.c db.c crypto.c config.c db.h crypto.h config.h protocol.h
+	$(CC) $(CFLAGS) extraq.c db.c crypto.c config.c -o extraq -lsqlite3 -lsodium
 
 gui: gui_client
 
-gui_client: gui_client.c crypto.c crypto.h protocol.h
-	$(CC) $(CFLAGS) $(GTK_CFLAGS) gui_client.c crypto.c -o gui_client $(GTK_LIBS) -lsodium
+gui_client: gui_client.c crypto.c config.c crypto.h config.h protocol.h
+	$(CC) $(CFLAGS) $(GTK_CFLAGS) gui_client.c crypto.c config.c -o gui_client $(GTK_LIBS) -lsodium
 
 clean:
 	rm -f extraq gui_client
