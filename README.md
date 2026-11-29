@@ -16,3 +16,12 @@
 ```bash
 sudo apt update
 sudo apt install libsqlite3-dev libsodium-dev libgtk-3-dev pkg-config
+```
+
+## Сборка
+
+Для сборки любого проекта перейдите в нужную директорию и используйте её `Makefile`:
+
+```bash
+cd queue && make
+```
