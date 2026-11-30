@@ -1,6 +1,6 @@
 #define _DEFAULT_SOURCE
 
-#include "config.h"
+#include "common/config.h"
 
 #include <ctype.h>
 #include <errno.h>

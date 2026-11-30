@@ -1,6 +1,6 @@
 #define _DEFAULT_SOURCE
 
-#include "crypto.h"
+#include "common/crypto.h"
 
 #include <errno.h>
 #include <fcntl.h>

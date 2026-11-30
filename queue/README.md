@@ -2,27 +2,27 @@
 
 Локальный многопользовательский мессенджер на C для Linux поверх очереди сообщений System V (`sys/msg.h`), разделяемой памяти (`sys/shm.h`), SQLite3 и libsodium. Работает как изолированный системный сервис `systemd` (или в локальном режиме) и поддерживает два совместимых клиента: терминальный CLI и десктопный GUI на GTK 3.
 
-## Состав
+## Архитектура и структура проекта
 
-- `protocol.h` — общий бинарный протокол: `struct qmsg` (включая `session_token`), коды команд (`CMD_*`), лимиты (`MAX_CLIENTS 64`, `MAX_ROOMS 16`, `MAX_TEXT 1024`), хелперы `shm` (с проверкой размера через `IPC_STAT` и поддержкой групповых прав `0660` для группы `deepspeak`), парсеры маркеров вложений/цитат и безопасная UTF-8 обрезка (`copy_utf8_safe`).
-- `config.h` / `config.c` — загрузка конфигурации сервера с приоритетом `DEEPSPEAK_CONF` → `./deepspeak.conf` → `/etc/deepspeak/deepspeak.conf` и хранение пользовательских настроек GUI в `~/.deepspeak/<user>.conf` (`0600`): относительная геометрия окна и масштаб шрифта.
-- `db.h` / `db.c` — слой хранения на SQLite3 (`users.db`, права `0600`, режим WAL):
-  - учётные записи с хешированием паролей через **Argon2id** (`libsodium`) и прозрачной авто-миграцией старых хешей при входе;
-  - проверка существования пользователей (`db_user_exists`);
-  - история личных сообщений (DM) и комнат, статусы прочтения, флаги редактирования и транзакционное локальное удаление (`BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`);
-  - хранение публичных ключей (`pubkey`), состава комнат, метаданных (владелец, топик, закреплённое сообщение), выбранной темы и таблицы прав доступа к вложениям (`files`).
-- `crypto.h` / `crypto.c` — модуль сквозного шифрования (E2EE) на базе libsodium (X25519 + XSalsa20-Poly1305):
-  - генерация, проверка целостности и атомарная запись пары ключей в `~/.deepspeak/<user>.key` (`0600`);
-  - пиннинг ключей собеседников по модели **TOFU** в `~/.deepspeak/<user>.known_keys` (`0600`, функции `e2e_tofu_verify` и `e2e_tofu_trust`);
-  - строгое шифрование DM (`[[E2E:<base64>]]`) без молчаливого отката в открытый текст и с затиранием чувствительных буферов через `sodium_memzero()`;
-  - расчёт симметричного отпечатка ключей (`e2e_fingerprint`).
-- `extraq.c` — «слепой» процесс-арбитр (`arbiter` / `daemon` / `stop` / `status`) и многопоточный консольный клиент (`client`):
-  - защита от повторного запуска через `flock`, синхронизация готовности демона через `pipe` после инициализации БД, автоматическое отключение ANSI-цветов при `!isatty(STDOUT_FILENO)` и построчная буферизация `stdout` для `journald`;
-  - изоляция IPC-очереди (`0660` для группы `deepspeak` в системном режиме или `0600` локально) и 64-битные сессионные токены из `/dev/urandom`;
-  - проверка существования получателя (`user not found`), ACL на скачивание вложений (`access denied`), антифлуд и защита от брутфорса логина.
-- `gui_client.c` — десктопный клиент на GTK 3.
-- `deepspeak.service` и `deepspeak.conf.example` — unit-файл `systemd` с изоляцией (`ProtectSystem=strict`, `ProtectHome=true`, `NoNewPrivileges=true`, `PrivateTmp=true`) и шаблон системного конфига по FHS.
-- `docs/BRD.md` и `docs/SRD.md` — бизнес- и системные требования к проекту.
+Проект разделён на независимые модули в объектно-ориентированном стиле на C (`DsDatabase`, `DsArbiter`, `DsCliClient`, `DsGuiApp`) без изменяемого глобального состояния:
+
+- `include/common/` и `src/common/` — базовый переиспользуемый слой:
+  - `protocol.h` — бинарный протокол: `struct qmsg` (включая `session_token`), коды команд (`CMD_*`), лимиты (`MAX_CLIENTS 64`, `MAX_ROOMS 16`, `MAX_TEXT 1024`), хелперы `shm` (`IPC_STAT`, права `0660` для группы `deepspeak`), парсеры маркеров вложений/цитат и безопасная UTF-8 обрезка (`copy_utf8_safe`);
+  - `config.h` / `config.c` — загрузка конфигурации сервера с приоритетом `DEEPSPEAK_CONF` → `./deepspeak.conf` → `/etc/deepspeak/deepspeak.conf` и хранение пользовательских настроек GUI в `~/.deepspeak/<user>.conf` (`0600`);
+  - `crypto.h` / `crypto.c` — сквозное шифрование (E2EE) на базе libsodium (X25519 + XSalsa20-Poly1305): генерация и атомарное сохранение ключей (`0600`), TOFU-пиннинг (`~/.deepspeak/<user>.known_keys`), строгое шифрование DM (`[[E2E:<base64>]]`), затирание чувствительных буферов (`e2e_zero`) и отпечатки ключей;
+  - `client_ipc.h` / `client_ipc.c` — общие IPC-вызовы клиентов (`ipc_wait_reply`, `ipc_send_retry`, heartbeat, ack, pubkey);
+  - `log_util.h` / `log_util.c` — потокобезопасное логирование (`ds_printf`) с автоматическим отключением ANSI-цветов при `!isatty(STDOUT_FILENO)`.
+- `include/server/` и `src/server/` — серверная часть:
+  - `db.h` / `db.c` (`DsDatabase`) — слой хранения на SQLite3 (`users.db`, права `0600`, WAL): пароли **Argon2id** с авто-миграцией, история DM и комнат, статусы прочтения, флаги редактирования, транзакционное локальное удаление (`BEGIN IMMEDIATE`), метаданные комнат и ACL вложений;
+  - `arbiter.h` / `arbiter.c` (`DsArbiter`) — «слепой» процесс-арбитр с декомпозированными обработчиками команд, защитой от повторного запуска (`flock`), синхронизацией готовности через `pipe`, 64-битными токенами сессий, проверкой существования получателей и ACL, антифлудом и защитой от брутфорса;
+  - `main_extraq.c` — точка входа `bin/extraq` (`arbiter` / `daemon` / `stop` / `status` / `client`).
+- `include/cli/` и `src/cli/` — терминальный клиент:
+  - `cli_client.h` / `cli_client.c` (`DsCliClient`) — многопоточный консольный клиент поверх IPC.
+- `include/gui/` и `src/gui/` — десктопный клиент на GTK 3:
+  - `gui_app.h`, `gui_main.c`, `gui_theme.c`, `gui_workers.c`, `gui_sidebar.c`, `gui_chat.c` (`DsGuiApp`) — графический интерфейс с фоновыми потоками приёма и heartbeat.
+- `deploy/` — `deepspeak.service` (unit-файл `systemd` с изоляцией `ProtectSystem=strict`, `ProtectHome=true`, `NoNewPrivileges=true`, `PrivateTmp=true`) и `deepspeak.conf.example`.
+- `tests/` — модульные тесты ядра (`test_core.c`: протокол, конфиги, E2EE/TOFU, SQLite `:memory:` БД).
+- `docs/` — требования к проекту (`BRD.md`, `SRD.md`).
 
 ## Зависимости
 
@@ -31,13 +31,14 @@ sudo apt update
 sudo apt install libsqlite3-dev libsodium-dev libgtk-3-dev pkg-config
 ```
 
-## Сборка и системная установка (`systemd`)
+## Сборка, тесты и системная установка (`systemd`)
 
 ```bash
-make                # собрать extraq и gui_client
+make                # собрать bin/extraq и bin/gui_client
 make extraq         # собрать только арбитр и CLI-клиент (без GTK)
 make gui            # собрать только графический клиент
-make clean          # удалить локальные бинарники
+make test           # собрать и запустить модульные тесты (build/test_core)
+make clean          # удалить build/ и bin/
 sudo make install   # установить бинарники, конфиг, каталоги FHS и deepspeak.service
 sudo make uninstall # удалить сервис и бинарники (конфиг и БД сохраняются)
 ```
@@ -71,10 +72,10 @@ ipcs -q
 ### Локальный запуск (для отладки без `systemd`)
 
 ```bash
-./extraq daemon   # запуск в фоне (логи в arbiter.log)
-./extraq status   # проверить статус и PID
-./extraq stop     # корректно остановить по SIGTERM
-./extraq arbiter  # запуск в текущем терминале
+./bin/extraq daemon   # запуск в фоне (логи в arbiter.log)
+./bin/extraq status   # проверить статус и PID
+./bin/extraq stop     # корректно остановить по SIGTERM
+./bin/extraq arbiter  # запуск в текущем терминале
 ```
 
 ## Использование клиентов
@@ -82,7 +83,7 @@ ipcs -q
 ### Графический клиент (GTK 3)
 
 ```bash
-gui_client &
+./bin/gui_client &    # или gui_client & после sudo make install
 ```
 
 Основные возможности:
@@ -97,7 +98,7 @@ gui_client &
 ### Консольный клиент (терминал)
 
 ```bash
-extraq client
+./bin/extraq client   # или extraq client после sudo make install
 ```
 
 Команды:

@@ -1,7 +1,50 @@
 CC = gcc
-CFLAGS = -Wall -Wextra -pthread
+CFLAGS = -Wall -Wextra -std=c11 -pthread -Iinclude -MMD -MP
 GTK_CFLAGS = $(shell pkg-config --cflags gtk+-3.0)
 GTK_LIBS = $(shell pkg-config --libs gtk+-3.0)
+
+BUILD_DIR = build
+BIN_DIR = bin
+
+EXTRAQ_BIN = $(BIN_DIR)/extraq
+GUI_BIN = $(BIN_DIR)/gui_client
+TEST_BIN = $(BUILD_DIR)/test_core
+
+COMMON_SRCS = \
+	src/common/config.c \
+	src/common/crypto.c \
+	src/common/client_ipc.c \
+	src/common/log_util.c
+
+SERVER_SRCS = \
+	src/server/db.c \
+	src/server/arbiter.c \
+	src/server/main_extraq.c
+
+CLI_SRCS = \
+	src/cli/cli_client.c
+
+GUI_SRCS = \
+	src/gui/gui_main.c \
+	src/gui/gui_theme.c \
+	src/gui/gui_workers.c \
+	src/gui/gui_sidebar.c \
+	src/gui/gui_chat.c
+
+EXTRAQ_SRCS = $(COMMON_SRCS) $(SERVER_SRCS) $(CLI_SRCS)
+GUI_ALL_SRCS = $(COMMON_SRCS) $(GUI_SRCS)
+TEST_SRCS = \
+	src/common/config.c \
+	src/common/crypto.c \
+	src/server/db.c \
+	tests/test_core.c
+
+EXTRAQ_OBJS = $(patsubst src/%.c,$(BUILD_DIR)/extraq/%.o,$(EXTRAQ_SRCS))
+GUI_OBJS = $(patsubst src/%.c,$(BUILD_DIR)/gui/%.o,$(GUI_ALL_SRCS))
+TEST_OBJS = \
+	$(patsubst src/%.c,$(BUILD_DIR)/test/%.o,$(filter src/%,$(TEST_SRCS))) \
+	$(patsubst tests/%.c,$(BUILD_DIR)/test/%.o,$(filter tests/%,$(TEST_SRCS)))
+DEPS = $(EXTRAQ_OBJS:.o=.d) $(GUI_OBJS:.o=.d) $(TEST_OBJS:.o=.d)
 
 PREFIX ?= /usr/local
 BINDIR = $(PREFIX)/bin
@@ -9,30 +52,57 @@ SYSCONFDIR = /etc/deepspeak
 STATEDIR = /var/lib/deepspeak
 UNITDIR = /etc/systemd/system
 
-.PHONY: all extraq gui clean install uninstall
+.PHONY: all extraq gui test clean install uninstall
 
-all: extraq gui_client
+all: $(EXTRAQ_BIN) $(GUI_BIN)
 
-extraq: extraq.c db.c crypto.c config.c db.h crypto.h config.h protocol.h
-	$(CC) $(CFLAGS) extraq.c db.c crypto.c config.c -o extraq -lsqlite3 -lsodium
+extraq: $(EXTRAQ_BIN)
 
-gui: gui_client
+gui: $(GUI_BIN)
 
-gui_client: gui_client.c crypto.c config.c crypto.h config.h protocol.h
-	$(CC) $(CFLAGS) $(GTK_CFLAGS) gui_client.c crypto.c config.c -o gui_client $(GTK_LIBS) -lsodium
+test: $(TEST_BIN)
+	./$(TEST_BIN)
+
+$(EXTRAQ_BIN): $(EXTRAQ_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(EXTRAQ_OBJS) -o $@ -lsqlite3 -lsodium
+
+$(GUI_BIN): $(GUI_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(GUI_OBJS) -o $@ $(GTK_LIBS) -lsodium
+
+$(TEST_BIN): $(TEST_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(TEST_OBJS) -o $@ -lsqlite3 -lsodium
+
+$(BUILD_DIR)/extraq/%.o: src/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/gui/%.o: src/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(GTK_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/test/%.o: src/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/test/%.o: tests/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
 
 install: all
 	getent group deepspeak >/dev/null || groupadd --system deepspeak
 	id -u deepspeak >/dev/null 2>&1 || useradd --system --gid deepspeak --home-dir $(STATEDIR) --shell /usr/sbin/nologin --no-create-home deepspeak
-	install -Dm755 extraq $(BINDIR)/extraq
-	install -Dm755 gui_client $(BINDIR)/gui_client
+	install -Dm755 $(EXTRAQ_BIN) $(BINDIR)/extraq
+	install -Dm755 $(GUI_BIN) $(BINDIR)/gui_client
 	install -d -m 0750 -o root -g deepspeak $(SYSCONFDIR)
 	install -d -m 0700 -o deepspeak -g deepspeak $(STATEDIR)
 	install -d -m 0700 -o deepspeak -g deepspeak $(STATEDIR)/uploads
 	if [ ! -f $(SYSCONFDIR)/deepspeak.conf ]; then \
-		install -m 0640 -o root -g deepspeak deepspeak.conf.example $(SYSCONFDIR)/deepspeak.conf; \
+		install -m 0640 -o root -g deepspeak deploy/deepspeak.conf.example $(SYSCONFDIR)/deepspeak.conf; \
 	fi
-	install -Dm644 deepspeak.service $(UNITDIR)/deepspeak.service
+	install -Dm644 deploy/deepspeak.service $(UNITDIR)/deepspeak.service
 	systemctl daemon-reload
 	@echo "Installed DeepSpeak. Next steps:"
 	@echo "  sudo usermod -aG deepspeak <your_user>"
@@ -46,4 +116,6 @@ uninstall:
 	@echo "Uninstalled binaries and service. Config ($(SYSCONFDIR)) and data ($(STATEDIR)) were kept."
 
 clean:
-	rm -f extraq gui_client
+	rm -rf $(BUILD_DIR) $(BIN_DIR) extraq gui_client
+
+-include $(DEPS)

@@ -1,7 +1,10 @@
 2_Q
 extraq
 gui_client
+build/
+bin/
 *.o
+*.d
 *.out
 core
 vgcore.*

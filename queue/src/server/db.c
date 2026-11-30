@@ -1,22 +1,23 @@
 #define _DEFAULT_SOURCE
 
-#include "db.h"
-#include "protocol.h"
+#include "server/db.h"
+#include "common/protocol.h"
 
 #include <fcntl.h>
-#include <sqlite3.h>
-
 #include <sodium.h>
-#include <sys/stat.h>
+#include <sqlite3.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
-static sqlite3 *g_db = NULL;
+struct DsDatabase {
+    sqlite3 *conn;
+};
 
 static uint64_t rotl64(uint64_t x, int r) {
     return (x << r) | (x >> (64 - r));
@@ -31,8 +32,7 @@ static uint64_t mix64(uint64_t x) {
     return x;
 }
 
-
-static void hash_password(const char *salt, const char *password, char out_hex[65]) {
+static void hash_legacy_password(const char *salt, const char *password, char out_hex[65]) {
     uint64_t s[4] = {
         0x243f6a8885a308d3ULL,
         0x13198a2e03707344ULL,
@@ -76,14 +76,7 @@ static int const_time_eq(const char *a, const char *b) {
     return diff == 0;
 }
 
-int db_is_debug_name(const char *username) {
-    if (username == NULL) {
-        return 0;
-    }
-    return strncasecmp(username, "user", 4) == 0;
-}
-
-int db_check_debug_pass(const char *password) {
+int ds_db_check_debug_pass(const char *password) {
     if (password == NULL) {
         return 0;
     }
@@ -94,9 +87,9 @@ int db_check_debug_pass(const char *password) {
     return const_time_eq(password, expected);
 }
 
-static void seed_default_users_if_empty(void) {
+static void seed_default_users_if_empty(DsDatabase *db) {
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(g_db, "SELECT COUNT(*) FROM users;", -1, &stmt, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db->conn, "SELECT COUNT(*) FROM users;", -1, &stmt, NULL) != SQLITE_OK) {
         return;
     }
     int count = -1;
@@ -107,27 +100,38 @@ static void seed_default_users_if_empty(void) {
 
     if (count == 0) {
         char err[64];
-        db_register_user("dmitry", "123456", err, sizeof(err));
-        db_register_user("alice", "alice123", err, sizeof(err));
-        db_register_user("bob", "bob123", err, sizeof(err));
+        ds_db_register_user(db, "dmitry", "123456", err, sizeof(err));
+        ds_db_register_user(db, "alice", "alice123", err, sizeof(err));
+        ds_db_register_user(db, "bob", "bob123", err, sizeof(err));
     }
 }
 
-
-int db_init(const char *path, int seed_demo) {
-    if (sqlite3_open(path, &g_db) != SQLITE_OK) {
-        fprintf(stderr, "sqlite3_open(%s) failed: %s\n",
-                path, g_db != NULL ? sqlite3_errmsg(g_db) : "out of memory");
-        if (g_db != NULL) {
-            sqlite3_close(g_db);
-            g_db = NULL;
-        }
-        return -1;
+DsDatabase *ds_db_open(const char *path, int seed_demo) {
+    if (path == NULL || path[0] == '\0') {
+        return NULL;
     }
 
-    chmod(path, 0600);
-    sqlite3_exec(g_db, "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;", NULL, NULL, NULL);
-    {
+    DsDatabase *db = calloc(1, sizeof(*db));
+    if (db == NULL) {
+        return NULL;
+    }
+
+    if (sqlite3_open(path, &db->conn) != SQLITE_OK) {
+        fprintf(stderr, "sqlite3_open(%s) failed: %s\n",
+                path, db->conn != NULL ? sqlite3_errmsg(db->conn) : "out of memory");
+        if (db->conn != NULL) {
+            sqlite3_close(db->conn);
+        }
+        free(db);
+        return NULL;
+    }
+
+    int is_mem = (strcmp(path, ":memory:") == 0);
+    if (!is_mem) {
+        chmod(path, 0600);
+    }
+    sqlite3_exec(db->conn, "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;", NULL, NULL, NULL);
+    if (!is_mem) {
         char aux_path[300];
         snprintf(aux_path, sizeof(aux_path), "%s-wal", path);
         chmod(aux_path, 0600);
@@ -141,7 +145,6 @@ int db_init(const char *path, int seed_demo) {
         "  username TEXT UNIQUE NOT NULL,"
         "  salt TEXT NOT NULL,"
         "  pass_hash TEXT NOT NULL,"
-
         "  theme_id INTEGER NOT NULL DEFAULT 0,"
         "  pubkey TEXT NOT NULL DEFAULT '',"
         "  created_at INTEGER NOT NULL"
@@ -153,14 +156,9 @@ int db_init(const char *path, int seed_demo) {
         "  text TEXT NOT NULL,"
         "  created_at INTEGER NOT NULL,"
         "  deleted_by_sender INTEGER NOT NULL DEFAULT 0,"
-
         "  deleted_by_receiver INTEGER NOT NULL DEFAULT 0,"
-
-
         "  is_read INTEGER NOT NULL DEFAULT 0,"
-
         "  is_edited INTEGER NOT NULL DEFAULT 0"
-
         ");"
         "CREATE INDEX IF NOT EXISTS idx_messages_pair ON messages(sender, receiver);"
         "CREATE TABLE IF NOT EXISTS room_messages ("
@@ -168,9 +166,7 @@ int db_init(const char *path, int seed_demo) {
         "  room TEXT NOT NULL,"
         "  sender TEXT NOT NULL,"
         "  text TEXT NOT NULL,"
-
         "  created_at INTEGER NOT NULL,"
-
         "  is_edited INTEGER NOT NULL DEFAULT 0"
         ");"
         "CREATE INDEX IF NOT EXISTS idx_room_messages_room ON room_messages(room);"
@@ -184,9 +180,7 @@ int db_init(const char *path, int seed_demo) {
         "  username TEXT NOT NULL,"
         "  cleared_at INTEGER NOT NULL,"
         "  PRIMARY KEY(room, username)"
-
         ");"
-
         "CREATE TABLE IF NOT EXISTS room_read ("
         "  room TEXT NOT NULL,"
         "  username TEXT NOT NULL,"
@@ -208,38 +202,39 @@ int db_init(const char *path, int seed_demo) {
         ");";
 
     char *errmsg = NULL;
-    if (sqlite3_exec(g_db, sql, NULL, NULL, &errmsg) != SQLITE_OK) {
+    if (sqlite3_exec(db->conn, sql, NULL, NULL, &errmsg) != SQLITE_OK) {
         fprintf(stderr, "sqlite3_exec failed: %s\n", errmsg != NULL ? errmsg : "unknown");
         sqlite3_free(errmsg);
-        sqlite3_close(g_db);
-        g_db = NULL;
-        return -1;
+        sqlite3_close(db->conn);
+        free(db);
+        return NULL;
     }
 
-
-    sqlite3_exec(g_db, "ALTER TABLE messages ADD COLUMN is_read INTEGER NOT NULL DEFAULT 0;", NULL, NULL, NULL);
-
-    sqlite3_exec(g_db, "ALTER TABLE messages ADD COLUMN is_edited INTEGER NOT NULL DEFAULT 0;", NULL, NULL, NULL);
-    sqlite3_exec(g_db, "ALTER TABLE room_messages ADD COLUMN is_edited INTEGER NOT NULL DEFAULT 0;", NULL, NULL, NULL);
-
-    sqlite3_exec(g_db, "ALTER TABLE users ADD COLUMN pubkey TEXT NOT NULL DEFAULT '';", NULL, NULL, NULL);
-
+    sqlite3_exec(db->conn, "ALTER TABLE messages ADD COLUMN is_read INTEGER NOT NULL DEFAULT 0;", NULL, NULL, NULL);
+    sqlite3_exec(db->conn, "ALTER TABLE messages ADD COLUMN is_edited INTEGER NOT NULL DEFAULT 0;", NULL, NULL, NULL);
+    sqlite3_exec(db->conn, "ALTER TABLE room_messages ADD COLUMN is_edited INTEGER NOT NULL DEFAULT 0;", NULL, NULL, NULL);
+    sqlite3_exec(db->conn, "ALTER TABLE users ADD COLUMN pubkey TEXT NOT NULL DEFAULT '';", NULL, NULL, NULL);
 
     if (seed_demo) {
-        seed_default_users_if_empty();
+        seed_default_users_if_empty(db);
     }
-    return 0;
+    return db;
 }
 
-void db_close(void) {
-    if (g_db != NULL) {
-        sqlite3_close(g_db);
-        g_db = NULL;
+void ds_db_close(DsDatabase *db) {
+    if (db == NULL) {
+        return;
     }
+    if (db->conn != NULL) {
+        sqlite3_close(db->conn);
+        db->conn = NULL;
+    }
+    free(db);
 }
 
-int db_register_user(const char *username, const char *password, char *err_buf, size_t err_size) {
-    if (g_db == NULL) {
+int ds_db_register_user(DsDatabase *db, const char *username, const char *password,
+                        char *err_buf, size_t err_size) {
+    if (db == NULL || db->conn == NULL) {
         snprintf(err_buf, err_size, "database unavailable");
         return -1;
     }
@@ -251,7 +246,7 @@ int db_register_user(const char *username, const char *password, char *err_buf, 
         snprintf(err_buf, err_size, "reserved name");
         return -1;
     }
-    if (db_is_debug_name(username)) {
+    if (is_debug_username(username)) {
         snprintf(err_buf, err_size, "prefix 'user' is reserved for debug");
         return -1;
     }
@@ -259,7 +254,6 @@ int db_register_user(const char *username, const char *password, char *err_buf, 
         snprintf(err_buf, err_size, "password must be 4..63 chars");
         return -1;
     }
-
 
     char argon_hash[crypto_pwhash_STRBYTES];
     if (crypto_pwhash_str(argon_hash, password, strlen(password),
@@ -274,7 +268,7 @@ int db_register_user(const char *username, const char *password, char *err_buf, 
         "VALUES (?1, '', ?2, 0, ?3);";
 
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
         sodium_memzero(argon_hash, sizeof(argon_hash));
         snprintf(err_buf, err_size, "db error");
         return -1;
@@ -300,11 +294,12 @@ int db_register_user(const char *username, const char *password, char *err_buf, 
     return 0;
 }
 
-int db_verify_user(const char *username, const char *password, int *out_theme_id, char *err_buf, size_t err_size) {
+int ds_db_verify_user(DsDatabase *db, const char *username, const char *password,
+                      int *out_theme_id, char *err_buf, size_t err_size) {
     if (out_theme_id != NULL) {
         *out_theme_id = 0;
     }
-    if (g_db == NULL) {
+    if (db == NULL || db->conn == NULL) {
         snprintf(err_buf, err_size, "database unavailable");
         return -1;
     }
@@ -315,7 +310,7 @@ int db_verify_user(const char *username, const char *password, int *out_theme_id
 
     const char *sql = "SELECT salt, pass_hash, theme_id FROM users WHERE username = ?1;";
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
         snprintf(err_buf, err_size, "db error");
         return -1;
     }
@@ -332,14 +327,13 @@ int db_verify_user(const char *username, const char *password, int *out_theme_id
     const char *stored_hash = (const char *)sqlite3_column_text(stmt, 1);
     int theme_id = sqlite3_column_int(stmt, 2);
 
-
     int ok = 0;
     int need_upgrade = 0;
     if (stored_hash != NULL && strncmp(stored_hash, "$argon2id$", 10) == 0) {
         ok = (crypto_pwhash_str_verify(stored_hash, password, strlen(password)) == 0);
     } else if (stored_hash != NULL) {
         char calc_hash[65];
-        hash_password(salt != NULL ? salt : "", password, calc_hash);
+        hash_legacy_password(salt != NULL ? salt : "", password, calc_hash);
         ok = const_time_eq(calc_hash, stored_hash);
         sodium_memzero(calc_hash, sizeof(calc_hash));
         if (ok) {
@@ -359,10 +353,9 @@ int db_verify_user(const char *username, const char *password, int *out_theme_id
                               crypto_pwhash_OPSLIMIT_INTERACTIVE,
                               crypto_pwhash_MEMLIMIT_INTERACTIVE) == 0) {
             sqlite3_stmt *ustmt = NULL;
-            if (sqlite3_prepare_v2(g_db, "UPDATE users SET salt = '', pass_hash = ?1 WHERE username = ?2;",
+            if (sqlite3_prepare_v2(db->conn, "UPDATE users SET salt = '', pass_hash = ?1 WHERE username = ?2;",
                                    -1, &ustmt, NULL) == SQLITE_OK) {
                 sqlite3_bind_text(ustmt, 1, new_hash, -1, SQLITE_TRANSIENT);
-
                 sqlite3_bind_text(ustmt, 2, username, -1, SQLITE_TRANSIENT);
                 sqlite3_step(ustmt);
                 sqlite3_finalize(ustmt);
@@ -377,13 +370,14 @@ int db_verify_user(const char *username, const char *password, int *out_theme_id
     return 0;
 }
 
-int db_user_exists(const char *username) {
-    if (g_db == NULL || username == NULL || username[0] == '\0' || db_is_debug_name(username)) {
+int ds_db_user_exists(DsDatabase *db, const char *username) {
+    if (db == NULL || db->conn == NULL || username == NULL || username[0] == '\0' ||
+        is_debug_username(username)) {
         return 0;
     }
     const char *sql = "SELECT 1 FROM users WHERE username = ?1 LIMIT 1;";
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
         return 0;
     }
     sqlite3_bind_text(stmt, 1, username, -1, SQLITE_TRANSIENT);
@@ -392,17 +386,15 @@ int db_user_exists(const char *username) {
     return exists;
 }
 
-int db_set_theme(const char *username, int theme_id) {
-    if (g_db == NULL || username == NULL || db_is_debug_name(username)) {
+int ds_db_set_theme(DsDatabase *db, const char *username, int theme_id) {
+    if (db == NULL || db->conn == NULL || username == NULL || is_debug_username(username)) {
         return 0;
     }
-
     const char *sql = "UPDATE users SET theme_id = ?1 WHERE username = ?2;";
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
         return -1;
     }
-
     sqlite3_bind_int(stmt, 1, theme_id);
     sqlite3_bind_text(stmt, 2, username, -1, SQLITE_TRANSIENT);
     int rc = sqlite3_step(stmt);
@@ -410,18 +402,16 @@ int db_set_theme(const char *username, int theme_id) {
     return (rc == SQLITE_DONE) ? 0 : -1;
 }
 
-
-int db_set_pubkey(const char *username, const char *pubkey_hex) {
-    if (g_db == NULL || username == NULL || pubkey_hex == NULL || db_is_debug_name(username)) {
+int ds_db_set_pubkey(DsDatabase *db, const char *username, const char *pubkey_hex) {
+    if (db == NULL || db->conn == NULL || username == NULL || pubkey_hex == NULL ||
+        is_debug_username(username)) {
         return 0;
     }
-
     const char *sql = "UPDATE users SET pubkey = ?1 WHERE username = ?2;";
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
         return -1;
     }
-
     sqlite3_bind_text(stmt, 1, pubkey_hex, -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 2, username, -1, SQLITE_TRANSIENT);
     int rc = sqlite3_step(stmt);
@@ -429,20 +419,19 @@ int db_set_pubkey(const char *username, const char *pubkey_hex) {
     return (rc == SQLITE_DONE) ? 0 : -1;
 }
 
-int db_get_pubkey(const char *username, char *out_hex, size_t out_size) {
+int ds_db_get_pubkey(DsDatabase *db, const char *username, char *out_hex, size_t out_size) {
     if (out_hex != NULL && out_size > 0) {
         out_hex[0] = '\0';
     }
-    if (g_db == NULL || username == NULL || out_hex == NULL || out_size == 0 || db_is_debug_name(username)) {
+    if (db == NULL || db->conn == NULL || username == NULL || out_hex == NULL ||
+        out_size == 0 || is_debug_username(username)) {
         return -1;
     }
-
     const char *sql = "SELECT pubkey FROM users WHERE username = ?1;";
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
         return -1;
     }
-
     sqlite3_bind_text(stmt, 1, username, -1, SQLITE_TRANSIENT);
     int found = 0;
     if (sqlite3_step(stmt) == SQLITE_ROW) {
@@ -456,49 +445,41 @@ int db_get_pubkey(const char *username, char *out_hex, size_t out_size) {
     return found ? 0 : -1;
 }
 
-
-long db_save_dm(const char *sender, const char *receiver, const char *text, time_t ts) {
-    if (g_db == NULL || sender == NULL || receiver == NULL || text == NULL) {
+long ds_db_save_dm(DsDatabase *db, const char *sender, const char *receiver,
+                   const char *text, time_t ts) {
+    if (db == NULL || db->conn == NULL || sender == NULL || receiver == NULL || text == NULL) {
         return 0;
     }
-    if (db_is_debug_name(sender) || db_is_debug_name(receiver)) {
+    if (is_debug_username(sender) || is_debug_username(receiver)) {
         return 0;
     }
-
     const char *sql =
         "INSERT INTO messages (sender, receiver, text, created_at) "
         "VALUES (?1, ?2, ?3, ?4);";
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
         return -1;
     }
-
     sqlite3_bind_text(stmt, 1, sender, -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 2, receiver, -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 3, text, -1, SQLITE_TRANSIENT);
     sqlite3_bind_int64(stmt, 4, (sqlite3_int64)ts);
-
     int rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
-
-    return (rc == SQLITE_DONE) ? (long)sqlite3_last_insert_rowid(g_db) : -1;
+    return (rc == SQLITE_DONE) ? (long)sqlite3_last_insert_rowid(db->conn) : -1;
 }
 
-int db_load_dm_history(const char *username, const char *peer_filter,
-                       struct db_msg_record *out, int max_count) {
-    if (g_db == NULL || username == NULL || out == NULL || max_count <= 0) {
+int ds_db_load_dm_history(DsDatabase *db, const char *username, const char *peer_filter,
+                          struct db_msg_record *out, int max_count) {
+    if (db == NULL || db->conn == NULL || username == NULL || out == NULL || max_count <= 0) {
         return 0;
     }
-    if (db_is_debug_name(username)) {
+    if (is_debug_username(username)) {
         return 0;
     }
 
     const char *sql_all =
-
-
         "SELECT id, sender, receiver, text, created_at, is_read, is_edited FROM ("
-
-
         "  SELECT id, sender, receiver, text, created_at, is_read, is_edited FROM messages "
         "  WHERE (sender = ?1 AND deleted_by_sender = 0) "
         "     OR (receiver = ?1 AND deleted_by_receiver = 0) "
@@ -506,11 +487,7 @@ int db_load_dm_history(const char *username, const char *peer_filter,
         ") ORDER BY id ASC;";
 
     const char *sql_peer =
-
-
         "SELECT id, sender, receiver, text, created_at, is_read, is_edited FROM ("
-
-
         "  SELECT id, sender, receiver, text, created_at, is_read, is_edited FROM messages "
         "  WHERE (sender = ?1 AND receiver = ?2 AND deleted_by_sender = 0) "
         "     OR (receiver = ?1 AND sender = ?2 AND deleted_by_receiver = 0) "
@@ -519,7 +496,7 @@ int db_load_dm_history(const char *username, const char *peer_filter,
 
     int has_peer = (peer_filter != NULL && peer_filter[0] != '\0');
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(g_db, has_peer ? sql_peer : sql_all, -1, &stmt, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db->conn, has_peer ? sql_peer : sql_all, -1, &stmt, NULL) != SQLITE_OK) {
         return 0;
     }
 
@@ -533,33 +510,22 @@ int db_load_dm_history(const char *username, const char *peer_filter,
 
     int count = 0;
     while (count < max_count && sqlite3_step(stmt) == SQLITE_ROW) {
-
         sqlite3_int64 msg_id = sqlite3_column_int64(stmt, 0);
-
         const char *sender = (const char *)sqlite3_column_text(stmt, 1);
-
         const char *receiver = (const char *)sqlite3_column_text(stmt, 2);
-
         const char *text = (const char *)sqlite3_column_text(stmt, 3);
-
         sqlite3_int64 ts = sqlite3_column_int64(stmt, 4);
-
         int is_read = sqlite3_column_int(stmt, 5);
-
         int is_edited = sqlite3_column_int(stmt, 6);
 
         if (sender == NULL || receiver == NULL || text == NULL) {
             continue;
         }
-
         const char *peer = (strcmp(sender, username) == 0) ? receiver : sender;
         memset(&out[count], 0, sizeof(out[count]));
-
         out[count].id = (long)msg_id;
         out[count].is_room = 0;
-
         out[count].is_unread = (strcmp(receiver, username) == 0 && is_read == 0) ? 1 : 0;
-
         out[count].is_edited = (is_edited != 0) ? 1 : 0;
         snprintf(out[count].peer, sizeof(out[count].peer), "%.*s", MAX_NAME - 1, peer);
         snprintf(out[count].sender, sizeof(out[count].sender), "%.*s", MAX_NAME - 1, sender);
@@ -572,136 +538,84 @@ int db_load_dm_history(const char *username, const char *peer_filter,
     return count;
 }
 
-
-int db_delete_dm_for_user(const char *username, const char *peer) {
-
-    if (g_db == NULL || username == NULL || peer == NULL || peer[0] == '\0') {
-
+int ds_db_delete_dm_for_user(DsDatabase *db, const char *username, const char *peer) {
+    if (db == NULL || db->conn == NULL || username == NULL || peer == NULL || peer[0] == '\0') {
         return 0;
-
     }
-
-    if (db_is_debug_name(username)) {
-
+    if (is_debug_username(username)) {
         return 0;
-
     }
-
-
-
-    if (sqlite3_exec(g_db, "BEGIN IMMEDIATE;", NULL, NULL, NULL) != SQLITE_OK) {
-
+    if (sqlite3_exec(db->conn, "BEGIN IMMEDIATE;", NULL, NULL, NULL) != SQLITE_OK) {
         return -1;
-
     }
-
-
 
     int ok = 1;
-
     sqlite3_stmt *stmt = NULL;
 
-
-
     const char *sql1 = "UPDATE messages SET deleted_by_sender = 1 WHERE sender = ?1 AND receiver = ?2;";
-
-    if (sqlite3_prepare_v2(g_db, sql1, -1, &stmt, NULL) == SQLITE_OK) {
-
+    if (sqlite3_prepare_v2(db->conn, sql1, -1, &stmt, NULL) == SQLITE_OK) {
         sqlite3_bind_text(stmt, 1, username, -1, SQLITE_TRANSIENT);
-
         sqlite3_bind_text(stmt, 2, peer, -1, SQLITE_TRANSIENT);
-
         if (sqlite3_step(stmt) != SQLITE_DONE) {
-
             ok = 0;
-
         }
-
         sqlite3_finalize(stmt);
-
     } else {
-
         ok = 0;
-
     }
 
-
-
     if (ok) {
-
         const char *sql2 = "UPDATE messages SET deleted_by_receiver = 1 WHERE receiver = ?1 AND sender = ?2;";
-
-        if (sqlite3_prepare_v2(g_db, sql2, -1, &stmt, NULL) == SQLITE_OK) {
-
+        if (sqlite3_prepare_v2(db->conn, sql2, -1, &stmt, NULL) == SQLITE_OK) {
             sqlite3_bind_text(stmt, 1, username, -1, SQLITE_TRANSIENT);
-
             sqlite3_bind_text(stmt, 2, peer, -1, SQLITE_TRANSIENT);
-
             if (sqlite3_step(stmt) != SQLITE_DONE) {
-
                 ok = 0;
-
             }
-
             sqlite3_finalize(stmt);
-
         } else {
-
             ok = 0;
-
         }
-
     }
-
-
 
     if (ok) {
-
-        if (sqlite3_exec(g_db, "DELETE FROM messages WHERE deleted_by_sender = 1 AND deleted_by_receiver = 1;",
-
+        if (sqlite3_exec(db->conn, "DELETE FROM messages WHERE deleted_by_sender = 1 AND deleted_by_receiver = 1;",
                          NULL, NULL, NULL) != SQLITE_OK) {
-
             ok = 0;
-
         }
-
     }
 
-
-
-    if (ok && sqlite3_exec(g_db, "COMMIT;", NULL, NULL, NULL) == SQLITE_OK) {
-
+    if (ok && sqlite3_exec(db->conn, "COMMIT;", NULL, NULL, NULL) == SQLITE_OK) {
         return 0;
-
     }
-
-    sqlite3_exec(g_db, "ROLLBACK;", NULL, NULL, NULL);
+    sqlite3_exec(db->conn, "ROLLBACK;", NULL, NULL, NULL);
     return -1;
-
 }
-int db_mark_dm_read(const char *username, const char *peer) {
-    if (g_db == NULL || username == NULL || peer == NULL || peer[0] == '\0' || db_is_debug_name(username)) {
+
+int ds_db_mark_dm_read(DsDatabase *db, const char *username, const char *peer) {
+    if (db == NULL || db->conn == NULL || username == NULL || peer == NULL ||
+        peer[0] == '\0' || is_debug_username(username)) {
         return 0;
     }
     const char *sql = "UPDATE messages SET is_read = 1 WHERE receiver = ?1 AND sender = ?2 AND is_read = 0;";
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
         return -1;
     }
     sqlite3_bind_text(stmt, 1, username, -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 2, peer, -1, SQLITE_TRANSIENT);
     int rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
-    return (rc == SQLITE_DONE) ? sqlite3_changes(g_db) : -1;
+    return (rc == SQLITE_DONE) ? sqlite3_changes(db->conn) : -1;
 }
 
-int db_room_add_member(const char *room, const char *username) {
-    if (g_db == NULL || room == NULL || username == NULL || db_is_debug_name(username)) {
+int ds_db_room_add_member(DsDatabase *db, const char *room, const char *username) {
+    if (db == NULL || db->conn == NULL || room == NULL || username == NULL || is_debug_username(username)) {
         return 0;
     }
     const char *sql = "INSERT OR IGNORE INTO room_members (room, username) VALUES (?1, ?2);";
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
         return -1;
     }
     sqlite3_bind_text(stmt, 1, room, -1, SQLITE_TRANSIENT);
@@ -711,13 +625,13 @@ int db_room_add_member(const char *room, const char *username) {
     return (rc == SQLITE_DONE) ? 0 : -1;
 }
 
-int db_room_remove_member(const char *room, const char *username) {
-    if (g_db == NULL || room == NULL || username == NULL || db_is_debug_name(username)) {
+int ds_db_room_remove_member(DsDatabase *db, const char *room, const char *username) {
+    if (db == NULL || db->conn == NULL || room == NULL || username == NULL || is_debug_username(username)) {
         return 0;
     }
     const char *sql = "DELETE FROM room_members WHERE room = ?1 AND username = ?2;";
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
         return -1;
     }
     sqlite3_bind_text(stmt, 1, room, -1, SQLITE_TRANSIENT);
@@ -727,13 +641,15 @@ int db_room_remove_member(const char *room, const char *username) {
     return (rc == SQLITE_DONE) ? 0 : -1;
 }
 
-int db_load_user_rooms(const char *username, char rooms_out[][MAX_NAME], int max_rooms) {
-    if (g_db == NULL || username == NULL || rooms_out == NULL || max_rooms <= 0 || db_is_debug_name(username)) {
+int ds_db_load_user_rooms(DsDatabase *db, const char *username,
+                          char rooms_out[][MAX_NAME], int max_rooms) {
+    if (db == NULL || db->conn == NULL || username == NULL || rooms_out == NULL ||
+        max_rooms <= 0 || is_debug_username(username)) {
         return 0;
     }
     const char *sql = "SELECT room FROM room_members WHERE username = ?1 ORDER BY room ASC;";
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
         return 0;
     }
     sqlite3_bind_text(stmt, 1, username, -1, SQLITE_TRANSIENT);
@@ -749,19 +665,19 @@ int db_load_user_rooms(const char *username, char rooms_out[][MAX_NAME], int max
     return count;
 }
 
-
-long db_save_room_msg(const char *room, const char *sender, const char *text, time_t ts) {
-    if (g_db == NULL || room == NULL || sender == NULL || text == NULL) {
+long ds_db_save_room_msg(DsDatabase *db, const char *room, const char *sender,
+                         const char *text, time_t ts) {
+    if (db == NULL || db->conn == NULL || room == NULL || sender == NULL || text == NULL) {
         return 0;
     }
-    if (db_is_debug_name(sender)) {
+    if (is_debug_username(sender)) {
         return 0;
     }
     const char *sql =
         "INSERT INTO room_messages (room, sender, text, created_at) "
         "VALUES (?1, ?2, ?3, ?4);";
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
         return -1;
     }
     sqlite3_bind_text(stmt, 1, room, -1, SQLITE_TRANSIENT);
@@ -770,22 +686,22 @@ long db_save_room_msg(const char *room, const char *sender, const char *text, ti
     sqlite3_bind_int64(stmt, 4, (sqlite3_int64)ts);
     int rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
-
-    return (rc == SQLITE_DONE) ? (long)sqlite3_last_insert_rowid(g_db) : -1;
+    return (rc == SQLITE_DONE) ? (long)sqlite3_last_insert_rowid(db->conn) : -1;
 }
 
-int db_load_room_history(const char *room, const char *username,
-                         struct db_msg_record *out, int max_count) {
-    if (g_db == NULL || room == NULL || username == NULL || out == NULL || max_count <= 0) {
+int ds_db_load_room_history(DsDatabase *db, const char *room, const char *username,
+                            struct db_msg_record *out, int max_count) {
+    if (db == NULL || db->conn == NULL || room == NULL || username == NULL ||
+        out == NULL || max_count <= 0) {
         return 0;
     }
-    if (db_is_debug_name(username)) {
+    if (is_debug_username(username)) {
         return 0;
     }
 
     sqlite3_int64 cleared_at = 0;
     sqlite3_stmt *cstmt = NULL;
-    if (sqlite3_prepare_v2(g_db, "SELECT cleared_at FROM room_cleared WHERE room = ?1 AND username = ?2;",
+    if (sqlite3_prepare_v2(db->conn, "SELECT cleared_at FROM room_cleared WHERE room = ?1 AND username = ?2;",
                            -1, &cstmt, NULL) == SQLITE_OK) {
         sqlite3_bind_text(cstmt, 1, room, -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(cstmt, 2, username, -1, SQLITE_TRANSIENT);
@@ -795,10 +711,9 @@ int db_load_room_history(const char *room, const char *username,
         sqlite3_finalize(cstmt);
     }
 
-
     sqlite3_int64 last_read_id = 0;
     sqlite3_stmt *rstmt = NULL;
-    if (sqlite3_prepare_v2(g_db, "SELECT last_read_id FROM room_read WHERE room = ?1 AND username = ?2;",
+    if (sqlite3_prepare_v2(db->conn, "SELECT last_read_id FROM room_read WHERE room = ?1 AND username = ?2;",
                            -1, &rstmt, NULL) == SQLITE_OK) {
         sqlite3_bind_text(rstmt, 1, room, -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(rstmt, 2, username, -1, SQLITE_TRANSIENT);
@@ -809,17 +724,14 @@ int db_load_room_history(const char *room, const char *username,
     }
 
     const char *sql =
-
-
         "SELECT id, sender, text, created_at, is_edited FROM ("
-
         "  SELECT id, sender, text, created_at, is_edited FROM room_messages "
         "  WHERE room = ?1 AND created_at > ?2 "
         "  ORDER BY id DESC LIMIT ?3"
         ") ORDER BY id ASC;";
 
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
         return 0;
     }
     sqlite3_bind_text(stmt, 1, room, -1, SQLITE_TRANSIENT);
@@ -828,26 +740,18 @@ int db_load_room_history(const char *room, const char *username,
 
     int count = 0;
     while (count < max_count && sqlite3_step(stmt) == SQLITE_ROW) {
-
         sqlite3_int64 msg_id = sqlite3_column_int64(stmt, 0);
-
         const char *sender = (const char *)sqlite3_column_text(stmt, 1);
-
         const char *text = (const char *)sqlite3_column_text(stmt, 2);
-
         sqlite3_int64 ts = sqlite3_column_int64(stmt, 3);
-
         int is_edited = sqlite3_column_int(stmt, 4);
         if (sender == NULL || text == NULL) {
             continue;
         }
         memset(&out[count], 0, sizeof(out[count]));
         out[count].is_room = 1;
-
         out[count].id = (long)msg_id;
-
         out[count].is_unread = (strcmp(sender, username) != 0 && msg_id > last_read_id) ? 1 : 0;
-
         out[count].is_edited = (is_edited != 0) ? 1 : 0;
         snprintf(out[count].peer, sizeof(out[count].peer), "%.*s", MAX_NAME - 1, room);
         snprintf(out[count].sender, sizeof(out[count].sender), "%.*s", MAX_NAME - 1, sender);
@@ -860,166 +764,91 @@ int db_load_room_history(const char *room, const char *username,
     return count;
 }
 
-
-
-static int db_exec_delete_by_room(const char *sql, const char *room) {
-
+static int db_exec_delete_by_room(DsDatabase *db, const char *sql, const char *room) {
     sqlite3_stmt *stmt = NULL;
-
-    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
-
+    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
         return -1;
-
     }
-
     sqlite3_bind_text(stmt, 1, room, -1, SQLITE_TRANSIENT);
-
     int rc = sqlite3_step(stmt);
-
     sqlite3_finalize(stmt);
-
     return (rc == SQLITE_DONE) ? 0 : -1;
-
 }
 
-
-
-int db_delete_room_for_user(const char *username, const char *room, int remaining_active_members) {
-
-    if (g_db == NULL || username == NULL || room == NULL || room[0] == '\0') {
-
+int ds_db_delete_room_for_user(DsDatabase *db, const char *username, const char *room,
+                               int remaining_active_members) {
+    if (db == NULL || db->conn == NULL || username == NULL || room == NULL || room[0] == '\0') {
         return 0;
-
     }
-
-    if (db_is_debug_name(username)) {
-
+    if (is_debug_username(username)) {
         return 0;
-
     }
-
-
-
-    if (sqlite3_exec(g_db, "BEGIN IMMEDIATE;", NULL, NULL, NULL) != SQLITE_OK) {
-
+    if (sqlite3_exec(db->conn, "BEGIN IMMEDIATE;", NULL, NULL, NULL) != SQLITE_OK) {
         return -1;
-
     }
-
-
 
     int ok = 1;
-
-    if (db_room_remove_member(room, username) != 0) {
-
+    if (ds_db_room_remove_member(db, room, username) != 0) {
         ok = 0;
-
     }
-
-
 
     sqlite3_stmt *stmt = NULL;
-
     if (ok) {
-
         const char *sql_clr =
-
             "INSERT OR REPLACE INTO room_cleared (room, username, cleared_at) VALUES (?1, ?2, ?3);";
-
-        if (sqlite3_prepare_v2(g_db, sql_clr, -1, &stmt, NULL) == SQLITE_OK) {
-
+        if (sqlite3_prepare_v2(db->conn, sql_clr, -1, &stmt, NULL) == SQLITE_OK) {
             sqlite3_bind_text(stmt, 1, room, -1, SQLITE_TRANSIENT);
-
             sqlite3_bind_text(stmt, 2, username, -1, SQLITE_TRANSIENT);
-
             sqlite3_bind_int64(stmt, 3, (sqlite3_int64)time(NULL));
-
             if (sqlite3_step(stmt) != SQLITE_DONE) {
-
                 ok = 0;
-
             }
-
             sqlite3_finalize(stmt);
-
         } else {
-
             ok = 0;
-
         }
-
     }
-
-
 
     int db_members = 0;
-
     if (ok) {
-
-        if (sqlite3_prepare_v2(g_db, "SELECT COUNT(*) FROM room_members WHERE room = ?1;",
-
+        if (sqlite3_prepare_v2(db->conn, "SELECT COUNT(*) FROM room_members WHERE room = ?1;",
                                -1, &stmt, NULL) == SQLITE_OK) {
-
             sqlite3_bind_text(stmt, 1, room, -1, SQLITE_TRANSIENT);
-
             if (sqlite3_step(stmt) == SQLITE_ROW) {
-
                 db_members = sqlite3_column_int(stmt, 0);
-
             } else {
-
                 ok = 0;
-
             }
-
             sqlite3_finalize(stmt);
-
         } else {
-
             ok = 0;
-
         }
-
     }
-
-
 
     if (ok && db_members == 0 && remaining_active_members <= 0) {
-
-        if (db_exec_delete_by_room("DELETE FROM room_messages WHERE room = ?1;", room) != 0 ||
-
-            db_exec_delete_by_room("DELETE FROM room_cleared WHERE room = ?1;", room) != 0 ||
-
-            db_exec_delete_by_room("DELETE FROM room_read WHERE room = ?1;", room) != 0 ||
-
-            db_exec_delete_by_room("DELETE FROM room_meta WHERE room = ?1;", room) != 0) {
-
+        if (db_exec_delete_by_room(db, "DELETE FROM room_messages WHERE room = ?1;", room) != 0 ||
+            db_exec_delete_by_room(db, "DELETE FROM room_cleared WHERE room = ?1;", room) != 0 ||
+            db_exec_delete_by_room(db, "DELETE FROM room_read WHERE room = ?1;", room) != 0 ||
+            db_exec_delete_by_room(db, "DELETE FROM room_meta WHERE room = ?1;", room) != 0) {
             ok = 0;
-
         }
-
     }
 
-
-
-    if (ok && sqlite3_exec(g_db, "COMMIT;", NULL, NULL, NULL) == SQLITE_OK) {
-
+    if (ok && sqlite3_exec(db->conn, "COMMIT;", NULL, NULL, NULL) == SQLITE_OK) {
         return 0;
-
     }
-
-    sqlite3_exec(g_db, "ROLLBACK;", NULL, NULL, NULL);
-
-
+    sqlite3_exec(db->conn, "ROLLBACK;", NULL, NULL, NULL);
     return -1;
 }
-int db_mark_room_read(const char *username, const char *room) {
-    if (g_db == NULL || username == NULL || room == NULL || room[0] == '\0' || db_is_debug_name(username)) {
+
+int ds_db_mark_room_read(DsDatabase *db, const char *username, const char *room) {
+    if (db == NULL || db->conn == NULL || username == NULL || room == NULL ||
+        room[0] == '\0' || is_debug_username(username)) {
         return 0;
     }
     sqlite3_int64 max_id = 0;
     sqlite3_stmt *mstmt = NULL;
-    if (sqlite3_prepare_v2(g_db, "SELECT COALESCE(MAX(id), 0) FROM room_messages WHERE room = ?1;",
+    if (sqlite3_prepare_v2(db->conn, "SELECT COALESCE(MAX(id), 0) FROM room_messages WHERE room = ?1;",
                            -1, &mstmt, NULL) == SQLITE_OK) {
         sqlite3_bind_text(mstmt, 1, room, -1, SQLITE_TRANSIENT);
         if (sqlite3_step(mstmt) == SQLITE_ROW) {
@@ -1030,8 +859,7 @@ int db_mark_room_read(const char *username, const char *room) {
     const char *sql =
         "INSERT OR REPLACE INTO room_read (room, username, last_read_id) VALUES (?1, ?2, ?3);";
     sqlite3_stmt *stmt = NULL;
-
-    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
         return -1;
     }
     sqlite3_bind_text(stmt, 1, room, -1, SQLITE_TRANSIENT);
@@ -1042,19 +870,20 @@ int db_mark_room_read(const char *username, const char *room) {
     return (rc == SQLITE_DONE) ? 0 : -1;
 }
 
-
-int db_edit_message(int is_room, long msg_id, const char *sender, const char *new_text) {
-    if (g_db == NULL || msg_id <= 0 || sender == NULL || new_text == NULL || new_text[0] == '\0') {
+int ds_db_edit_message(DsDatabase *db, int is_room, long msg_id,
+                       const char *sender, const char *new_text) {
+    if (db == NULL || db->conn == NULL || msg_id <= 0 || sender == NULL ||
+        new_text == NULL || new_text[0] == '\0') {
         return 0;
     }
-    if (db_is_debug_name(sender)) {
+    if (is_debug_username(sender)) {
         return 0;
     }
     const char *sql = is_room
         ? "UPDATE room_messages SET text = ?1, is_edited = 1 WHERE id = ?2 AND sender = ?3;"
         : "UPDATE messages SET text = ?1, is_edited = 1 WHERE id = ?2 AND sender = ?3;";
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
         return -1;
     }
     sqlite3_bind_text(stmt, 1, new_text, -1, SQLITE_TRANSIENT);
@@ -1062,24 +891,26 @@ int db_edit_message(int is_room, long msg_id, const char *sender, const char *ne
     sqlite3_bind_text(stmt, 3, sender, -1, SQLITE_TRANSIENT);
     int rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
-    return (rc == SQLITE_DONE) ? sqlite3_changes(g_db) : -1;
+    return (rc == SQLITE_DONE) ? sqlite3_changes(db->conn) : -1;
 }
 
-int db_get_message_text(int is_room, long msg_id, const char *sender, char *out_text, size_t out_size) {
+int ds_db_get_message_text(DsDatabase *db, int is_room, long msg_id,
+                           const char *sender, char *out_text, size_t out_size) {
     if (out_text != NULL && out_size > 0) {
         out_text[0] = '\0';
     }
-    if (g_db == NULL || msg_id <= 0 || sender == NULL || out_text == NULL || out_size == 0) {
+    if (db == NULL || db->conn == NULL || msg_id <= 0 || sender == NULL ||
+        out_text == NULL || out_size == 0) {
         return -1;
     }
-    if (db_is_debug_name(sender)) {
+    if (is_debug_username(sender)) {
         return -1;
     }
     const char *sql = is_room
         ? "SELECT text FROM room_messages WHERE id = ?1 AND sender = ?2;"
         : "SELECT text FROM messages WHERE id = ?1 AND sender = ?2;";
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
         return -1;
     }
     sqlite3_bind_int64(stmt, 1, (sqlite3_int64)msg_id);
@@ -1096,30 +927,29 @@ int db_get_message_text(int is_room, long msg_id, const char *sender, char *out_
     return found ? 0 : -1;
 }
 
-int db_delete_message(int is_room, long msg_id, const char *sender) {
-    if (g_db == NULL || msg_id <= 0 || sender == NULL) {
+int ds_db_delete_message(DsDatabase *db, int is_room, long msg_id, const char *sender) {
+    if (db == NULL || db->conn == NULL || msg_id <= 0 || sender == NULL) {
         return 0;
     }
-    if (db_is_debug_name(sender)) {
+    if (is_debug_username(sender)) {
         return 0;
     }
     const char *sql = is_room
         ? "DELETE FROM room_messages WHERE id = ?1 AND sender = ?2;"
         : "DELETE FROM messages WHERE id = ?1 AND sender = ?2;";
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
         return -1;
     }
     sqlite3_bind_int64(stmt, 1, (sqlite3_int64)msg_id);
     sqlite3_bind_text(stmt, 2, sender, -1, SQLITE_TRANSIENT);
     int rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
-    return (rc == SQLITE_DONE) ? sqlite3_changes(g_db) : -1;
+    return (rc == SQLITE_DONE) ? sqlite3_changes(db->conn) : -1;
 }
 
-
-int db_room_ensure_meta(const char *room, const char *default_owner) {
-    if (g_db == NULL || room == NULL || room[0] == '\0') {
+int ds_db_room_ensure_meta(DsDatabase *db, const char *room, const char *default_owner) {
+    if (db == NULL || db->conn == NULL || room == NULL || room[0] == '\0') {
         return 0;
     }
     const char *owner = (default_owner != NULL) ? default_owner : "";
@@ -1127,7 +957,7 @@ int db_room_ensure_meta(const char *room, const char *default_owner) {
     const char *sql_ins =
         "INSERT OR IGNORE INTO room_meta (room, owner, topic, pinned_text) "
         "VALUES (?1, ?2, '', '');";
-    if (sqlite3_prepare_v2(g_db, sql_ins, -1, &stmt, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db->conn, sql_ins, -1, &stmt, NULL) != SQLITE_OK) {
         return -1;
     }
     sqlite3_bind_text(stmt, 1, room, -1, SQLITE_TRANSIENT);
@@ -1138,7 +968,7 @@ int db_room_ensure_meta(const char *room, const char *default_owner) {
     if (owner[0] != '\0') {
         const char *sql_upd =
             "UPDATE room_meta SET owner = ?1 WHERE room = ?2 AND owner = '';";
-        if (sqlite3_prepare_v2(g_db, sql_upd, -1, &stmt, NULL) == SQLITE_OK) {
+        if (sqlite3_prepare_v2(db->conn, sql_upd, -1, &stmt, NULL) == SQLITE_OK) {
             sqlite3_bind_text(stmt, 1, owner, -1, SQLITE_TRANSIENT);
             sqlite3_bind_text(stmt, 2, room, -1, SQLITE_TRANSIENT);
             sqlite3_step(stmt);
@@ -1148,16 +978,16 @@ int db_room_ensure_meta(const char *room, const char *default_owner) {
     return (rc == SQLITE_DONE) ? 0 : -1;
 }
 
-int db_room_get_meta(const char *room, struct db_room_meta *out) {
+int ds_db_room_get_meta(DsDatabase *db, const char *room, struct db_room_meta *out) {
     if (out != NULL) {
         memset(out, 0, sizeof(*out));
     }
-    if (g_db == NULL || room == NULL || room[0] == '\0' || out == NULL) {
+    if (db == NULL || db->conn == NULL || room == NULL || room[0] == '\0' || out == NULL) {
         return -1;
     }
     const char *sql = "SELECT owner, topic, pinned_text FROM room_meta WHERE room = ?1;";
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
         return -1;
     }
     sqlite3_bind_text(stmt, 1, room, -1, SQLITE_TRANSIENT);
@@ -1181,14 +1011,14 @@ int db_room_get_meta(const char *room, struct db_room_meta *out) {
     return found ? 0 : -1;
 }
 
-int db_room_set_owner(const char *room, const char *new_owner) {
-    if (g_db == NULL || room == NULL || room[0] == '\0' || new_owner == NULL) {
+int ds_db_room_set_owner(DsDatabase *db, const char *room, const char *new_owner) {
+    if (db == NULL || db->conn == NULL || room == NULL || room[0] == '\0' || new_owner == NULL) {
         return -1;
     }
-    db_room_ensure_meta(room, new_owner);
+    ds_db_room_ensure_meta(db, room, new_owner);
     const char *sql = "UPDATE room_meta SET owner = ?1 WHERE room = ?2;";
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
         return -1;
     }
     sqlite3_bind_text(stmt, 1, new_owner, -1, SQLITE_TRANSIENT);
@@ -1198,14 +1028,14 @@ int db_room_set_owner(const char *room, const char *new_owner) {
     return (rc == SQLITE_DONE) ? 0 : -1;
 }
 
-int db_room_set_topic(const char *room, const char *topic) {
-    if (g_db == NULL || room == NULL || room[0] == '\0') {
+int ds_db_room_set_topic(DsDatabase *db, const char *room, const char *topic) {
+    if (db == NULL || db->conn == NULL || room == NULL || room[0] == '\0') {
         return -1;
     }
-    db_room_ensure_meta(room, "");
+    ds_db_room_ensure_meta(db, room, "");
     const char *sql = "UPDATE room_meta SET topic = ?1 WHERE room = ?2;";
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
         return -1;
     }
     sqlite3_bind_text(stmt, 1, topic != NULL ? topic : "", -1, SQLITE_TRANSIENT);
@@ -1215,14 +1045,14 @@ int db_room_set_topic(const char *room, const char *topic) {
     return (rc == SQLITE_DONE) ? 0 : -1;
 }
 
-int db_room_set_pin(const char *room, const char *pinned_text) {
-    if (g_db == NULL || room == NULL || room[0] == '\0') {
+int ds_db_room_set_pin(DsDatabase *db, const char *room, const char *pinned_text) {
+    if (db == NULL || db->conn == NULL || room == NULL || room[0] == '\0') {
         return -1;
     }
-    db_room_ensure_meta(room, "");
+    ds_db_room_ensure_meta(db, room, "");
     const char *sql = "UPDATE room_meta SET pinned_text = ?1 WHERE room = ?2;";
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
         return -1;
     }
     sqlite3_bind_text(stmt, 1, pinned_text != NULL ? pinned_text : "", -1, SQLITE_TRANSIENT);
@@ -1232,13 +1062,15 @@ int db_room_set_pin(const char *room, const char *pinned_text) {
     return (rc == SQLITE_DONE) ? 0 : -1;
 }
 
-int db_room_load_members(const char *room, char members_out[][MAX_NAME], int max_members) {
-    if (g_db == NULL || room == NULL || room[0] == '\0' || members_out == NULL || max_members <= 0) {
+int ds_db_room_load_members(DsDatabase *db, const char *room,
+                            char members_out[][MAX_NAME], int max_members) {
+    if (db == NULL || db->conn == NULL || room == NULL || room[0] == '\0' ||
+        members_out == NULL || max_members <= 0) {
         return 0;
     }
     const char *sql = "SELECT username FROM room_members WHERE room = ?1 ORDER BY username ASC;";
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
         return 0;
     }
     sqlite3_bind_text(stmt, 1, room, -1, SQLITE_TRANSIENT);
@@ -1254,8 +1086,9 @@ int db_room_load_members(const char *room, char members_out[][MAX_NAME], int max
     return count;
 }
 
-int db_register_file(const char *stored_name, int is_room, const char *owner, const char *target, time_t ts) {
-    if (g_db == NULL || stored_name == NULL || stored_name[0] == '\0' ||
+int ds_db_register_file(DsDatabase *db, const char *stored_name, int is_room,
+                        const char *owner, const char *target, time_t ts) {
+    if (db == NULL || db->conn == NULL || stored_name == NULL || stored_name[0] == '\0' ||
         owner == NULL || owner[0] == '\0' || target == NULL || target[0] == '\0') {
         return -1;
     }
@@ -1263,7 +1096,7 @@ int db_register_file(const char *stored_name, int is_room, const char *owner, co
         "INSERT OR REPLACE INTO files (stored_name, is_room, owner, target, created_at) "
         "VALUES (?1, ?2, ?3, ?4, ?5);";
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
         return -1;
     }
     sqlite3_bind_text(stmt, 1, stored_name, -1, SQLITE_TRANSIENT);
@@ -1276,13 +1109,13 @@ int db_register_file(const char *stored_name, int is_room, const char *owner, co
     return (rc == SQLITE_DONE) ? 0 : -1;
 }
 
-int db_delete_file_acl(const char *stored_name) {
-    if (g_db == NULL || stored_name == NULL || stored_name[0] == '\0') {
+int ds_db_delete_file_acl(DsDatabase *db, const char *stored_name) {
+    if (db == NULL || db->conn == NULL || stored_name == NULL || stored_name[0] == '\0') {
         return -1;
     }
     const char *sql = "DELETE FROM files WHERE stored_name = ?1;";
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
         return -1;
     }
     sqlite3_bind_text(stmt, 1, stored_name, -1, SQLITE_TRANSIENT);
@@ -1291,9 +1124,9 @@ int db_delete_file_acl(const char *stored_name) {
     return (rc == SQLITE_DONE) ? 0 : -1;
 }
 
-int db_get_file_acl(const char *stored_name, int *is_room_out,
-                    char *owner_out, size_t owner_sz,
-                    char *target_out, size_t target_sz) {
+int ds_db_get_file_acl(DsDatabase *db, const char *stored_name, int *is_room_out,
+                       char *owner_out, size_t owner_sz,
+                       char *target_out, size_t target_sz) {
     if (is_room_out != NULL) {
         *is_room_out = 0;
     }
@@ -1303,12 +1136,12 @@ int db_get_file_acl(const char *stored_name, int *is_room_out,
     if (target_out != NULL && target_sz > 0) {
         target_out[0] = '\0';
     }
-    if (g_db == NULL || stored_name == NULL || stored_name[0] == '\0') {
+    if (db == NULL || db->conn == NULL || stored_name == NULL || stored_name[0] == '\0') {
         return -1;
     }
     const char *sql = "SELECT is_room, owner, target FROM files WHERE stored_name = ?1;";
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db->conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
         return -1;
     }
     sqlite3_bind_text(stmt, 1, stored_name, -1, SQLITE_TRANSIENT);

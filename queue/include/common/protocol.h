@@ -2,13 +2,13 @@
 #define PROTOCOL_H
 
 #include <ctype.h>
-
 #include <grp.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/ipc.h>
 #include <sys/msg.h>
 #include <sys/shm.h>
@@ -142,6 +142,13 @@ static inline void drain_type(int msqid, long mtype) {
     struct qmsg tmp;
     while (msgrcv(msqid, &tmp, MSG_SIZE, mtype, IPC_NOWAIT) >= 0) {
     }
+}
+
+static inline int is_debug_username(const char *s) {
+    if (s == NULL) {
+        return 0;
+    }
+    return strncasecmp(s, "user", 4) == 0;
 }
 
 static inline int is_valid_ident(const char *s, size_t max_len) {
