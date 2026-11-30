@@ -908,6 +908,41 @@ static int send_auth_reply(int msqid, long reply_type, long target_id, long is_d
     return send_msg_retry(msqid, &rep);
 }
 
+static void transfer_room_owner_if_needed(int msqid, struct client_entry *clients,
+                                          struct room_info *r, const char *departing_name,
+                                          int is_debug_caller) {
+    if (r == NULL || !r->used || departing_name == NULL || departing_name[0] == '\0') {
+        return;
+    }
+    if (r->owner[0] == '\0' || strcmp(r->owner, departing_name) != 0) {
+        return;
+    }
+    char new_owner[MAX_NAME] = "";
+    for (int i = 0; i < r->member_count; i++) {
+        int midx = find_client_by_id(clients, r->members[i]);
+        if (midx >= 0 && clients[midx].active && strcmp(clients[midx].name, departing_name) != 0) {
+            snprintf(new_owner, sizeof(new_owner), "%.*s", MAX_NAME - 1, clients[midx].name);
+            break;
+        }
+    }
+    if (new_owner[0] == '\0' && !is_debug_caller) {
+        char members[MAX_CLIENTS][MAX_NAME];
+        int n = db_room_load_members(r->name, members, MAX_CLIENTS);
+        for (int i = 0; i < n; i++) {
+            if (strcmp(members[i], departing_name) != 0) {
+                snprintf(new_owner, sizeof(new_owner), "%.*s", MAX_NAME - 1, members[i]);
+                break;
+            }
+        }
+    }
+    if (new_owner[0] != '\0') {
+        snprintf(r->owner, sizeof(r->owner), "%.*s", MAX_NAME - 1, new_owner);
+        if (!is_debug_caller) {
+            db_room_set_owner(r->name, r->owner);
+        }
+        broadcast_room_meta(msqid, clients, r, 0);
+    }
+}
 
 static int run_arbiter(int msqid, int ready_fd) {
 
@@ -1031,9 +1066,8 @@ static int run_arbiter(int msqid, int ready_fd) {
                         save_backlog(pending);
                     }
                 }
-
-            secure_zero(msg.text, sizeof(msg.text));
             }
+            secure_zero(msg.text, sizeof(msg.text));
         } else if (msg.cmd == CMD_LOGIN || msg.cmd == CMD_RECONNECT) {
             msg.name[MAX_NAME - 1] = '\0';
             msg.text[MAX_TEXT - 1] = '\0';
@@ -1331,6 +1365,10 @@ static int run_arbiter(int msqid, int ready_fd) {
                     send_reply(msqid, msg.reply_type, -1, "db delete failed");
                     continue;
                 }
+                if (ridx >= 0 && rooms[ridx].used) {
+                    transfer_room_owner_if_needed(msqid, clients, &rooms[ridx],
+                                                  clients[cidx].name, clients[cidx].is_debug);
+                }
                 send_reply(msqid, msg.reply_type, 1, "deleted");
                 char ts[16];
                 get_timestamp(ts, sizeof(ts));
@@ -1606,12 +1644,26 @@ static int run_arbiter(int msqid, int ready_fd) {
                 }
             } else {
                 clients[cidx].last_seen = time(NULL);
+                char del_text[MAX_TEXT] = "";
+                int has_del_text = (db_get_message_text(is_room, msg.msg_id, clients[cidx].name,
+                                                        del_text, sizeof(del_text)) == 0);
                 int changed = db_delete_message(is_room, msg.msg_id, clients[cidx].name);
                 if (changed <= 0) {
                     if (msg.reply_type > 0) {
                         send_reply(msqid, msg.reply_type, -1, "delete forbidden or not found");
                     }
                 } else {
+                    if (has_del_text) {
+                        char stored[96];
+                        char orig[96];
+                        if (parse_file_marker(del_text, stored, sizeof(stored), NULL, orig, sizeof(orig)) &&
+                            is_safe_stored_name(stored)) {
+                            char disk_path[CFG_PATH_MAX + 128];
+                            snprintf(disk_path, sizeof(disk_path), "%s/%.95s", g_cfg.uploads_dir, stored);
+                            unlink(disk_path);
+                            db_delete_file_acl(stored);
+                        }
+                    }
                     if (msg.reply_type > 0) {
                         send_reply(msqid, msg.reply_type, 1, "ok");
                     }
@@ -1766,9 +1818,10 @@ static int run_arbiter(int msqid, int ready_fd) {
                 make_safe_storage_suffix(orig_clean, safe_suf, sizeof(safe_suf));
 
                 time_t msg_ts = time(NULL);
+                uint32_t rnd = (uint32_t)(gen_session_token() & 0xFFFFFFFFU);
                 char stored_name[96];
-                snprintf(stored_name, sizeof(stored_name), "%ld_%lu_%s",
-                         (long)msg_ts, ++g_file_seq, safe_suf);
+                snprintf(stored_name, sizeof(stored_name), "%ld_%08x_%lu_%s",
+                         (long)msg_ts, rnd, ++g_file_seq, safe_suf);
 
 
                 char disk_path[CFG_PATH_MAX + 128];
@@ -1808,6 +1861,7 @@ static int run_arbiter(int msqid, int ready_fd) {
 
                     if (db_id < 0) {
                         unlink(disk_path);
+                        db_delete_file_acl(stored_name);
                         if (msg.reply_type > 0) {
                             send_reply(msqid, msg.reply_type, -1, "db write failed");
                         }
@@ -1826,6 +1880,7 @@ static int run_arbiter(int msqid, int ready_fd) {
 
                     if (db_id < 0) {
                         unlink(disk_path);
+                        db_delete_file_acl(stored_name);
                         if (msg.reply_type > 0) {
                             send_reply(msqid, msg.reply_type, -1, "db write failed");
                         }
@@ -1988,6 +2043,7 @@ static int run_arbiter(int msqid, int ready_fd) {
                        strlen(msg.name) >= MAX_NAME - 1) {
                 send_reply(msqid, msg.reply_type, -1, "invalid room name");
             } else {
+                clients[cidx].last_seen = time(NULL);
                 int ridx = -1;
                 int free_idx = -1;
                 for (int i = 0; i < MAX_ROOMS; i++) {
@@ -2081,10 +2137,13 @@ static int run_arbiter(int msqid, int ready_fd) {
                     if (cidx >= 0 && !clients[cidx].is_debug) {
                         db_room_remove_member(rooms[ridx].name, clients[cidx].name);
                     }
+                    clients[cidx].last_seen = time(NULL);
                     if (cidx >= 0 && rooms[ridx].member_count > 0) {
                         char note[MAX_TEXT];
                         snprintf(note, sizeof(note), "%s left #%s", clients[cidx].name, rooms[ridx].name);
                         broadcast_to_room(msqid, clients, &rooms[ridx], msg.sender_id, "arbiter", 0, time(NULL), note);
+                        transfer_room_owner_if_needed(msqid, clients, &rooms[ridx],
+                                                      clients[cidx].name, clients[cidx].is_debug);
                     }
                     if (rooms[ridx].member_count == 0) {
                         rooms[ridx].used = 0;
@@ -2102,6 +2161,7 @@ static int run_arbiter(int msqid, int ready_fd) {
             } else if (ridx < 0) {
                 send_reply(msqid, msg.reply_type, -1, "room not found");
             } else {
+                clients[cidx].last_seen = time(NULL);
 
                 int in_room = (find_room_member_pos(&rooms[ridx], msg.sender_id) >= 0);
                 if (!in_room) {
@@ -2402,6 +2462,24 @@ static int run_arbiter(int msqid, int ready_fd) {
 
 
 
+static int cli_wait_reply(int msqid, long reply_type, struct qmsg *rep, int max_tries) {
+    for (int i = 0; i < max_tries; i++) {
+        ssize_t n = msgrcv(msqid, rep, MSG_SIZE, reply_type, IPC_NOWAIT);
+        if (n >= 0) {
+            return 0;
+        }
+        if (errno == ENOMSG) {
+            usleep(10000);
+            continue;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        return -1;
+    }
+    return -1;
+}
+
 static int cli_fetch_peer_pk(int msqid, long cur_id, uint64_t cur_tok, long reply_type,
                              const char *peer, unsigned char out_pk[E2E_PK_BYTES]) {
     if (msqid < 0 || cur_id <= 0 || peer == NULL || peer[0] == '\0' || db_is_debug_name(peer)) {
@@ -2420,22 +2498,11 @@ static int cli_fetch_peer_pk(int msqid, long cur_id, uint64_t cur_tok, long repl
         return 0;
     }
     struct qmsg rep;
-    for (int i = 0; i < 100; i++) {
-        ssize_t n = msgrcv(msqid, &rep, MSG_SIZE, reply_type, IPC_NOWAIT);
-        if (n >= 0) {
-            rep.text[MAX_TEXT - 1] = '\0';
-            return (rep.target_id > 0 && e2e_hex_to_pk(rep.text, out_pk) == 0) ? 1 : 0;
-        }
-        if (errno == ENOMSG) {
-            usleep(10000);
-            continue;
-        }
-        if (errno == EINTR) {
-            continue;
-        }
+    if (cli_wait_reply(msqid, reply_type, &rep, 200) < 0) {
         return 0;
     }
-    return 0;
+    rep.text[MAX_TEXT - 1] = '\0';
+    return (rep.target_id > 0 && e2e_hex_to_pk(rep.text, out_pk) == 0) ? 1 : 0;
 }
 
 static void format_cli_body(const char *text, char *out, size_t out_size) {
@@ -2505,9 +2572,18 @@ static void *recv_worker(void *arg) {
                     pthread_mutex_unlock(&g_mtx);
                     unsigned char peer_pk[E2E_PK_BYTES];
                     if (ready &&
-                        cli_fetch_peer_pk(g_msqid, my_id, my_tok, g_reply_type + 1L, msg.sender_name, peer_pk) &&
-                        e2e_decrypt_dm(msg.text, peer_pk, my_sk, dec_buf, sizeof(dec_buf)) == 0) {
-                        show_text = dec_buf;
+                        cli_fetch_peer_pk(g_msqid, my_id, my_tok, g_reply_type + 1L, msg.sender_name, peer_pk)) {
+                        if (e2e_tofu_verify(cur_name, msg.sender_name, peer_pk) == E2E_TOFU_MISMATCH) {
+                            snprintf(dec_buf, sizeof(dec_buf),
+                                     "[! Key changed for %s (TOFU mismatch) — /trust %s to accept]",
+                                     msg.sender_name, msg.sender_name);
+                            show_text = dec_buf;
+                        } else if (e2e_decrypt_dm(msg.text, peer_pk, my_sk, dec_buf, sizeof(dec_buf)) == 0) {
+                            show_text = dec_buf;
+                        } else {
+                            snprintf(dec_buf, sizeof(dec_buf), "[Decryption failed]");
+                            show_text = dec_buf;
+                        }
                     } else {
                         snprintf(dec_buf, sizeof(dec_buf), "[Decryption failed]");
                         show_text = dec_buf;
@@ -2556,9 +2632,18 @@ static void *recv_worker(void *arg) {
                     pthread_mutex_unlock(&g_mtx);
                     unsigned char peer_pk[E2E_PK_BYTES];
                     if (ready &&
-                        cli_fetch_peer_pk(g_msqid, my_id, my_tok, g_reply_type + 1L, msg.name, peer_pk) &&
-                        e2e_decrypt_dm(msg.text, peer_pk, my_sk, dec_buf, sizeof(dec_buf)) == 0) {
-                        show_text = dec_buf;
+                        cli_fetch_peer_pk(g_msqid, my_id, my_tok, g_reply_type + 1L, msg.name, peer_pk)) {
+                        if (e2e_tofu_verify(cur_name, msg.name, peer_pk) == E2E_TOFU_MISMATCH) {
+                            snprintf(dec_buf, sizeof(dec_buf),
+                                     "[! Key changed for %s (TOFU mismatch) — /trust %s to accept]",
+                                     msg.name, msg.name);
+                            show_text = dec_buf;
+                        } else if (e2e_decrypt_dm(msg.text, peer_pk, my_sk, dec_buf, sizeof(dec_buf)) == 0) {
+                            show_text = dec_buf;
+                        } else {
+                            snprintf(dec_buf, sizeof(dec_buf), "[Decryption failed]");
+                            show_text = dec_buf;
+                        }
                     } else {
                         snprintf(dec_buf, sizeof(dec_buf), "[Decryption failed]");
                         show_text = dec_buf;
@@ -2760,6 +2845,15 @@ static int run_client(int msqid) {
             uint64_t cur_tok = g_session_token;
             pthread_mutex_unlock(&g_mtx);
 
+            if (cur_id <= 0) {
+                pthread_mutex_lock(&g_io_mtx);
+                printf(CLR_RED "! Login first\n" CLR_RESET);
+                pthread_mutex_unlock(&g_io_mtx);
+                print_prompt();
+                continue;
+            }
+
+            drain_type(msqid, g_reply_type);
             struct qmsg req;
             memset(&req, 0, sizeof(req));
             req.mtype = ARBITER_TYPE;
@@ -2773,9 +2867,12 @@ static int run_client(int msqid) {
                 break;
             }
             struct qmsg rep;
-            if (msgrcv(msqid, &rep, MSG_SIZE, g_reply_type, 0) < 0) {
-                perror("msgrcv");
-                break;
+            if (cli_wait_reply(msqid, g_reply_type, &rep, 500) < 0) {
+                pthread_mutex_lock(&g_io_mtx);
+                printf(CLR_RED "! No response from arbiter.\n" CLR_RESET);
+                pthread_mutex_unlock(&g_io_mtx);
+                print_prompt();
+                continue;
             }
             rep.text[MAX_TEXT - 1] = '\0';
             pthread_mutex_lock(&g_io_mtx);
@@ -2852,6 +2949,7 @@ static int run_client(int msqid) {
                 target++;
             }
 
+            drain_type(msqid, g_reply_type);
             struct qmsg req;
             memset(&req, 0, sizeof(req));
             req.mtype = ARBITER_TYPE;
@@ -2866,9 +2964,12 @@ static int run_client(int msqid) {
                 break;
             }
             struct qmsg rep;
-            if (msgrcv(msqid, &rep, MSG_SIZE, g_reply_type, 0) < 0) {
-                perror("msgrcv");
-                break;
+            if (cli_wait_reply(msqid, g_reply_type, &rep, 500) < 0) {
+                pthread_mutex_lock(&g_io_mtx);
+                printf(CLR_RED "! No response from arbiter.\n" CLR_RESET);
+                pthread_mutex_unlock(&g_io_mtx);
+                print_prompt();
+                continue;
             }
             rep.text[MAX_TEXT - 1] = '\0';
             pthread_mutex_lock(&g_io_mtx);
@@ -2956,15 +3057,20 @@ static int run_client(int msqid) {
             snprintf(req.sender_name, sizeof(req.sender_name), "%.*s", MAX_NAME - 1, cur_name);
             snprintf(req.text, sizeof(req.text), "%.*s", MAX_TEXT - 1, fname);
 
+            drain_type(msqid, g_reply_type);
             if (msgsnd(msqid, &req, MSG_SIZE, 0) < 0) {
                 shmctl(shmid, IPC_RMID, NULL);
                 perror("msgsnd");
                 break;
             }
             struct qmsg rep;
-            if (msgrcv(msqid, &rep, MSG_SIZE, g_reply_type, 0) < 0) {
-                perror("msgrcv");
-                break;
+            if (cli_wait_reply(msqid, g_reply_type, &rep, 500) < 0) {
+                shmctl(shmid, IPC_RMID, NULL);
+                pthread_mutex_lock(&g_io_mtx);
+                printf(CLR_RED "! No response from arbiter (file send timed out).\n" CLR_RESET);
+                pthread_mutex_unlock(&g_io_mtx);
+                print_prompt();
+                continue;
             }
             rep.text[MAX_TEXT - 1] = '\0';
             pthread_mutex_lock(&g_io_mtx);
@@ -3038,14 +3144,20 @@ static int run_client(int msqid) {
             req.session_token = cur_tok;
             snprintf(req.text, sizeof(req.text), "%.*s", MAX_TEXT - 1, file_id);
 
-            if (msgsnd(msqid, &req, MSG_SIZE, 0) < 0) {
+            drain_type(msqid, g_reply_type);
+            int auth_snd_rc = msgsnd(msqid, &req, MSG_SIZE, 0);
+            secure_zero(&req, sizeof(req));
+            if (auth_snd_rc < 0) {
                 perror("msgsnd");
                 break;
             }
             struct qmsg rep;
-            if (msgrcv(msqid, &rep, MSG_SIZE, g_reply_type, 0) < 0) {
-                perror("msgrcv");
-                break;
+            if (cli_wait_reply(msqid, g_reply_type, &rep, 500) < 0) {
+                pthread_mutex_lock(&g_io_mtx);
+                printf(CLR_RED "! No response from arbiter.\n" CLR_RESET);
+                pthread_mutex_unlock(&g_io_mtx);
+                print_prompt();
+                continue;
             }
             rep.text[MAX_TEXT - 1] = '\0';
             if (rep.target_id < 0) {
@@ -3092,14 +3204,20 @@ static int run_client(int msqid) {
             req.reply_type = g_reply_type;
 
             req.session_token = cur_tok;
-            if (msgsnd(msqid, &req, MSG_SIZE, 0) < 0) {
+            drain_type(msqid, g_reply_type);
+            int auth_snd_rc = msgsnd(msqid, &req, MSG_SIZE, 0);
+            secure_zero(&req, sizeof(req));
+            if (auth_snd_rc < 0) {
                 perror("msgsnd");
                 break;
             }
             struct qmsg rep;
-            if (msgrcv(msqid, &rep, MSG_SIZE, g_reply_type, 0) < 0) {
-                perror("msgrcv");
-                break;
+            if (cli_wait_reply(msqid, g_reply_type, &rep, 500) < 0) {
+                pthread_mutex_lock(&g_io_mtx);
+                printf(CLR_RED "! No response from arbiter.\n" CLR_RESET);
+                pthread_mutex_unlock(&g_io_mtx);
+                print_prompt();
+                continue;
             }
             rep.text[MAX_TEXT - 1] = '\0';
             pthread_mutex_lock(&g_io_mtx);
@@ -3143,14 +3261,20 @@ static int run_client(int msqid) {
 
             req.session_token = cur_tok;
             snprintf(req.name, sizeof(req.name), "%.*s", MAX_NAME - 2, rname);
-            if (msgsnd(msqid, &req, MSG_SIZE, 0) < 0) {
+            drain_type(msqid, g_reply_type);
+            int auth_snd_rc = msgsnd(msqid, &req, MSG_SIZE, 0);
+            secure_zero(&req, sizeof(req));
+            if (auth_snd_rc < 0) {
                 perror("msgsnd");
                 break;
             }
             struct qmsg rep;
-            if (msgrcv(msqid, &rep, MSG_SIZE, g_reply_type, 0) < 0) {
-                perror("msgrcv");
-                break;
+            if (cli_wait_reply(msqid, g_reply_type, &rep, 500) < 0) {
+                pthread_mutex_lock(&g_io_mtx);
+                printf(CLR_RED "! No response from arbiter.\n" CLR_RESET);
+                pthread_mutex_unlock(&g_io_mtx);
+                print_prompt();
+                continue;
             }
             rep.text[MAX_TEXT - 1] = '\0';
             pthread_mutex_lock(&g_io_mtx);
@@ -3214,14 +3338,20 @@ static int run_client(int msqid) {
             snprintf(req.name, sizeof(req.name), "%.*s", MAX_NAME - 2, rname);
             copy_utf8_safe(req.text, sizeof(req.text), text);
 
-            if (msgsnd(msqid, &req, MSG_SIZE, 0) < 0) {
+            drain_type(msqid, g_reply_type);
+            int auth_snd_rc = msgsnd(msqid, &req, MSG_SIZE, 0);
+            secure_zero(&req, sizeof(req));
+            if (auth_snd_rc < 0) {
                 perror("msgsnd");
                 break;
             }
             struct qmsg rep;
-            if (msgrcv(msqid, &rep, MSG_SIZE, g_reply_type, 0) < 0) {
-                perror("msgrcv");
-                break;
+            if (cli_wait_reply(msqid, g_reply_type, &rep, 500) < 0) {
+                pthread_mutex_lock(&g_io_mtx);
+                printf(CLR_RED "! No response from arbiter.\n" CLR_RESET);
+                pthread_mutex_unlock(&g_io_mtx);
+                print_prompt();
+                continue;
             }
             rep.text[MAX_TEXT - 1] = '\0';
             pthread_mutex_lock(&g_io_mtx);
@@ -3346,14 +3476,20 @@ static int run_client(int msqid) {
             snprintf(req.name, sizeof(req.name), "%.*s", MAX_NAME - 1, name);
             snprintf(req.text, sizeof(req.text), "%.*s", MAX_PASS - 1, pass);
 
-            if (msgsnd(msqid, &req, MSG_SIZE, 0) < 0) {
+            drain_type(msqid, g_reply_type);
+            int auth_snd_rc = msgsnd(msqid, &req, MSG_SIZE, 0);
+            secure_zero(&req, sizeof(req));
+            if (auth_snd_rc < 0) {
                 perror("msgsnd");
                 break;
             }
             struct qmsg rep;
-            if (msgrcv(msqid, &rep, MSG_SIZE, g_reply_type, 0) < 0) {
-                perror("msgrcv");
-                break;
+            if (cli_wait_reply(msqid, g_reply_type, &rep, 500) < 0) {
+                pthread_mutex_lock(&g_io_mtx);
+                printf(CLR_RED "! No response from arbiter.\n" CLR_RESET);
+                pthread_mutex_unlock(&g_io_mtx);
+                print_prompt();
+                continue;
             }
             rep.text[MAX_TEXT - 1] = '\0';
 
@@ -3506,14 +3642,18 @@ static int run_client(int msqid) {
                 copy_utf8_safe(chat.text, sizeof(chat.text), text);
             }
 
+            drain_type(msqid, g_reply_type);
             if (msgsnd(msqid, &chat, MSG_SIZE, 0) < 0) {
                 perror("msgsnd");
                 break;
             }
             struct qmsg rep;
-            if (msgrcv(msqid, &rep, MSG_SIZE, g_reply_type, 0) < 0) {
-                perror("msgrcv");
-                break;
+            if (cli_wait_reply(msqid, g_reply_type, &rep, 500) < 0) {
+                pthread_mutex_lock(&g_io_mtx);
+                printf(CLR_RED "! No response from arbiter.\n" CLR_RESET);
+                pthread_mutex_unlock(&g_io_mtx);
+                print_prompt();
+                continue;
             }
             rep.text[MAX_TEXT - 1] = '\0';
 

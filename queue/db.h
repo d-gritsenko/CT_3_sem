@@ -64,17 +64,20 @@ int db_mark_room_read(const char *username, const char *room);
 
 
 int db_edit_message(int is_room, long msg_id, const char *sender, const char *new_text);
+int db_get_message_text(int is_room, long msg_id, const char *sender, char *out_text, size_t out_size);
 int db_delete_message(int is_room, long msg_id, const char *sender);
 
 
 int db_room_ensure_meta(const char *room, const char *default_owner);
 int db_room_get_meta(const char *room, struct db_room_meta *out);
+int db_room_set_owner(const char *room, const char *new_owner);
 int db_room_set_topic(const char *room, const char *topic);
 int db_room_set_pin(const char *room, const char *pinned_text);
 int db_room_load_members(const char *room, char members_out[][MAX_NAME], int max_members);
 
 
 int db_register_file(const char *stored_name, int is_room, const char *owner, const char *target, time_t ts);
+int db_delete_file_acl(const char *stored_name);
 int db_get_file_acl(const char *stored_name, int *is_room_out,
                     char *owner_out, size_t owner_sz,
                     char *target_out, size_t target_sz);

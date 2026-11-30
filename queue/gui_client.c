@@ -29,9 +29,6 @@
 #define MAX_DIALOGS (MAX_CLIENTS + MAX_ROOMS + 8)
 #define MAX_PENDING_ACKS 128
 
-#define MAX_FILE_ANCHORS 64
-
-
 #define MAX_TRACKED_MSGS 256
 enum ui_event_kind {
     EV_CHAT = 1,
@@ -81,6 +78,7 @@ struct msg_slot {
     GtkTextMark *body_start;
     GtkTextMark *body_end;
     GtkTextMark *line_end;
+    GtkTextChildAnchor *file_anchor;
 };
 
 struct dialog_entry {
@@ -97,9 +95,6 @@ struct dialog_entry {
     int pending_ack_count;
     long unacked_ids[MAX_PENDING_ACKS];
     int unacked_count;
-
-    GtkTextChildAnchor *file_anchors[MAX_FILE_ANCHORS];
-    int file_anchor_count;
 
     char typing_user[MAX_NAME];
     time_t typing_until;
@@ -200,8 +195,8 @@ static const struct ui_theme g_themes[] = {
 
 #define THEME_COUNT ((int)(sizeof(g_themes) / sizeof(g_themes[0])))
 
-static volatile sig_atomic_t g_running = 1;
-static volatile sig_atomic_t g_who_force = 0;
+static _Atomic int g_running = 1;
+static _Atomic int g_who_force = 0;
 
 static struct server_config g_srv_cfg;
 
@@ -1180,6 +1175,19 @@ static struct dialog_entry *get_or_create_dialog(const char *peer, int is_room) 
     return NULL;
 }
 
+static void free_dialog_slots(struct dialog_entry *d) {
+    if (d == NULL) {
+        return;
+    }
+    for (int i = 0; i < d->msg_count; i++) {
+        if (d->msgs[i].file_anchor != NULL) {
+            g_object_unref(d->msgs[i].file_anchor);
+            d->msgs[i].file_anchor = NULL;
+        }
+    }
+    d->msg_count = 0;
+}
+
 static void remove_dialog(const char *peer, int is_room) {
     if (peer == NULL || peer[0] == '\0') {
         return;
@@ -1189,6 +1197,7 @@ static void remove_dialog(const char *peer, int is_room) {
     }
     for (int i = 0; i < MAX_DIALOGS; i++) {
         if (g_dialogs[i].used && g_dialogs[i].is_room == is_room && strcmp(g_dialogs[i].peer, peer) == 0) {
+            free_dialog_slots(&g_dialogs[i]);
             if (g_dialogs[i].buf != NULL) {
                 g_object_unref(g_dialogs[i].buf);
             }
@@ -1540,12 +1549,15 @@ static void ui_attach_dialog_widgets(struct dialog_entry *d) {
     if (gtk_text_view_get_buffer(GTK_TEXT_VIEW(w_chat_view)) != d->buf) {
         return;
     }
-    for (int i = 0; i < d->file_anchor_count; i++) {
-        ui_attach_file_widget(d->file_anchors[i]);
+    for (int i = 0; i < d->msg_count; i++) {
+        GtkTextChildAnchor *anc = d->msgs[i].file_anchor;
+        if (anc != NULL && !gtk_text_child_anchor_get_deleted(anc)) {
+            ui_attach_file_widget(anc);
+        }
     }
 }
 
-static void ui_insert_file_or_text(struct dialog_entry *d, GtkTextBuffer *buf, GtkTextIter *end, const char *body) {
+static GtkTextChildAnchor *ui_insert_file_or_text(struct dialog_entry *d, GtkTextBuffer *buf, GtkTextIter *end, const char *body) {
     char stored[96];
     char orig[96];
     long fsize = 0;
@@ -1554,22 +1566,22 @@ static void ui_insert_file_or_text(struct dialog_entry *d, GtkTextBuffer *buf, G
         g_object_set_data_full(G_OBJECT(anchor), "stored", g_strdup(stored), g_free);
         g_object_set_data_full(G_OBJECT(anchor), "orig", g_strdup(orig), g_free);
         g_object_set_data(G_OBJECT(anchor), "fsize", GINT_TO_POINTER((int)fsize));
-        if (d->file_anchor_count < MAX_FILE_ANCHORS) {
-            d->file_anchors[d->file_anchor_count++] = anchor;
-        }
         if (w_chat_view != NULL && gtk_text_view_get_buffer(GTK_TEXT_VIEW(w_chat_view)) == buf) {
             ui_attach_file_widget(anchor);
         }
+        return anchor;
     } else if (body != NULL && body[0] != '\0') {
         gtk_text_buffer_insert(buf, end, body, -1);
     }
+    return NULL;
 }
 
 
 
 static void ui_record_msg_slot(struct dialog_entry *d, long msg_id, int is_outgoing, int is_file,
                                const char *sender, const char *raw_text,
-                               GtkTextMark *ls, GtkTextMark *bs, GtkTextMark *be, GtkTextMark *le) {
+                               GtkTextMark *ls, GtkTextMark *bs, GtkTextMark *be, GtkTextMark *le,
+                               GtkTextChildAnchor *file_anchor) {
     if (d == NULL || ls == NULL || bs == NULL || be == NULL || le == NULL) {
         return;
     }
@@ -1579,6 +1591,10 @@ static void ui_record_msg_slot(struct dialog_entry *d, long msg_id, int is_outgo
             gtk_text_buffer_delete_mark(d->buf, d->msgs[0].body_start);
             gtk_text_buffer_delete_mark(d->buf, d->msgs[0].body_end);
             gtk_text_buffer_delete_mark(d->buf, d->msgs[0].line_end);
+        }
+        if (d->msgs[0].file_anchor != NULL) {
+            g_object_unref(d->msgs[0].file_anchor);
+            d->msgs[0].file_anchor = NULL;
         }
         memmove(&d->msgs[0], &d->msgs[1], sizeof(struct msg_slot) * (MAX_TRACKED_MSGS - 1));
         d->msg_count = MAX_TRACKED_MSGS - 1;
@@ -1594,6 +1610,9 @@ static void ui_record_msg_slot(struct dialog_entry *d, long msg_id, int is_outgo
     s->body_start = bs;
     s->body_end = be;
     s->line_end = le;
+    if (file_anchor != NULL) {
+        s->file_anchor = g_object_ref(file_anchor);
+    }
 }
 
 static void ui_apply_msg_edit(struct dialog_entry *d, long msg_id, const char *new_raw) {
@@ -1653,6 +1672,10 @@ static void ui_apply_msg_delete(struct dialog_entry *d, long msg_id) {
             gtk_text_buffer_delete_mark(d->buf, slot->body_start);
             gtk_text_buffer_delete_mark(d->buf, slot->body_end);
             gtk_text_buffer_delete_mark(d->buf, slot->line_end);
+            if (slot->file_anchor != NULL) {
+                g_object_unref(slot->file_anchor);
+                slot->file_anchor = NULL;
+            }
             for (int k = i; k < d->msg_count - 1; k++) {
                 d->msgs[k] = d->msgs[k + 1];
             }
@@ -1705,7 +1728,7 @@ static void ui_append_dialog_msg_ts(struct dialog_entry *d, long msg_id, time_t 
     char dummy_s[96];
     char dummy_o[96];
     int is_file = parse_file_marker(display_body, dummy_s, sizeof(dummy_s), NULL, dummy_o, sizeof(dummy_o));
-    ui_insert_file_or_text(d, d->buf, &end, display_body);
+    GtkTextChildAnchor *anc = ui_insert_file_or_text(d, d->buf, &end, display_body);
 
     if (is_edited && !is_file) {
         gtk_text_buffer_get_end_iter(d->buf, &end);
@@ -1723,7 +1746,7 @@ static void ui_append_dialog_msg_ts(struct dialog_entry *d, long msg_id, time_t 
     gtk_text_buffer_get_iter_at_mark(d->buf, &ls_it, ls);
     gtk_text_buffer_apply_tag_by_name(d->buf, is_outgoing ? "msg_out" : "msg_in", &ls_it, &end);
 
-    ui_record_msg_slot(d, msg_id, is_outgoing, is_file, sender_name, body, ls, bs, be, le);
+    ui_record_msg_slot(d, msg_id, is_outgoing, is_file, sender_name, body, ls, bs, be, le, anc);
     ui_scroll_if_active(d->buf);
 }
 
@@ -1775,7 +1798,7 @@ static void ui_append_outgoing_to(struct dialog_entry *d, long msg_id, const cha
     char dummy_s[96];
     char dummy_o[96];
     int is_file = parse_file_marker(display_body, dummy_s, sizeof(dummy_s), NULL, dummy_o, sizeof(dummy_o));
-    ui_insert_file_or_text(d, d->buf, &end, display_body);
+    GtkTextChildAnchor *anc = ui_insert_file_or_text(d, d->buf, &end, display_body);
 
     gtk_text_buffer_get_end_iter(d->buf, &end);
     GtkTextMark *be = gtk_text_buffer_create_mark(d->buf, NULL, &end, TRUE);
@@ -1803,7 +1826,7 @@ static void ui_append_outgoing_to(struct dialog_entry *d, long msg_id, const cha
     snprintf(cur_name, sizeof(cur_name), "%.*s", MAX_NAME - 1, g_my_name);
     pthread_mutex_unlock(&g_mtx);
 
-    ui_record_msg_slot(d, msg_id, 1, is_file, cur_name, body, ls, bs, be, le);
+    ui_record_msg_slot(d, msg_id, 1, is_file, cur_name, body, ls, bs, be, le, anc);
     ui_scroll_if_active(d->buf);
 }
 
@@ -2853,6 +2876,7 @@ static void clear_all_dialogs(void) {
     ui_switch_dialog("", 0, 0);
     for (int i = 0; i < MAX_DIALOGS; i++) {
         if (g_dialogs[i].used) {
+            free_dialog_slots(&g_dialogs[i]);
             if (g_dialogs[i].buf != NULL) {
                 g_object_unref(g_dialogs[i].buf);
             }
@@ -4129,9 +4153,8 @@ static void *heartbeat_worker(void *arg) {
             }
         }
 
-        if (g_who_force || poll_ticks >= 20) {
-            int forced = g_who_force;
-            g_who_force = 0;
+        int forced = __atomic_exchange_n(&g_who_force, 0, __ATOMIC_SEQ_CST);
+        if (forced || poll_ticks >= 20) {
             poll_ticks = 0;
 
             drain_type(g_msqid, g_who_reply_type);
@@ -4270,7 +4293,9 @@ static void do_auth(int is_login) {
     snprintf(req.name, sizeof(req.name), "%.*s", MAX_NAME - 1, name);
     snprintf(req.text, sizeof(req.text), "%.*s", MAX_PASS - 1, pass);
 
-    if (msgsnd(g_msqid, &req, MSG_SIZE, IPC_NOWAIT) < 0) {
+    int auth_rc = msgsnd(g_msqid, &req, MSG_SIZE, IPC_NOWAIT);
+    e2e_zero(&req, sizeof(req));
+    if (auth_rc < 0) {
         gtk_label_set_text(GTK_LABEL(w_auth_err), errno == EAGAIN
             ? "Message queue is full, try again."
             : "Failed to send request to arbiter.");
@@ -4805,6 +4830,7 @@ static void do_send_attachment(int images_only) {
 
     struct qmsg rep;
     if (wait_reply(g_msqid, g_reply_type, &rep, 200) < 0) {
+        shmctl(shmid, IPC_RMID, NULL);
         ui_append_error("No response from arbiter.");
         return;
     }

@@ -127,6 +127,13 @@ int db_init(const char *path, int seed_demo) {
 
     chmod(path, 0600);
     sqlite3_exec(g_db, "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;", NULL, NULL, NULL);
+    {
+        char aux_path[300];
+        snprintf(aux_path, sizeof(aux_path), "%s-wal", path);
+        chmod(aux_path, 0600);
+        snprintf(aux_path, sizeof(aux_path), "%s-shm", path);
+        chmod(aux_path, 0600);
+    }
 
     const char *sql =
         "CREATE TABLE IF NOT EXISTS users ("
@@ -1058,6 +1065,37 @@ int db_edit_message(int is_room, long msg_id, const char *sender, const char *ne
     return (rc == SQLITE_DONE) ? sqlite3_changes(g_db) : -1;
 }
 
+int db_get_message_text(int is_room, long msg_id, const char *sender, char *out_text, size_t out_size) {
+    if (out_text != NULL && out_size > 0) {
+        out_text[0] = '\0';
+    }
+    if (g_db == NULL || msg_id <= 0 || sender == NULL || out_text == NULL || out_size == 0) {
+        return -1;
+    }
+    if (db_is_debug_name(sender)) {
+        return -1;
+    }
+    const char *sql = is_room
+        ? "SELECT text FROM room_messages WHERE id = ?1 AND sender = ?2;"
+        : "SELECT text FROM messages WHERE id = ?1 AND sender = ?2;";
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    sqlite3_bind_int64(stmt, 1, (sqlite3_int64)msg_id);
+    sqlite3_bind_text(stmt, 2, sender, -1, SQLITE_TRANSIENT);
+    int found = 0;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        const char *txt = (const char *)sqlite3_column_text(stmt, 0);
+        if (txt != NULL) {
+            copy_utf8_safe(out_text, out_size, txt);
+            found = 1;
+        }
+    }
+    sqlite3_finalize(stmt);
+    return found ? 0 : -1;
+}
+
 int db_delete_message(int is_room, long msg_id, const char *sender) {
     if (g_db == NULL || msg_id <= 0 || sender == NULL) {
         return 0;
@@ -1143,6 +1181,23 @@ int db_room_get_meta(const char *room, struct db_room_meta *out) {
     return found ? 0 : -1;
 }
 
+int db_room_set_owner(const char *room, const char *new_owner) {
+    if (g_db == NULL || room == NULL || room[0] == '\0' || new_owner == NULL) {
+        return -1;
+    }
+    db_room_ensure_meta(room, new_owner);
+    const char *sql = "UPDATE room_meta SET owner = ?1 WHERE room = ?2;";
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    sqlite3_bind_text(stmt, 1, new_owner, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, room, -1, SQLITE_TRANSIENT);
+    int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    return (rc == SQLITE_DONE) ? 0 : -1;
+}
+
 int db_room_set_topic(const char *room, const char *topic) {
     if (g_db == NULL || room == NULL || room[0] == '\0') {
         return -1;
@@ -1216,6 +1271,21 @@ int db_register_file(const char *stored_name, int is_room, const char *owner, co
     sqlite3_bind_text(stmt, 3, owner, -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 4, target, -1, SQLITE_TRANSIENT);
     sqlite3_bind_int64(stmt, 5, (sqlite3_int64)ts);
+    int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    return (rc == SQLITE_DONE) ? 0 : -1;
+}
+
+int db_delete_file_acl(const char *stored_name) {
+    if (g_db == NULL || stored_name == NULL || stored_name[0] == '\0') {
+        return -1;
+    }
+    const char *sql = "DELETE FROM files WHERE stored_name = ?1;";
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    sqlite3_bind_text(stmt, 1, stored_name, -1, SQLITE_TRANSIENT);
     int rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
     return (rc == SQLITE_DONE) ? 0 : -1;
