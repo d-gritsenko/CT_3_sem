@@ -4763,7 +4763,8 @@ static void do_send_attachment(int images_only) {
 
     long fsize = 0;
     char err[64] = "";
-    int shmid = shm_alloc_from_file(fpath, &fsize, err, sizeof(err));
+
+    int shmid = shm_alloc_from_file(fpath, g_srv_cfg.ipc_mode, &fsize, err, sizeof(err));
     if (shmid < 0) {
         char msg[128];
         snprintf(msg, sizeof(msg), "File error: %s", err);
@@ -5083,9 +5084,15 @@ static void build_ui(void) {
     gtk_style_context_add_class(gtk_widget_get_style_context(w_auth_err), "auth-err");
     gtk_box_pack_start(GTK_BOX(auth_card), w_auth_err, FALSE, FALSE, 0);
 
-    GtkWidget *dbg_hint = gtk_label_new("Debug accounts: user* with debug password");
-    gtk_style_context_add_class(gtk_widget_get_style_context(dbg_hint), "auth-hint");
-    gtk_box_pack_start(GTK_BOX(auth_card), dbg_hint, FALSE, FALSE, 0);
+
+    if (g_srv_cfg.allow_debug_users) {
+
+        GtkWidget *dbg_hint = gtk_label_new("Debug accounts: user* with debug password");
+
+        gtk_style_context_add_class(gtk_widget_get_style_context(dbg_hint), "auth-hint");
+
+        gtk_box_pack_start(GTK_BOX(auth_card), dbg_hint, FALSE, FALSE, 0);
+    }
 
     gtk_box_pack_start(GTK_BOX(auth_outer), auth_card, FALSE, FALSE, 0);
     gtk_stack_add_named(GTK_STACK(w_main_stack), auth_outer, "auth");

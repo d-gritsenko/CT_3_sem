@@ -1,0 +1,23 @@
+queue_key_path = /run/deepspeak
+queue_key_proj = Q
+ipc_mode = 0660
+
+db_path = /var/lib/deepspeak/users.db
+uploads_dir = /var/lib/deepspeak/uploads
+backlog_file = /var/lib/deepspeak/chat_backlog.dat
+lock_path = /run/deepspeak/arbiter.lock
+log_path = /var/lib/deepspeak/arbiter.log
+
+heartbeat_timeout = 10
+heartbeat_interval = 4
+offline_ttl = 60
+
+flood_window_sec = 5
+flood_max_msgs = 8
+flood_mute_sec = 10
+
+auth_max_fails = 5
+auth_lock_sec = 30
+
+allow_debug_users = 0
+seed_demo_users = 0

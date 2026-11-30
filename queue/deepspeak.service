@@ -1,0 +1,33 @@
+[Unit]
+Description=DeepSpeak Local IPC Messenger Arbiter
+After=local-fs.target
+
+[Service]
+Type=simple
+User=deepspeak
+Group=deepspeak
+UMask=0077
+ConfigurationDirectory=deepspeak
+ConfigurationDirectoryMode=0750
+StateDirectory=deepspeak
+StateDirectoryMode=0700
+RuntimeDirectory=deepspeak
+RuntimeDirectoryMode=0750
+Environment=DEEPSPEAK_CONF=/etc/deepspeak/deepspeak.conf
+ExecStart=/usr/local/bin/extraq arbiter
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=deepspeak
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/deepspeak /run/deepspeak
+
+[Install]
+WantedBy=multi-user.target

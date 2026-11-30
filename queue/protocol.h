@@ -2,6 +2,8 @@
 #define PROTOCOL_H
 
 #include <ctype.h>
+
+#include <grp.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -270,7 +272,8 @@ static inline int parse_file_marker(const char *text, char *stored_out, size_t s
     return 1;
 }
 
-static inline int shm_alloc_from_file(const char *filepath, long *out_size, char *err_buf, size_t err_size) {
+
+static inline int shm_alloc_from_file(const char *filepath, int ipc_mode, long *out_size, char *err_buf, size_t err_size) {
     if (filepath == NULL || filepath[0] == '\0') {
         snprintf(err_buf, err_size, "empty path");
         return -1;
@@ -293,11 +296,40 @@ static inline int shm_alloc_from_file(const char *filepath, long *out_size, char
         snprintf(err_buf, err_size, "cannot open file");
         return -1;
     }
-    int shmid = shmget(IPC_PRIVATE, (size_t)st.st_size, IPC_CREAT | 0600);
+
+
+    int mode = (ipc_mode == 0660) ? 0660 : 0600;
+
+    int shmid = shmget(IPC_PRIVATE, (size_t)st.st_size, IPC_CREAT | mode);
+
     if (shmid < 0) {
+
         fclose(fp);
+
         snprintf(err_buf, err_size, "shmget failed");
+
         return -1;
+
+    }
+
+    if (mode == 0660) {
+
+        struct group *gr = getgrnam("deepspeak");
+
+        if (gr != NULL) {
+
+            struct shmid_ds ds;
+
+            if (shmctl(shmid, IPC_STAT, &ds) == 0) {
+
+                ds.shm_perm.gid = gr->gr_gid;
+
+                shmctl(shmid, IPC_SET, &ds);
+
+            }
+
+        }
+
     }
     void *ptr = shmat(shmid, NULL, 0);
     if (ptr == (void *)-1) {

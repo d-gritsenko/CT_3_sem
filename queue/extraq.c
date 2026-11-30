@@ -4,6 +4,8 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -112,6 +114,39 @@ static unsigned char g_my_pk[E2E_PK_BYTES];
 static unsigned char g_my_sk[E2E_SK_BYTES];
 static pthread_mutex_t g_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_io_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+static int g_use_color = 1;
+
+static void print_colored_v(FILE *fp, const char *fmt, va_list ap) {
+    if (g_use_color) {
+        vfprintf(fp, fmt, ap);
+        return;
+    }
+    char buf[MAX_TEXT + 512];
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    for (const char *p = buf; *p != '\0'; ) {
+        if (*p == '\033' && p[1] == '[') {
+            p += 2;
+            while (*p != '\0' && !(*p >= '@' && *p <= '~')) {
+                p++;
+            }
+            if (*p != '\0') {
+                p++;
+            }
+        } else {
+            fputc(*p++, fp);
+        }
+    }
+}
+
+static void cprintf(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    print_colored_v(stdout, fmt, ap);
+    va_end(ap);
+}
+
+#define printf cprintf
 
 static void on_signal(int sig) {
     (void)sig;
@@ -1685,18 +1720,29 @@ static int run_arbiter(int msqid, int ready_fd) {
                         continue;
                     }
                 } else if (target[0] == '\0' || strcmp(target, clients[cidx].name) == 0 ||
+
                            strcasecmp(target, "arbiter") == 0) {
+
                     shmctl(shmid, IPC_RMID, NULL);
+
                     if (msg.reply_type > 0) {
+
                         send_reply(msqid, msg.reply_type, -1, "invalid recipient");
+
                     }
+
                     continue;
 
                 } else if (db_is_debug_name(target) ? !g_cfg.allow_debug_users : !db_user_exists(target)) {
+
                     shmctl(shmid, IPC_RMID, NULL);
+
                     if (msg.reply_type > 0) {
+
                         send_reply(msqid, msg.reply_type, -1, "user not found");
+
                     }
+
                     continue;
 
                 }
@@ -1862,7 +1908,8 @@ static int run_arbiter(int msqid, int ready_fd) {
 
                 long fsize = 0;
                 char err[64] = "";
-                int shmid = shm_alloc_from_file(disk_path, &fsize, err, sizeof(err));
+
+                int shmid = shm_alloc_from_file(disk_path, g_cfg.ipc_mode, &fsize, err, sizeof(err));
                 if (shmid < 0) {
                     send_reply(msqid, msg.reply_type, -1, err);
                 } else {
@@ -2881,7 +2928,8 @@ static int run_client(int msqid) {
 
             long fsize = 0;
             char err[64] = "";
-            int shmid = shm_alloc_from_file(fpath, &fsize, err, sizeof(err));
+
+            int shmid = shm_alloc_from_file(fpath, g_cfg.ipc_mode, &fsize, err, sizeof(err));
             if (shmid < 0) {
                 pthread_mutex_lock(&g_io_mtx);
                 printf(CLR_RED "! File error: %s\n" CLR_RESET, err);
@@ -3691,6 +3739,8 @@ static int daemonize_and_run(key_t key) {
         }
     }
 
+    g_use_color = 0;
+
 
     int rc = run_arbiter(msqid, pfd[1]);
 
@@ -3702,6 +3752,9 @@ static int daemonize_and_run(key_t key) {
 }
 
 int main(int argc, char *argv[]) {
+
+    g_use_color = isatty(STDOUT_FILENO);
+    setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc != 2) {
         fprintf(stderr, "Usage: %s <arbiter|daemon|stop|status|client>\n", argv[0]);
         return 1;
