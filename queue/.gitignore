@@ -20,4 +20,5 @@ users.db-shm
 uploads/
 downloads/
 arbiter.log
+deepspeak.conf
 *.jpg

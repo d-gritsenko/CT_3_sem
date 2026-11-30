@@ -3,81 +3,493 @@
 #include "common/client_ipc.h"
 
 #include <errno.h>
+#include <poll.h>
+#include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
-#include <strings.h>
-#include <sys/msg.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
-int ipc_wait_reply(int msqid, long reply_type, struct qmsg *rep, int max_tries) {
-    if (msqid < 0 || reply_type <= 0 || rep == NULL || max_tries <= 0) {
-        return -1;
-    }
-    for (int i = 0; i < max_tries; i++) {
-        ssize_t n = msgrcv(msqid, rep, MSG_SIZE, reply_type, IPC_NOWAIT);
-        if (n >= 0) {
-            return 0;
-        }
-        if (errno == ENOMSG) {
-            usleep(10000);
+struct pending_rpc {
+    int done;
+    uint64_t req_id;
+    struct qmsg rep;
+    uint8_t *payload;
+    struct pending_rpc *next;
+};
+
+struct ev_node {
+    struct qmsg msg;
+    uint8_t *payload;
+    struct ev_node *next;
+};
+
+struct DsClientConn {
+    int fd;
+    int closed;
+    int reader_started;
+    pthread_t reader_tid;
+    uint64_t next_req_id;
+    pthread_mutex_t send_mtx;
+    pthread_mutex_t state_mtx;
+    pthread_cond_t wait_cv;
+    pthread_cond_t ev_cv;
+    struct pending_rpc *pending_head;
+    struct ev_node *ev_head;
+    struct ev_node *ev_tail;
+};
+
+static int send_all_fd(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(fd, p + sent, len - sent, MSG_NOSIGNAL);
+        if (n > 0) {
+            sent += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
             continue;
+        } else {
+            return -1;
         }
-        if (errno == EINTR) {
-            continue;
-        }
-        return -1;
     }
-    return -1;
+    return 0;
 }
 
-int ipc_send_retry(int msqid, const struct qmsg *msg) {
-    if (msqid < 0 || msg == NULL) {
-        return -1;
-    }
-    for (int i = 0; i < 10; i++) {
-        if (msgsnd(msqid, msg, MSG_SIZE, IPC_NOWAIT) == 0) {
-            return 0;
-        }
-        if (errno == EAGAIN) {
-            usleep(2000);
+static int recv_all_fd(int fd, void *buf, size_t len) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = recv(fd, p + got, len - got, 0);
+        if (n > 0) {
+            got += (size_t)n;
+        } else if (n == 0) {
+            return -1;
+        } else if (errno == EINTR) {
             continue;
+        } else {
+            return -1;
         }
-        if (errno == EINTR) {
-            continue;
-        }
-        return -1;
     }
-    return -1;
+    return 0;
 }
 
-int client_ipc_fetch_pubkey(int msqid, long sender_id, uint64_t session_token,
-                            long reply_type, const char *peer,
-                            unsigned char out_pk[E2E_PK_BYTES], int *out_not_found) {
+static void mark_conn_closed(DsClientConn *conn) {
+    pthread_mutex_lock(&conn->state_mtx);
+    conn->closed = 1;
+    pthread_cond_broadcast(&conn->wait_cv);
+    pthread_cond_broadcast(&conn->ev_cv);
+    pthread_mutex_unlock(&conn->state_mtx);
+}
+
+static void calc_deadline(struct timespec *dl, int timeout_ms) {
+    clock_gettime(CLOCK_MONOTONIC, dl);
+    dl->tv_sec += timeout_ms / 1000;
+    dl->tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (dl->tv_nsec >= 1000000000L) {
+        dl->tv_sec += 1;
+        dl->tv_nsec -= 1000000000L;
+    }
+}
+
+static void *conn_reader_thread(void *arg) {
+    DsClientConn *conn = (DsClientConn *)arg;
+
+    for (;;) {
+        if (ds_conn_is_closed(conn)) {
+            break;
+        }
+
+        struct pollfd pfd;
+        pfd.fd = conn->fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+
+        int prc = poll(&pfd, 1, 200);
+        if (prc == 0) {
+            continue;
+        }
+        if (prc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            mark_conn_closed(conn);
+            break;
+        }
+        if ((pfd.revents & (POLLERR | POLLNVAL)) != 0 && (pfd.revents & POLLIN) == 0) {
+            mark_conn_closed(conn);
+            break;
+        }
+
+        struct qmsg hdr;
+        if (recv_all_fd(conn->fd, &hdr, MSG_SIZE) < 0) {
+            mark_conn_closed(conn);
+            break;
+        }
+        if (hdr.payload_len > MAX_WIRE_PAYLOAD) {
+            mark_conn_closed(conn);
+            break;
+        }
+
+        uint8_t *payload = NULL;
+        if (hdr.payload_len > 0) {
+            payload = malloc((size_t)hdr.payload_len + 1);
+            if (payload == NULL || recv_all_fd(conn->fd, payload, hdr.payload_len) < 0) {
+                free(payload);
+                mark_conn_closed(conn);
+                break;
+            }
+            payload[hdr.payload_len] = '\0';
+        }
+
+        if (hdr.cmd == CMD_REPLY && hdr.req_id != 0) {
+            pthread_mutex_lock(&conn->state_mtx);
+            int matched = 0;
+            for (struct pending_rpc *r = conn->pending_head; r != NULL; r = r->next) {
+                if (!r->done && r->req_id == hdr.req_id) {
+                    r->rep = hdr;
+                    r->payload = payload;
+                    r->done = 1;
+                    matched = 1;
+                    break;
+                }
+            }
+            if (matched) {
+                pthread_cond_broadcast(&conn->wait_cv);
+            } else {
+                free(payload);
+            }
+            pthread_mutex_unlock(&conn->state_mtx);
+        } else {
+            struct ev_node *node = malloc(sizeof(*node));
+            if (node == NULL) {
+                free(payload);
+                mark_conn_closed(conn);
+                break;
+            }
+            node->msg = hdr;
+            node->payload = payload;
+            node->next = NULL;
+
+            pthread_mutex_lock(&conn->state_mtx);
+            if (conn->ev_tail != NULL) {
+                conn->ev_tail->next = node;
+            } else {
+                conn->ev_head = node;
+            }
+            conn->ev_tail = node;
+            pthread_cond_signal(&conn->ev_cv);
+            pthread_mutex_unlock(&conn->state_mtx);
+        }
+    }
+
+    return NULL;
+}
+
+DsClientConn *ds_conn_connect(const char *sock_path) {
+    if (sock_path == NULL || sock_path[0] == '\0' ||
+        strlen(sock_path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) {
+        errno = EINVAL;
+        return NULL;
+    }
+
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return NULL;
+    }
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
+
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return NULL;
+    }
+
+    DsClientConn *conn = calloc(1, sizeof(*conn));
+    if (conn == NULL) {
+        close(fd);
+        errno = ENOMEM;
+        return NULL;
+    }
+
+    conn->fd = fd;
+    conn->next_req_id = 1;
+    pthread_mutex_init(&conn->send_mtx, NULL);
+    pthread_mutex_init(&conn->state_mtx, NULL);
+
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&conn->wait_cv, &attr);
+    pthread_cond_init(&conn->ev_cv, &attr);
+    pthread_condattr_destroy(&attr);
+
+    if (pthread_create(&conn->reader_tid, NULL, conn_reader_thread, conn) != 0) {
+        pthread_cond_destroy(&conn->ev_cv);
+        pthread_cond_destroy(&conn->wait_cv);
+        pthread_mutex_destroy(&conn->state_mtx);
+        pthread_mutex_destroy(&conn->send_mtx);
+        close(fd);
+        free(conn);
+        return NULL;
+    }
+    conn->reader_started = 1;
+    return conn;
+}
+
+void ds_conn_close(DsClientConn *conn) {
+    if (conn == NULL) {
+        return;
+    }
+    mark_conn_closed(conn);
+    if (conn->fd >= 0) {
+        shutdown(conn->fd, SHUT_RDWR);
+    }
+}
+
+void ds_conn_destroy(DsClientConn *conn) {
+    if (conn == NULL) {
+        return;
+    }
+    ds_conn_close(conn);
+    if (conn->reader_started) {
+        pthread_join(conn->reader_tid, NULL);
+        conn->reader_started = 0;
+    }
+    if (conn->fd >= 0) {
+        close(conn->fd);
+        conn->fd = -1;
+    }
+    struct pending_rpc *pr = conn->pending_head;
+    while (pr != NULL) {
+        struct pending_rpc *next = pr->next;
+        free(pr->payload);
+        free(pr);
+        pr = next;
+    }
+    conn->pending_head = NULL;
+    struct ev_node *cur = conn->ev_head;
+    while (cur != NULL) {
+        struct ev_node *next = cur->next;
+        free(cur->payload);
+        free(cur);
+        cur = next;
+    }
+    conn->ev_head = NULL;
+    conn->ev_tail = NULL;
+
+    pthread_cond_destroy(&conn->ev_cv);
+    pthread_cond_destroy(&conn->wait_cv);
+    pthread_mutex_destroy(&conn->state_mtx);
+    pthread_mutex_destroy(&conn->send_mtx);
+    free(conn);
+}
+
+int ds_conn_is_closed(DsClientConn *conn) {
+    if (conn == NULL) {
+        return 1;
+    }
+    pthread_mutex_lock(&conn->state_mtx);
+    int c = conn->closed;
+    pthread_mutex_unlock(&conn->state_mtx);
+    return c;
+}
+
+int ds_conn_send(DsClientConn *conn, const struct qmsg *msg, const void *payload) {
+    if (conn == NULL || msg == NULL || conn->fd < 0) {
+        return -1;
+    }
+    if (msg->payload_len > MAX_WIRE_PAYLOAD || (msg->payload_len > 0 && payload == NULL)) {
+        return -1;
+    }
+
+    pthread_mutex_lock(&conn->send_mtx);
+    int rc = -1;
+    if (!ds_conn_is_closed(conn)) {
+        rc = send_all_fd(conn->fd, msg, MSG_SIZE);
+        if (rc == 0 && msg->payload_len > 0) {
+            rc = send_all_fd(conn->fd, payload, msg->payload_len);
+        }
+        if (rc < 0) {
+            mark_conn_closed(conn);
+        }
+    }
+    pthread_mutex_unlock(&conn->send_mtx);
+    return rc;
+}
+
+int ds_conn_request(DsClientConn *conn, struct qmsg *req, const void *send_payload,
+                    struct qmsg *rep, uint8_t **rep_payload, int timeout_ms) {
+    if (rep_payload != NULL) {
+        *rep_payload = NULL;
+    }
+    if (conn == NULL || req == NULL || rep == NULL || conn->fd < 0) {
+        return -1;
+    }
+    if (req->payload_len > MAX_WIRE_PAYLOAD || (req->payload_len > 0 && send_payload == NULL)) {
+        return -1;
+    }
+
+    struct pending_rpc *rpc = calloc(1, sizeof(*rpc));
+    if (rpc == NULL) {
+        return -1;
+    }
+
+    pthread_mutex_lock(&conn->state_mtx);
+    if (conn->closed) {
+        pthread_mutex_unlock(&conn->state_mtx);
+        free(rpc);
+        return -1;
+    }
+
+    uint64_t rid = conn->next_req_id++;
+    if (rid == 0) {
+        rid = conn->next_req_id++;
+    }
+    req->req_id = rid;
+
+    rpc->req_id = rid;
+    rpc->next = conn->pending_head;
+    conn->pending_head = rpc;
+    pthread_mutex_unlock(&conn->state_mtx);
+
+    pthread_mutex_lock(&conn->send_mtx);
+    int s_rc = send_all_fd(conn->fd, req, MSG_SIZE);
+    if (s_rc == 0 && req->payload_len > 0) {
+        s_rc = send_all_fd(conn->fd, send_payload, req->payload_len);
+    }
+    pthread_mutex_unlock(&conn->send_mtx);
+
+    if (s_rc < 0) {
+        pthread_mutex_lock(&conn->state_mtx);
+        struct pending_rpc **pp = &conn->pending_head;
+        while (*pp != NULL) {
+            if (*pp == rpc) {
+                *pp = rpc->next;
+                break;
+            }
+            pp = &(*pp)->next;
+        }
+        conn->closed = 1;
+        pthread_cond_broadcast(&conn->wait_cv);
+        pthread_cond_broadcast(&conn->ev_cv);
+        pthread_mutex_unlock(&conn->state_mtx);
+        free(rpc->payload);
+        free(rpc);
+        return -1;
+    }
+
+    struct timespec deadline;
+    calc_deadline(&deadline, timeout_ms);
+
+    pthread_mutex_lock(&conn->state_mtx);
+    while (!rpc->done && !conn->closed) {
+        int rc = pthread_cond_timedwait(&conn->wait_cv, &conn->state_mtx, &deadline);
+        if (rc == ETIMEDOUT) {
+            break;
+        }
+    }
+
+    struct pending_rpc **pp = &conn->pending_head;
+    while (*pp != NULL) {
+        if (*pp == rpc) {
+            *pp = rpc->next;
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+
+    int got = rpc->done;
+    if (got) {
+        *rep = rpc->rep;
+        if (rep_payload != NULL) {
+            *rep_payload = rpc->payload;
+        } else {
+            free(rpc->payload);
+        }
+        rpc->payload = NULL;
+    } else {
+        free(rpc->payload);
+        rpc->payload = NULL;
+    }
+    pthread_mutex_unlock(&conn->state_mtx);
+    free(rpc);
+
+    return got ? 0 : -1;
+}
+
+int ds_conn_recv_event(DsClientConn *conn, struct qmsg *out_msg,
+                       uint8_t **out_payload, int timeout_ms) {
+    if (out_payload != NULL) {
+        *out_payload = NULL;
+    }
+    if (conn == NULL) {
+        return -1;
+    }
+
+    struct timespec deadline;
+    calc_deadline(&deadline, timeout_ms);
+
+    pthread_mutex_lock(&conn->state_mtx);
+    while (conn->ev_head == NULL && !conn->closed) {
+        int rc = pthread_cond_timedwait(&conn->ev_cv, &conn->state_mtx, &deadline);
+        if (rc == ETIMEDOUT) {
+            break;
+        }
+    }
+
+    if (conn->ev_head != NULL) {
+        struct ev_node *node = conn->ev_head;
+        conn->ev_head = node->next;
+        if (conn->ev_head == NULL) {
+            conn->ev_tail = NULL;
+        }
+        pthread_mutex_unlock(&conn->state_mtx);
+
+        if (out_msg != NULL) {
+            *out_msg = node->msg;
+        }
+        if (out_payload != NULL) {
+            *out_payload = node->payload;
+        } else {
+            free(node->payload);
+        }
+        free(node);
+        return 1;
+    }
+
+    int is_closed = conn->closed;
+    pthread_mutex_unlock(&conn->state_mtx);
+    return is_closed ? -1 : 0;
+}
+
+int client_ipc_fetch_pubkey(DsClientConn *conn, long sender_id, uint64_t session_token,
+                            const char *peer, unsigned char out_pk[E2E_PK_BYTES],
+                            int *out_not_found) {
     if (out_not_found != NULL) {
         *out_not_found = 0;
     }
-    if (msqid < 0 || sender_id <= 0 || peer == NULL || peer[0] == '\0' ||
-        strncasecmp(peer, "user", 4) == 0) {
+    if (conn == NULL || sender_id <= 0 || peer == NULL || peer[0] == '\0' ||
+        is_debug_username(peer)) {
         return 0;
     }
-
-    drain_type(msqid, reply_type);
 
     struct qmsg req;
     memset(&req, 0, sizeof(req));
-    req.mtype = ARBITER_TYPE;
     req.cmd = CMD_PUBKEY_GET;
     req.sender_id = sender_id;
     req.session_token = session_token;
-    req.reply_type = reply_type;
     snprintf(req.name, sizeof(req.name), "%.*s", MAX_NAME - 1, peer);
 
-    if (msgsnd(msqid, &req, MSG_SIZE, IPC_NOWAIT) < 0) {
-        return 0;
-    }
-
     struct qmsg rep;
-    if (ipc_wait_reply(msqid, reply_type, &rep, 200) < 0) {
+    if (ds_conn_request(conn, &req, NULL, &rep, NULL, 2000) < 0) {
         return 0;
     }
     rep.text[MAX_TEXT - 1] = '\0';
@@ -91,64 +503,57 @@ int client_ipc_fetch_pubkey(int msqid, long sender_id, uint64_t session_token,
     return (rep.target_id > 0 && e2e_hex_to_pk(rep.text, out_pk) == 0) ? 1 : 0;
 }
 
-int client_ipc_send_pubkey_set(int msqid, long sender_id, uint64_t session_token,
+int client_ipc_send_pubkey_set(DsClientConn *conn, long sender_id, uint64_t session_token,
                                const unsigned char pk[E2E_PK_BYTES]) {
-    if (msqid < 0 || sender_id <= 0 || pk == NULL) {
+    if (conn == NULL || sender_id <= 0 || pk == NULL) {
         return -1;
     }
     struct qmsg pkreq;
     memset(&pkreq, 0, sizeof(pkreq));
-    pkreq.mtype = ARBITER_TYPE;
     pkreq.cmd = CMD_PUBKEY_SET;
     pkreq.sender_id = sender_id;
     pkreq.session_token = session_token;
-    pkreq.reply_type = 0;
     e2e_pk_to_hex(pk, pkreq.text);
-    return msgsnd(msqid, &pkreq, MSG_SIZE, IPC_NOWAIT);
+    return ds_conn_send(conn, &pkreq, NULL);
 }
 
-void client_ipc_send_logout(int msqid, long sender_id, uint64_t session_token, long reply_type) {
-    if (msqid < 0 || sender_id <= 0) {
+void client_ipc_send_logout(DsClientConn *conn, long sender_id, uint64_t session_token) {
+    if (conn == NULL || sender_id <= 0) {
         return;
     }
-    struct qmsg msg;
-    memset(&msg, 0, sizeof(msg));
-    msg.mtype = ARBITER_TYPE;
-    msg.cmd = CMD_LOGOUT;
-    msg.sender_id = sender_id;
-    msg.session_token = session_token;
-    msg.reply_type = reply_type;
-    msgsnd(msqid, &msg, MSG_SIZE, IPC_NOWAIT);
+    struct qmsg req;
+    memset(&req, 0, sizeof(req));
+    req.cmd = CMD_LOGOUT;
+    req.sender_id = sender_id;
+    req.session_token = session_token;
+    ds_conn_send(conn, &req, NULL);
 }
 
-int client_ipc_send_heartbeat(int msqid, long sender_id, uint64_t session_token, int nowait) {
-    if (msqid < 0 || sender_id <= 0) {
+int client_ipc_send_heartbeat(DsClientConn *conn, long sender_id, uint64_t session_token) {
+    if (conn == NULL || sender_id <= 0) {
         return -1;
     }
     struct qmsg hb;
     memset(&hb, 0, sizeof(hb));
-    hb.mtype = ARBITER_TYPE;
     hb.cmd = CMD_HEARTBEAT;
     hb.sender_id = sender_id;
     hb.session_token = session_token;
-    return msgsnd(msqid, &hb, MSG_SIZE, nowait ? IPC_NOWAIT : 0);
+    return ds_conn_send(conn, &hb, NULL);
 }
 
-void client_ipc_send_ack(int msqid, long sender_id, uint64_t session_token,
+void client_ipc_send_ack(DsClientConn *conn, long sender_id, uint64_t session_token,
                          long msg_id, const char *target_name, const char *sender_name) {
-    if (msqid < 0 || sender_id <= 0 || msg_id <= 0 ||
-        target_name == NULL || target_name[0] == '\0' ||
-        sender_name == NULL || sender_name[0] == '\0') {
+    if (conn == NULL || sender_id <= 0 || target_name == NULL || target_name[0] == '\0') {
         return;
     }
     struct qmsg ack;
     memset(&ack, 0, sizeof(ack));
-    ack.mtype = ARBITER_TYPE;
     ack.cmd = CMD_ACK;
     ack.sender_id = sender_id;
     ack.session_token = session_token;
     ack.msg_id = msg_id;
     snprintf(ack.name, sizeof(ack.name), "%.*s", MAX_NAME - 1, target_name);
-    snprintf(ack.sender_name, sizeof(ack.sender_name), "%.*s", MAX_NAME - 1, sender_name);
-    msgsnd(msqid, &ack, MSG_SIZE, IPC_NOWAIT);
+    snprintf(ack.sender_name, sizeof(ack.sender_name), "%.*s", MAX_NAME - 1,
+             sender_name != NULL ? sender_name : "");
+    ds_conn_send(conn, &ack, NULL);
 }

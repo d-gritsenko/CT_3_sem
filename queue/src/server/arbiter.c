@@ -1,40 +1,117 @@
-#define _DEFAULT_SOURCE
+#define _GNU_SOURCE
 
 #include "server/arbiter.h"
 #include "server/db.h"
-#include "common/client_ipc.h"
+#include "common/config.h"
 #include "common/crypto.h"
 #include "common/log_util.h"
 #include "common/protocol.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/ipc.h>
-#include <sys/msg.h>
-#include <sys/shm.h>
+#include <sys/epoll.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
 #define BACKLOG_MAGIC 0x51424B4CU
-#define BACKLOG_VERSION 1U
+#define BACKLOG_VERSION 2U
 
-#define MAX_HISTORY_LOAD 64
-#define MAX_ROOM_HISTORY_LOAD 32
-#define MAX_AUTH_TRACK 64
+#define MAX_EPOLL_EVENTS 64
+#define MAX_TX_QUEUE_BYTES (32 * 1024 * 1024)
+#define MAX_BACKLOG_SANITY 1000000U
+
+struct ds_strbuf {
+    char *data;
+    size_t len;
+    size_t cap;
+};
+
+static int strbuf_appendf(struct ds_strbuf *sb, const char *fmt, ...) {
+    if (sb == NULL) {
+        return -1;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    va_list ap2;
+    va_copy(ap2, ap);
+    int need = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (need < 0) {
+        va_end(ap2);
+        return -1;
+    }
+    size_t total = sb->len + (size_t)need + 1;
+    if (total > sb->cap) {
+        size_t ncap = sb->cap > 0 ? sb->cap : 256;
+        while (ncap < total) {
+            if (ncap > SIZE_MAX / 2) {
+                va_end(ap2);
+                return -1;
+            }
+            ncap *= 2;
+        }
+        char *nb = realloc(sb->data, ncap);
+        if (nb == NULL) {
+            va_end(ap2);
+            return -1;
+        }
+        sb->data = nb;
+        sb->cap = ncap;
+    }
+    vsnprintf(sb->data + sb->len, sb->cap - sb->len, fmt, ap2);
+    va_end(ap2);
+    sb->len += (size_t)need;
+    return 0;
+}
+
+static void strbuf_free(struct ds_strbuf *sb) {
+    if (sb != NULL) {
+        free(sb->data);
+        sb->data = NULL;
+        sb->len = 0;
+        sb->cap = 0;
+    }
+}
+
+struct tx_chunk {
+    size_t len;
+    size_t sent;
+    struct tx_chunk *next;
+    uint8_t data[];
+};
+
+struct peer_conn {
+    int used;
+    int fd;
+    uid_t peer_uid;
+    pid_t peer_pid;
+    long client_id;
+    uint8_t hdr_buf[MSG_SIZE];
+    size_t hdr_have;
+    struct qmsg rx_hdr;
+    uint8_t *rx_payload;
+    size_t rx_pay_have;
+    struct tx_chunk *tx_head;
+    struct tx_chunk *tx_tail;
+    size_t tx_queued_bytes;
+    uint32_t epoll_events;
+};
 
 struct client_entry {
-    int used;
     int active;
     int is_debug;
     long id;
     uint64_t session_token;
-    long reply_type;
+    struct peer_conn *conn;
     char name[MAX_NAME];
     time_t last_seen;
     time_t flood_win_start;
@@ -43,7 +120,6 @@ struct client_entry {
 };
 
 struct pending_msg {
-    int used;
     long msg_id;
     char from[MAX_NAME];
     char to[MAX_NAME];
@@ -52,13 +128,13 @@ struct pending_msg {
 };
 
 struct room_info {
-    int used;
     char name[MAX_NAME];
     char owner[MAX_NAME];
     char topic[MAX_TEXT];
     char pinned[MAX_TEXT];
-    long members[MAX_CLIENTS];
+    long *members;
     int member_count;
+    int member_cap;
 };
 
 struct backlog_header {
@@ -68,7 +144,6 @@ struct backlog_header {
 };
 
 struct auth_limit_entry {
-    int used;
     char name[MAX_NAME];
     int fails;
     time_t locked_until;
@@ -76,17 +151,37 @@ struct auth_limit_entry {
 };
 
 struct DsArbiter {
-    int msqid;
+    int listen_fd;
+    int epfd;
     const struct server_config *cfg;
     volatile sig_atomic_t *running;
     DsDatabase *db;
-    struct client_entry clients[MAX_CLIENTS];
-    struct pending_msg pending[MAX_PENDING];
-    struct room_info rooms[MAX_ROOMS];
-    struct auth_limit_entry auth_limits[MAX_AUTH_TRACK];
+    struct peer_conn **conns;
+    int conn_count;
+    int conn_cap;
+    struct client_entry *clients;
+    int client_count;
+    int client_cap;
+    struct pending_msg *pending;
+    int pending_count;
+    int pending_cap;
+    struct room_info *rooms;
+    int room_count;
+    int room_cap;
+    struct auth_limit_entry *auth_limits;
+    int auth_limit_count;
+    int auth_limit_cap;
     long next_id;
     unsigned long file_seq;
 };
+
+static int set_nonblocking(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) {
+        return -1;
+    }
+    return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
 
 static uint64_t gen_session_token(void) {
     uint64_t tok = 0;
@@ -113,6 +208,484 @@ static uint64_t gen_session_token(void) {
         }
     }
     return tok;
+}
+
+static void store_pending(DsArbiter *self, long msg_id, const char *from, const char *to, const char *text) {
+    if (self->pending_count >= self->pending_cap) {
+        struct pending_msg *nb = ds_grow_array(self->pending, &self->pending_cap,
+                                               self->pending_count + 1, 32, sizeof(*self->pending));
+        if (nb == NULL) {
+            return;
+        }
+        self->pending = nb;
+    }
+    struct pending_msg *p = &self->pending[self->pending_count++];
+    p->msg_id = msg_id;
+    snprintf(p->from, sizeof(p->from), "%.*s", MAX_NAME - 1, from);
+    snprintf(p->to, sizeof(p->to), "%.*s", MAX_NAME - 1, to);
+    snprintf(p->text, sizeof(p->text), "%.*s", MAX_TEXT - 1, text);
+    p->created_at = time(NULL);
+}
+
+static void save_backlog(const DsArbiter *self) {
+    if (self->pending_count == 0) {
+        unlink(self->cfg->backlog_file);
+        return;
+    }
+
+    char tmp_path[CFG_PATH_MAX + 8];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", self->cfg->backlog_file);
+
+    int fd = open(tmp_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    if (fd < 0) {
+        return;
+    }
+
+    struct backlog_header hdr;
+    hdr.magic = BACKLOG_MAGIC;
+    hdr.version = BACKLOG_VERSION;
+    hdr.count = (uint32_t)self->pending_count;
+
+    int ok = (write(fd, &hdr, sizeof(hdr)) == (ssize_t)sizeof(hdr));
+    for (int i = 0; ok && i < self->pending_count; i++) {
+        if (write(fd, &self->pending[i], sizeof(self->pending[i])) != (ssize_t)sizeof(self->pending[i])) {
+            ok = 0;
+        }
+    }
+    if (close(fd) != 0) {
+        ok = 0;
+    }
+    if (ok) {
+        rename(tmp_path, self->cfg->backlog_file);
+    } else {
+        unlink(tmp_path);
+    }
+}
+
+static int load_backlog(DsArbiter *self) {
+    int fd = open(self->cfg->backlog_file, O_RDONLY);
+    if (fd < 0) {
+        return 0;
+    }
+
+    struct backlog_header hdr;
+    if (read(fd, &hdr, sizeof(hdr)) != (ssize_t)sizeof(hdr) ||
+        hdr.magic != BACKLOG_MAGIC ||
+        hdr.version != BACKLOG_VERSION ||
+        hdr.count > MAX_BACKLOG_SANITY) {
+        close(fd);
+        return 0;
+    }
+    if (hdr.count == 0) {
+        close(fd);
+        return 0;
+    }
+
+    struct pending_msg *nb = ds_grow_array(self->pending, &self->pending_cap,
+                                           (int)hdr.count, 32, sizeof(*self->pending));
+    if (nb == NULL) {
+        close(fd);
+        return 0;
+    }
+    self->pending = nb;
+
+    int loaded = 0;
+    for (uint32_t i = 0; i < hdr.count; i++) {
+        struct pending_msg tmp;
+        if (read(fd, &tmp, sizeof(tmp)) != (ssize_t)sizeof(tmp)) {
+            break;
+        }
+        tmp.from[MAX_NAME - 1] = '\0';
+        tmp.to[MAX_NAME - 1] = '\0';
+        tmp.text[MAX_TEXT - 1] = '\0';
+        self->pending[loaded++] = tmp;
+    }
+    self->pending_count = loaded;
+    close(fd);
+    return loaded;
+}
+
+static int expire_pending(DsArbiter *self, time_t now) {
+    int expired = 0;
+    int w = 0;
+    for (int i = 0; i < self->pending_count; i++) {
+        if ((now - self->pending[i].created_at) > self->cfg->offline_ttl) {
+            expired++;
+        } else {
+            if (w != i) {
+                self->pending[w] = self->pending[i];
+            }
+            w++;
+        }
+    }
+    self->pending_count = w;
+    return expired;
+}
+
+static int salvage_conn_tx(DsArbiter *self, struct peer_conn *conn, const char *target_name) {
+    if (conn == NULL || target_name == NULL || target_name[0] == '\0') {
+        return 0;
+    }
+    int salvaged = 0;
+    for (struct tx_chunk *ch = conn->tx_head; ch != NULL; ch = ch->next) {
+        if (ch->sent == 0 && ch->len >= MSG_SIZE) {
+            struct qmsg tmp;
+            memcpy(&tmp, ch->data, MSG_SIZE);
+            if (tmp.cmd == CMD_CHAT) {
+                tmp.sender_name[MAX_NAME - 1] = '\0';
+                tmp.text[MAX_TEXT - 1] = '\0';
+                if (is_debug_username(tmp.sender_name) || is_debug_username(target_name)) {
+                    store_pending(self, tmp.msg_id, tmp.sender_name, target_name, tmp.text);
+                    salvaged++;
+                }
+            }
+        }
+    }
+    return salvaged;
+}
+
+static void conn_update_epoll(DsArbiter *self, struct peer_conn *conn) {
+    if (self->epfd < 0 || conn == NULL || !conn->used || conn->fd < 0) {
+        return;
+    }
+    uint32_t want = EPOLLIN | (conn->tx_head != NULL ? EPOLLOUT : 0U);
+    if (want == conn->epoll_events) {
+        return;
+    }
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = want;
+    ev.data.ptr = conn;
+    if (epoll_ctl(self->epfd, EPOLL_CTL_MOD, conn->fd, &ev) == 0) {
+        conn->epoll_events = want;
+    }
+}
+
+static int find_client_by_id(const DsArbiter *self, long id) {
+    for (int i = 0; i < self->client_count; i++) {
+        if (self->clients[i].active && self->clients[i].id == id) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int find_client_by_name(const DsArbiter *self, const char *name) {
+    for (int i = 0; i < self->client_count; i++) {
+        if (self->clients[i].active && strcmp(self->clients[i].name, name) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void remove_client_at(DsArbiter *self, int cidx) {
+    if (cidx < 0 || cidx >= self->client_count) {
+        return;
+    }
+    self->clients[cidx] = self->clients[--self->client_count];
+}
+
+static int find_room_by_name(const DsArbiter *self, const char *name) {
+    for (int i = 0; i < self->room_count; i++) {
+        if (strcmp(self->rooms[i].name, name) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int find_room_member_pos(const struct room_info *r, long client_id) {
+    for (int i = 0; i < r->member_count; i++) {
+        if (r->members[i] == client_id) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int add_room_member(struct room_info *r, long client_id) {
+    if (r->member_count >= r->member_cap) {
+        long *nb = ds_grow_array(r->members, &r->member_cap, r->member_count + 1, 16, sizeof(*r->members));
+        if (nb == NULL) {
+            return -1;
+        }
+        r->members = nb;
+    }
+    r->members[r->member_count++] = client_id;
+    return 0;
+}
+
+static void remove_room_member_at(struct room_info *r, int pos) {
+    if (pos < 0 || pos >= r->member_count) {
+        return;
+    }
+    for (int i = pos; i < r->member_count - 1; i++) {
+        r->members[i] = r->members[i + 1];
+    }
+    r->member_count--;
+}
+
+static void remove_room_at(DsArbiter *self, int ridx) {
+    if (ridx < 0 || ridx >= self->room_count) {
+        return;
+    }
+    free(self->rooms[ridx].members);
+    self->rooms[ridx].members = NULL;
+    self->rooms[ridx].member_count = 0;
+    self->rooms[ridx].member_cap = 0;
+    if (ridx < self->room_count - 1) {
+        self->rooms[ridx] = self->rooms[self->room_count - 1];
+    }
+    self->room_count--;
+}
+
+static int create_room_slot(DsArbiter *self, const char *name) {
+    if (self->room_count >= self->room_cap) {
+        struct room_info *nb = ds_grow_array(self->rooms, &self->room_cap,
+                                             self->room_count + 1, 16, sizeof(*self->rooms));
+        if (nb == NULL) {
+            return -1;
+        }
+        self->rooms = nb;
+    }
+    int ridx = self->room_count++;
+    memset(&self->rooms[ridx], 0, sizeof(self->rooms[ridx]));
+    snprintf(self->rooms[ridx].name, sizeof(self->rooms[ridx].name), "%.*s", MAX_NAME - 2, name);
+    return ridx;
+}
+
+static void remove_client_from_all_rooms(DsArbiter *self, long client_id) {
+    if (client_id <= 0) {
+        return;
+    }
+    for (int i = self->room_count - 1; i >= 0; i--) {
+        int pos = find_room_member_pos(&self->rooms[i], client_id);
+        if (pos >= 0) {
+            remove_room_member_at(&self->rooms[i], pos);
+            if (self->rooms[i].member_count == 0) {
+                remove_room_at(self, i);
+            }
+        }
+    }
+}
+
+static void conn_free_tx_queue(struct peer_conn *conn) {
+    struct tx_chunk *ch = conn->tx_head;
+    while (ch != NULL) {
+        struct tx_chunk *next = ch->next;
+        free(ch);
+        ch = next;
+    }
+    conn->tx_head = NULL;
+    conn->tx_tail = NULL;
+    conn->tx_queued_bytes = 0;
+}
+
+static void arbiter_drop_conn(DsArbiter *self, struct peer_conn *conn, const char *reason) {
+    if (conn == NULL || !conn->used) {
+        return;
+    }
+    if (conn->client_id > 0) {
+        int cidx = find_client_by_id(self, conn->client_id);
+        if (cidx >= 0 && self->clients[cidx].active && self->clients[cidx].conn == conn) {
+            char ts[16];
+            get_timestamp(ts, sizeof(ts));
+            ds_printf(CLR_DIM "[%s] " CLR_RESET CLR_YELLOW "- %s: %s (id=%ld)\n" CLR_RESET,
+                      ts, reason ? reason : "disconnect",
+                      self->clients[cidx].name, self->clients[cidx].id);
+            fflush(stdout);
+
+            if (salvage_conn_tx(self, conn, self->clients[cidx].name) > 0) {
+                save_backlog(self);
+            }
+            remove_client_from_all_rooms(self, self->clients[cidx].id);
+            remove_client_at(self, cidx);
+        }
+    }
+
+    if (self->epfd >= 0 && conn->fd >= 0) {
+        epoll_ctl(self->epfd, EPOLL_CTL_DEL, conn->fd, NULL);
+    }
+    if (conn->fd >= 0) {
+        close(conn->fd);
+    }
+    free(conn->rx_payload);
+    conn->rx_payload = NULL;
+    conn_free_tx_queue(conn);
+    conn->used = 0;
+    conn->fd = -1;
+    conn->client_id = 0;
+}
+
+static void sweep_closed_conns(DsArbiter *self) {
+    for (int i = self->conn_count - 1; i >= 0; i--) {
+        if (!self->conns[i]->used) {
+            free(self->conns[i]);
+            self->conns[i] = self->conns[--self->conn_count];
+        }
+    }
+}
+
+static int conn_flush_tx(DsArbiter *self, struct peer_conn *conn) {
+    if (conn == NULL || !conn->used || conn->fd < 0) {
+        return -1;
+    }
+    while (conn->tx_head != NULL) {
+        struct tx_chunk *ch = conn->tx_head;
+        ssize_t n = send(conn->fd, ch->data + ch->sent, ch->len - ch->sent,
+                         MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n > 0) {
+            ch->sent += (size_t)n;
+            conn->tx_queued_bytes -= (size_t)n;
+            if (ch->sent >= ch->len) {
+                conn->tx_head = ch->next;
+                if (conn->tx_head == NULL) {
+                    conn->tx_tail = NULL;
+                }
+                free(ch);
+            }
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            conn_update_epoll(self, conn);
+            return 0;
+        } else {
+            return -1;
+        }
+    }
+    conn_update_epoll(self, conn);
+    return 0;
+}
+
+static int conn_send(DsArbiter *self, struct peer_conn *conn,
+                     const struct qmsg *msg, const void *payload) {
+    if (conn == NULL || !conn->used || conn->fd < 0 || msg == NULL) {
+        return -1;
+    }
+    uint32_t plen = msg->payload_len;
+    if (plen > MAX_WIRE_PAYLOAD || (plen > 0 && payload == NULL)) {
+        return -1;
+    }
+    size_t total = MSG_SIZE + (size_t)plen;
+    if (conn->tx_queued_bytes + total > MAX_TX_QUEUE_BYTES) {
+        return -1;
+    }
+
+    struct tx_chunk *ch = malloc(sizeof(*ch) + total);
+    if (ch == NULL) {
+        return -1;
+    }
+    ch->len = total;
+    ch->sent = 0;
+    ch->next = NULL;
+    memcpy(ch->data, msg, MSG_SIZE);
+    if (plen > 0) {
+        memcpy(ch->data + MSG_SIZE, payload, plen);
+    }
+
+    if (conn->tx_tail != NULL) {
+        conn->tx_tail->next = ch;
+    } else {
+        conn->tx_head = ch;
+    }
+    conn->tx_tail = ch;
+    conn->tx_queued_bytes += total;
+
+    if (conn_flush_tx(self, conn) < 0) {
+        arbiter_drop_conn(self, conn, "write error");
+        return -1;
+    }
+    return 0;
+}
+
+static int send_to_client(DsArbiter *self, long client_id,
+                          const struct qmsg *msg, const void *payload) {
+    int cidx = find_client_by_id(self, client_id);
+    if (cidx < 0 || !self->clients[cidx].active || self->clients[cidx].conn == NULL) {
+        return -1;
+    }
+    return conn_send(self, self->clients[cidx].conn, msg, payload);
+}
+
+static int send_reply(DsArbiter *self, struct peer_conn *conn, uint64_t req_id,
+                      long target_id, const char *text) {
+    if (req_id == 0) {
+        return 0;
+    }
+    struct qmsg rep;
+    memset(&rep, 0, sizeof(rep));
+    rep.cmd = CMD_REPLY;
+    rep.req_id = req_id;
+    rep.target_id = target_id;
+    if (text != NULL) {
+        snprintf(rep.text, sizeof(rep.text), "%.*s", MAX_TEXT - 1, text);
+    }
+    return conn_send(self, conn, &rep, NULL);
+}
+
+static int send_reply_id(DsArbiter *self, struct peer_conn *conn, uint64_t req_id,
+                         long target_id, long msg_id, const char *text) {
+    if (req_id == 0) {
+        return 0;
+    }
+    struct qmsg rep;
+    memset(&rep, 0, sizeof(rep));
+    rep.cmd = CMD_REPLY;
+    rep.req_id = req_id;
+    rep.target_id = target_id;
+    rep.msg_id = msg_id;
+    if (text != NULL) {
+        snprintf(rep.text, sizeof(rep.text), "%.*s", MAX_TEXT - 1, text);
+    }
+    return conn_send(self, conn, &rep, NULL);
+}
+
+static int send_auth_reply(DsArbiter *self, struct peer_conn *conn, uint64_t req_id,
+                           long target_id, long is_debug, long theme_id,
+                           uint64_t token, const char *text) {
+    if (req_id == 0) {
+        return 0;
+    }
+    struct qmsg rep;
+    memset(&rep, 0, sizeof(rep));
+    rep.cmd = CMD_REPLY;
+    rep.req_id = req_id;
+    rep.target_id = target_id;
+    rep.sender_id = is_debug;
+    rep.msg_id = theme_id;
+    rep.session_token = token;
+    if (text != NULL) {
+        snprintf(rep.text, sizeof(rep.text), "%.*s", MAX_TEXT - 1, text);
+    }
+    return conn_send(self, conn, &rep, NULL);
+}
+
+static int send_reply_strbuf(DsArbiter *self, struct peer_conn *conn, uint64_t req_id,
+                             long target_id, const char *sender_name,
+                             const struct ds_strbuf *sb) {
+    if (req_id == 0) {
+        return 0;
+    }
+    struct qmsg rep;
+    memset(&rep, 0, sizeof(rep));
+    rep.cmd = CMD_REPLY;
+    rep.req_id = req_id;
+    rep.target_id = target_id;
+    if (sender_name != NULL && sender_name[0] != '\0') {
+        snprintf(rep.sender_name, sizeof(rep.sender_name), "%.*s", MAX_NAME - 1, sender_name);
+    }
+    if (sb != NULL && sb->data != NULL && sb->len > 0) {
+        copy_utf8_safe(rep.text, sizeof(rep.text), sb->data);
+        if (sb->len >= MAX_TEXT) {
+            size_t send_len = sb->len + 1;
+            if (send_len <= MAX_WIRE_PAYLOAD) {
+                rep.payload_len = (uint32_t)send_len;
+                return conn_send(self, conn, &rep, sb->data);
+            }
+        }
+    }
+    return conn_send(self, conn, &rep, NULL);
 }
 
 static int check_flood_limit(DsArbiter *self, struct client_entry *c, char *err, size_t err_sz) {
@@ -145,21 +718,28 @@ static int check_flood_limit(DsArbiter *self, struct client_entry *c, char *err,
     return 0;
 }
 
+static int find_auth_limit_idx(const DsArbiter *self, const char *name) {
+    for (int i = 0; i < self->auth_limit_count; i++) {
+        if (strcmp(self->auth_limits[i].name, name) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
 static int auth_is_locked(DsArbiter *self, const char *name, char *err, size_t err_sz) {
     time_t now = time(NULL);
-    for (int i = 0; i < MAX_AUTH_TRACK; i++) {
-        struct auth_limit_entry *e = &self->auth_limits[i];
-        if (e->used && strcmp(e->name, name) == 0) {
-            if (e->locked_until > now) {
-                long left = (long)(e->locked_until - now);
-                snprintf(err, err_sz, "too many attempts, wait %lds", left);
-                return 1;
-            }
-            if (e->locked_until > 0 && e->locked_until <= now) {
-                e->fails = 0;
-                e->locked_until = 0;
-            }
-            break;
+    int idx = find_auth_limit_idx(self, name);
+    if (idx >= 0) {
+        struct auth_limit_entry *e = &self->auth_limits[idx];
+        if (e->locked_until > now) {
+            long left = (long)(e->locked_until - now);
+            snprintf(err, err_sz, "too many attempts, wait %lds", left);
+            return 1;
+        }
+        if (e->locked_until > 0 && e->locked_until <= now) {
+            e->fails = 0;
+            e->locked_until = 0;
         }
     }
     return 0;
@@ -167,30 +747,26 @@ static int auth_is_locked(DsArbiter *self, const char *name, char *err, size_t e
 
 static void auth_record_fail(DsArbiter *self, const char *name) {
     time_t now = time(NULL);
-    int slot = -1;
-    int oldest = 0;
-    for (int i = 0; i < MAX_AUTH_TRACK; i++) {
-        if (self->auth_limits[i].used && strcmp(self->auth_limits[i].name, name) == 0) {
-            slot = i;
-            break;
-        }
-        if (!self->auth_limits[i].used && slot < 0) {
-            slot = i;
-        }
-        if (self->auth_limits[i].last_try < self->auth_limits[oldest].last_try) {
-            oldest = i;
+    for (int i = self->auth_limit_count - 1; i >= 0; i--) {
+        if (self->auth_limits[i].locked_until <= now &&
+            (now - self->auth_limits[i].last_try) > (time_t)self->cfg->auth_lock_sec * 4) {
+            self->auth_limits[i] = self->auth_limits[--self->auth_limit_count];
         }
     }
+    int slot = find_auth_limit_idx(self, name);
     if (slot < 0) {
-        slot = oldest;
-        self->auth_limits[slot].fails = 0;
-        self->auth_limits[slot].locked_until = 0;
-    }
-    if (!self->auth_limits[slot].used || strcmp(self->auth_limits[slot].name, name) != 0) {
-        self->auth_limits[slot].used = 1;
+        if (self->auth_limit_count >= self->auth_limit_cap) {
+            struct auth_limit_entry *nb = ds_grow_array(self->auth_limits, &self->auth_limit_cap,
+                                                        self->auth_limit_count + 1, 16,
+                                                        sizeof(*self->auth_limits));
+            if (nb == NULL) {
+                return;
+            }
+            self->auth_limits = nb;
+        }
+        slot = self->auth_limit_count++;
+        memset(&self->auth_limits[slot], 0, sizeof(self->auth_limits[slot]));
         snprintf(self->auth_limits[slot].name, sizeof(self->auth_limits[slot].name), "%.*s", MAX_NAME - 1, name);
-        self->auth_limits[slot].fails = 0;
-        self->auth_limits[slot].locked_until = 0;
     }
     self->auth_limits[slot].last_try = now;
     self->auth_limits[slot].fails++;
@@ -206,31 +782,19 @@ static void auth_record_fail(DsArbiter *self, const char *name) {
 }
 
 static void auth_clear_fail(DsArbiter *self, const char *name) {
-    for (int i = 0; i < MAX_AUTH_TRACK; i++) {
-        if (self->auth_limits[i].used && strcmp(self->auth_limits[i].name, name) == 0) {
-            self->auth_limits[i].used = 0;
-            self->auth_limits[i].fails = 0;
-            self->auth_limits[i].locked_until = 0;
-            return;
-        }
+    int idx = find_auth_limit_idx(self, name);
+    if (idx >= 0) {
+        self->auth_limits[idx] = self->auth_limits[--self->auth_limit_count];
     }
 }
 
-static int find_client_by_id(const DsArbiter *self, long id) {
-    for (int i = 0; i < MAX_CLIENTS; i++) {
-        if (self->clients[i].used && self->clients[i].id == id) {
-            return i;
-        }
-    }
-    return -1;
-}
-
-static int find_authed_client(const DsArbiter *self, long id, uint64_t token, int cmd) {
-    if (id <= 0 || token == 0) {
+static int find_authed_client(const DsArbiter *self, const struct peer_conn *conn,
+                              long id, uint64_t token, int cmd) {
+    if (conn == NULL || id <= 0 || token == 0 || conn->client_id != id) {
         return -1;
     }
     int idx = find_client_by_id(self, id);
-    if (idx < 0 || !self->clients[idx].active) {
+    if (idx < 0 || !self->clients[idx].active || self->clients[idx].conn != conn) {
         return -1;
     }
     if (self->clients[idx].session_token == 0 || self->clients[idx].session_token != token) {
@@ -244,95 +808,33 @@ static int find_authed_client(const DsArbiter *self, long id, uint64_t token, in
     return idx;
 }
 
-static int find_client_by_name(const DsArbiter *self, const char *name) {
-    for (int i = 0; i < MAX_CLIENTS; i++) {
-        if (self->clients[i].used && strcmp(self->clients[i].name, name) == 0) {
-            return i;
-        }
-    }
-    return -1;
-}
-
-static int find_room_by_name(const DsArbiter *self, const char *name) {
-    for (int i = 0; i < MAX_ROOMS; i++) {
-        if (self->rooms[i].used && strcmp(self->rooms[i].name, name) == 0) {
-            return i;
-        }
-    }
-    return -1;
-}
-
-static int find_room_member_pos(const struct room_info *r, long client_id) {
-    for (int i = 0; i < r->member_count; i++) {
-        if (r->members[i] == client_id) {
-            return i;
-        }
-    }
-    return -1;
-}
-
-static void remove_room_member_at(struct room_info *r, int pos) {
-    if (pos < 0 || pos >= r->member_count) {
-        return;
-    }
-    for (int i = pos; i < r->member_count - 1; i++) {
-        r->members[i] = r->members[i + 1];
-    }
-    r->member_count--;
-}
-
-static void remove_client_from_all_rooms(DsArbiter *self, long client_id) {
-    if (client_id <= 0) {
-        return;
-    }
-    for (int i = 0; i < MAX_ROOMS; i++) {
-        if (!self->rooms[i].used) {
-            continue;
-        }
-        int pos = find_room_member_pos(&self->rooms[i], client_id);
-        if (pos >= 0) {
-            remove_room_member_at(&self->rooms[i], pos);
-            if (self->rooms[i].member_count == 0) {
-                self->rooms[i].used = 0;
-            }
-        }
-    }
-}
-
-static int alloc_client_slot(const DsArbiter *self) {
-    int free_idx = -1;
-    int oldest_offline = -1;
-    for (int i = 0; i < MAX_CLIENTS; i++) {
-        if (!self->clients[i].used && free_idx < 0) {
-            free_idx = i;
-        } else if (self->clients[i].used && !self->clients[i].active) {
-            if (oldest_offline < 0 || self->clients[i].last_seen < self->clients[oldest_offline].last_seen) {
-                oldest_offline = i;
-            }
-        }
-    }
-    return (free_idx >= 0) ? free_idx : oldest_offline;
-}
-
 static int activate_client_slot(DsArbiter *self, int match_idx, int is_debug,
-                                long reply_type, const char *name) {
-    int idx = (match_idx >= 0) ? match_idx : alloc_client_slot(self);
+                                struct peer_conn *conn, const char *name) {
+    int idx = match_idx;
     if (idx < 0) {
-        return -1;
-    }
-    if (match_idx < 0) {
+        if (self->client_count >= self->client_cap) {
+            struct client_entry *nb = ds_grow_array(self->clients, &self->client_cap,
+                                                    self->client_count + 1, 16,
+                                                    sizeof(*self->clients));
+            if (nb == NULL) {
+                return -1;
+            }
+            self->clients = nb;
+        }
+        idx = self->client_count++;
+        memset(&self->clients[idx], 0, sizeof(self->clients[idx]));
         self->clients[idx].id = self->next_id++;
     }
-    self->clients[idx].used = 1;
     self->clients[idx].active = 1;
     self->clients[idx].session_token = gen_session_token();
     self->clients[idx].is_debug = is_debug;
-    self->clients[idx].reply_type = reply_type;
+    self->clients[idx].conn = conn;
     snprintf(self->clients[idx].name, sizeof(self->clients[idx].name), "%.*s", MAX_NAME - 1, name);
     self->clients[idx].last_seen = time(NULL);
     self->clients[idx].flood_win_start = 0;
     self->clients[idx].flood_count = 0;
     self->clients[idx].mute_until = 0;
+    conn->client_id = self->clients[idx].id;
     return idx;
 }
 
@@ -354,31 +856,29 @@ static void load_room_meta_into_memory(DsArbiter *self, struct room_info *r, con
     }
 }
 
-static void send_room_meta_to_client(const DsArbiter *self, long client_id, const struct room_info *r) {
+static void send_room_meta_to_client(DsArbiter *self, long client_id, const struct room_info *r) {
     if (r == NULL || client_id <= 0) {
         return;
     }
     struct qmsg info;
     memset(&info, 0, sizeof(info));
-    info.mtype = client_id;
     info.cmd = CMD_ROOM_INFO;
     info.msg_id = 0;
     snprintf(info.name, sizeof(info.name), "%.*s", MAX_NAME - 1, r->name);
     snprintf(info.sender_name, sizeof(info.sender_name), "%.*s", MAX_NAME - 1, r->owner);
     copy_utf8_safe(info.text, sizeof(info.text), r->topic);
-    ipc_send_retry(self->msqid, &info);
+    send_to_client(self, client_id, &info, NULL);
 
     memset(&info, 0, sizeof(info));
-    info.mtype = client_id;
     info.cmd = CMD_ROOM_INFO;
     info.msg_id = 1;
     snprintf(info.name, sizeof(info.name), "%.*s", MAX_NAME - 1, r->name);
     snprintf(info.sender_name, sizeof(info.sender_name), "%.*s", MAX_NAME - 1, r->owner);
     copy_utf8_safe(info.text, sizeof(info.text), r->pinned);
-    ipc_send_retry(self->msqid, &info);
+    send_to_client(self, client_id, &info, NULL);
 }
 
-static void broadcast_room_meta(const DsArbiter *self, const struct room_info *r, long field_type) {
+static void broadcast_room_meta(DsArbiter *self, const struct room_info *r, long field_type) {
     if (r == NULL) {
         return;
     }
@@ -388,27 +888,33 @@ static void broadcast_room_meta(const DsArbiter *self, const struct room_info *r
         if (midx >= 0 && self->clients[midx].active) {
             struct qmsg info;
             memset(&info, 0, sizeof(info));
-            info.mtype = mid;
             info.cmd = CMD_ROOM_INFO;
             info.msg_id = field_type;
             snprintf(info.name, sizeof(info.name), "%.*s", MAX_NAME - 1, r->name);
             snprintf(info.sender_name, sizeof(info.sender_name), "%.*s", MAX_NAME - 1, r->owner);
             copy_utf8_safe(info.text, sizeof(info.text), field_type == 0 ? r->topic : r->pinned);
-            msgsnd(self->msqid, &info, MSG_SIZE, IPC_NOWAIT);
+            send_to_client(self, mid, &info, NULL);
         }
     }
 }
 
 static int build_room_members_list(const DsArbiter *self, const struct room_info *r,
-                                   char *out, size_t out_sz) {
-    out[0] = '\0';
+                                   struct ds_strbuf *sb) {
+    if (sb == NULL) {
+        return 0;
+    }
+    memset(sb, 0, sizeof(*sb));
     if (r == NULL) {
         return 0;
     }
-    char names[MAX_CLIENTS][MAX_NAME];
-    int ncount = ds_db_room_load_members(self->db, r->name, names, MAX_CLIENTS);
+    char (*names)[MAX_NAME] = NULL;
+    int ncount = 0;
+    int ncap = 0;
+    if (ds_db_room_load_members_dyn(self->db, r->name, &names, &ncount) == 0) {
+        ncap = ncount;
+    }
 
-    for (int i = 0; i < r->member_count && ncount < MAX_CLIENTS; i++) {
+    for (int i = 0; i < r->member_count; i++) {
         int cidx = find_client_by_id(self, r->members[i]);
         if (cidx < 0) {
             continue;
@@ -421,68 +927,55 @@ static int build_room_members_list(const DsArbiter *self, const struct room_info
             }
         }
         if (!dup) {
+            if (ncount >= ncap) {
+                char (*nb)[MAX_NAME] = ds_grow_array(names, &ncap, ncount + 1, 16, sizeof(*names));
+                if (nb == NULL) {
+                    break;
+                }
+                names = nb;
+            }
             snprintf(names[ncount], MAX_NAME, "%.*s", MAX_NAME - 1, self->clients[cidx].name);
             ncount++;
         }
     }
 
-    size_t pos = 0;
     for (int i = 0; i < ncount; i++) {
         int tidx = find_client_by_name(self, names[i]);
         int is_on = (tidx >= 0 && self->clients[tidx].active) ? 1 : 0;
-        int w = snprintf(out + pos, out_sz - pos, "%s%d %s", i > 0 ? "," : "", is_on, names[i]);
-        if (w > 0 && pos + (size_t)w < out_sz) {
-            pos += (size_t)w;
-        }
+        strbuf_appendf(sb, "%s%d %s", i > 0 ? "," : "", is_on, names[i]);
     }
+    free(names);
     return ncount;
 }
 
 static void restore_user_rooms_in_memory(DsArbiter *self, const char *username, long client_id) {
-    char saved_rooms[MAX_ROOMS][MAX_NAME];
-    int nrooms = ds_db_load_user_rooms(self->db, username, saved_rooms, MAX_ROOMS);
+    char (*saved_rooms)[MAX_NAME] = NULL;
+    int nrooms = 0;
+    if (ds_db_load_user_rooms_dyn(self->db, username, &saved_rooms, &nrooms) != 0) {
+        free(saved_rooms);
+        return;
+    }
     for (int r = 0; r < nrooms; r++) {
-        int ridx = -1;
-        int free_idx = -1;
-        for (int i = 0; i < MAX_ROOMS; i++) {
-            if (self->rooms[i].used && strcmp(self->rooms[i].name, saved_rooms[r]) == 0) {
-                ridx = i;
-                break;
-            }
-            if (!self->rooms[i].used && free_idx < 0) {
-                free_idx = i;
-            }
-        }
+        int ridx = find_room_by_name(self, saved_rooms[r]);
         if (ridx < 0) {
-            if (free_idx < 0) {
+            ridx = create_room_slot(self, saved_rooms[r]);
+            if (ridx < 0) {
                 continue;
             }
-            ridx = free_idx;
-            memset(&self->rooms[ridx], 0, sizeof(self->rooms[ridx]));
-            self->rooms[ridx].used = 1;
-            self->rooms[ridx].member_count = 0;
-            snprintf(self->rooms[ridx].name, sizeof(self->rooms[ridx].name), "%.*s", MAX_NAME - 2, saved_rooms[r]);
             load_room_meta_into_memory(self, &self->rooms[ridx], username);
         }
-        int already = 0;
-        for (int j = 0; j < self->rooms[ridx].member_count; j++) {
-            if (self->rooms[ridx].members[j] == client_id) {
-                already = 1;
-                break;
-            }
-        }
-        if (!already && self->rooms[ridx].member_count < MAX_CLIENTS) {
-            self->rooms[ridx].members[self->rooms[ridx].member_count++] = client_id;
+        if (find_room_member_pos(&self->rooms[ridx], client_id) < 0) {
+            add_room_member(&self->rooms[ridx], client_id);
         }
     }
+    free(saved_rooms);
 }
 
-static void send_history_records(const DsArbiter *self, long target_id, const char *viewer_name,
+static void send_history_records(DsArbiter *self, long target_id, const char *viewer_name,
                                  const struct db_msg_record *recs, int count) {
     for (int i = 0; i < count; i++) {
         struct qmsg item;
         memset(&item, 0, sizeof(item));
-        item.mtype = target_id;
         item.cmd = CMD_HISTORY_ITEM;
         item.target_id = recs[i].is_room ? 1 : 0;
         long hflags = 0;
@@ -501,11 +994,13 @@ static void send_history_records(const DsArbiter *self, long target_id, const ch
         snprintf(item.name, sizeof(item.name), "%.*s", MAX_NAME - 1, recs[i].peer);
         snprintf(item.sender_name, sizeof(item.sender_name), "%.*s", MAX_NAME - 1, recs[i].sender);
         copy_utf8_safe(item.text, sizeof(item.text), recs[i].text);
-        ipc_send_retry(self->msqid, &item);
+        if (send_to_client(self, target_id, &item, NULL) < 0) {
+            break;
+        }
     }
 }
 
-static int broadcast_to_room(const DsArbiter *self, struct room_info *room,
+static int broadcast_to_room(DsArbiter *self, struct room_info *room,
                              long exclude_id, const char *sender_name,
                              long msg_id, time_t ts, const char *text) {
     int delivered = 0;
@@ -518,7 +1013,6 @@ static int broadcast_to_room(const DsArbiter *self, struct room_info *room,
         if (cidx >= 0 && self->clients[cidx].active) {
             struct qmsg out;
             memset(&out, 0, sizeof(out));
-            out.mtype = mid;
             out.cmd = CMD_ROOM_MSG;
             out.sender_id = exclude_id;
             out.msg_id = msg_id;
@@ -526,7 +1020,7 @@ static int broadcast_to_room(const DsArbiter *self, struct room_info *room,
             snprintf(out.name, sizeof(out.name), "%.*s", MAX_NAME - 1, room->name);
             snprintf(out.sender_name, sizeof(out.sender_name), "%.*s", MAX_NAME - 1, sender_name);
             copy_utf8_safe(out.text, sizeof(out.text), text);
-            if (msgsnd(self->msqid, &out, MSG_SIZE, IPC_NOWAIT) == 0) {
+            if (send_to_client(self, mid, &out, NULL) == 0) {
                 delivered++;
             }
         }
@@ -534,151 +1028,30 @@ static int broadcast_to_room(const DsArbiter *self, struct room_info *room,
     return delivered;
 }
 
-static void save_backlog(const DsArbiter *self) {
-    uint32_t count = 0;
-    for (int i = 0; i < MAX_PENDING; i++) {
-        if (self->pending[i].used) {
-            count++;
-        }
-    }
-    if (count == 0) {
-        unlink(self->cfg->backlog_file);
-        return;
-    }
-
-    char tmp_path[CFG_PATH_MAX + 8];
-    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", self->cfg->backlog_file);
-
-    FILE *fp = fopen(tmp_path, "wb");
-    if (fp == NULL) {
-        return;
-    }
-    chmod(tmp_path, 0600);
-
-    struct backlog_header hdr;
-    hdr.magic = BACKLOG_MAGIC;
-    hdr.version = BACKLOG_VERSION;
-    hdr.count = count;
-
-    int ok = (fwrite(&hdr, sizeof(hdr), 1, fp) == 1);
-    for (int i = 0; ok && i < MAX_PENDING; i++) {
-        if (self->pending[i].used) {
-            if (fwrite(&self->pending[i], sizeof(struct pending_msg), 1, fp) != 1) {
-                ok = 0;
-            }
-        }
-    }
-
-    if (fclose(fp) != 0) {
-        ok = 0;
-    }
-    if (!ok || rename(tmp_path, self->cfg->backlog_file) != 0) {
-        unlink(tmp_path);
-    }
-}
-
-static int load_backlog(DsArbiter *self) {
-    FILE *fp = fopen(self->cfg->backlog_file, "rb");
-    if (fp == NULL) {
-        return 0;
-    }
-
-    struct backlog_header hdr;
-    if (fread(&hdr, sizeof(hdr), 1, fp) != 1 ||
-        hdr.magic != BACKLOG_MAGIC ||
-        hdr.version != BACKLOG_VERSION ||
-        hdr.count > MAX_PENDING) {
-        fclose(fp);
-        return 0;
-    }
-
-    int loaded = 0;
-    for (uint32_t i = 0; i < hdr.count; i++) {
-        struct pending_msg item;
-        if (fread(&item, sizeof(item), 1, fp) != 1) {
-            break;
-        }
-        item.used = 1;
-        item.from[MAX_NAME - 1] = '\0';
-        item.to[MAX_NAME - 1] = '\0';
-        item.text[MAX_TEXT - 1] = '\0';
-        self->pending[loaded++] = item;
-    }
-
-    fclose(fp);
-    return loaded;
-}
-
-static void store_pending(DsArbiter *self, long msg_id, const char *from, const char *to, const char *text) {
-    int slot = -1;
-    int oldest = 0;
-    for (int i = 0; i < MAX_PENDING; i++) {
-        if (!self->pending[i].used) {
-            slot = i;
-            break;
-        }
-        if (self->pending[i].created_at < self->pending[oldest].created_at) {
-            oldest = i;
-        }
-    }
-    if (slot < 0) {
-        slot = oldest;
-    }
-
-    self->pending[slot].used = 1;
-    self->pending[slot].msg_id = msg_id;
-    snprintf(self->pending[slot].from, sizeof(self->pending[slot].from), "%.*s", MAX_NAME - 1, from);
-    snprintf(self->pending[slot].to, sizeof(self->pending[slot].to), "%.*s", MAX_NAME - 1, to);
-    snprintf(self->pending[slot].text, sizeof(self->pending[slot].text), "%.*s", MAX_TEXT - 1, text);
-    self->pending[slot].created_at = time(NULL);
-}
-
-static int salvage_messages(DsArbiter *self, long mtype, const char *target_name) {
-    struct qmsg tmp;
-    int salvaged = 0;
-    while (msgrcv(self->msqid, &tmp, MSG_SIZE, mtype, IPC_NOWAIT) >= 0) {
-        if (tmp.cmd == CMD_CHAT) {
-            tmp.sender_name[MAX_NAME - 1] = '\0';
-            tmp.text[MAX_TEXT - 1] = '\0';
-            if (is_debug_username(tmp.sender_name) || is_debug_username(target_name)) {
-                store_pending(self, tmp.msg_id, tmp.sender_name, target_name, tmp.text);
-                salvaged++;
-            }
-        }
-    }
-    return salvaged;
-}
-
-static int expire_pending(DsArbiter *self, time_t now) {
-    int expired = 0;
-    for (int i = 0; i < MAX_PENDING; i++) {
-        if (self->pending[i].used && (now - self->pending[i].created_at) > self->cfg->offline_ttl) {
-            self->pending[i].used = 0;
-            expired++;
-        }
-    }
-    return expired;
-}
-
 static int deliver_pending(DsArbiter *self, const char *name, long target_id) {
     int delivered = 0;
-    for (int i = 0; i < MAX_PENDING; i++) {
-        if (self->pending[i].used && strcmp(self->pending[i].to, name) == 0) {
+    int w = 0;
+    for (int i = 0; i < self->pending_count; i++) {
+        if (strcmp(self->pending[i].to, name) == 0) {
             struct qmsg chat;
             memset(&chat, 0, sizeof(chat));
-            chat.mtype = target_id;
             chat.cmd = CMD_CHAT;
             chat.msg_id = self->pending[i].msg_id;
             chat.timestamp = (long)self->pending[i].created_at;
             snprintf(chat.sender_name, sizeof(chat.sender_name), "%.*s", MAX_NAME - 1, self->pending[i].from);
             snprintf(chat.text, sizeof(chat.text), "%.*s", MAX_TEXT - 1, self->pending[i].text);
 
-            if (ipc_send_retry(self->msqid, &chat) == 0) {
-                self->pending[i].used = 0;
+            if (send_to_client(self, target_id, &chat, NULL) == 0) {
                 delivered++;
+                continue;
             }
         }
+        if (w != i) {
+            self->pending[w] = self->pending[i];
+        }
+        w++;
     }
+    self->pending_count = w;
     if (delivered > 0) {
         char ts[16];
         get_timestamp(ts, sizeof(ts));
@@ -689,50 +1062,9 @@ static int deliver_pending(DsArbiter *self, const char *name, long target_id) {
     return delivered;
 }
 
-static int send_reply(const DsArbiter *self, long reply_type, long target_id, const char *text) {
-    struct qmsg rep;
-    memset(&rep, 0, sizeof(rep));
-    rep.mtype = reply_type;
-    rep.cmd = CMD_REPLY;
-    rep.target_id = target_id;
-    if (text != NULL) {
-        snprintf(rep.text, sizeof(rep.text), "%.*s", MAX_TEXT - 1, text);
-    }
-    return ipc_send_retry(self->msqid, &rep);
-}
-
-static int send_reply_id(const DsArbiter *self, long reply_type, long target_id, long msg_id, const char *text) {
-    struct qmsg rep;
-    memset(&rep, 0, sizeof(rep));
-    rep.mtype = reply_type;
-    rep.cmd = CMD_REPLY;
-    rep.target_id = target_id;
-    rep.msg_id = msg_id;
-    if (text != NULL) {
-        snprintf(rep.text, sizeof(rep.text), "%.*s", MAX_TEXT - 1, text);
-    }
-    return ipc_send_retry(self->msqid, &rep);
-}
-
-static int send_auth_reply(const DsArbiter *self, long reply_type, long target_id,
-                           long is_debug, long theme_id, uint64_t token, const char *text) {
-    struct qmsg rep;
-    memset(&rep, 0, sizeof(rep));
-    rep.mtype = reply_type;
-    rep.cmd = CMD_REPLY;
-    rep.target_id = target_id;
-    rep.sender_id = is_debug;
-    rep.msg_id = theme_id;
-    rep.session_token = token;
-    if (text != NULL) {
-        snprintf(rep.text, sizeof(rep.text), "%.*s", MAX_TEXT - 1, text);
-    }
-    return ipc_send_retry(self->msqid, &rep);
-}
-
 static void transfer_room_owner_if_needed(DsArbiter *self, struct room_info *r,
                                           const char *departing_name, int is_debug_caller) {
-    if (r == NULL || !r->used || departing_name == NULL || departing_name[0] == '\0') {
+    if (r == NULL || departing_name == NULL || departing_name[0] == '\0') {
         return;
     }
     if (r->owner[0] == '\0' || strcmp(r->owner, departing_name) != 0) {
@@ -748,14 +1080,17 @@ static void transfer_room_owner_if_needed(DsArbiter *self, struct room_info *r,
         }
     }
     if (new_owner[0] == '\0' && !is_debug_caller) {
-        char members[MAX_CLIENTS][MAX_NAME];
-        int n = ds_db_room_load_members(self->db, r->name, members, MAX_CLIENTS);
-        for (int i = 0; i < n; i++) {
-            if (strcmp(members[i], departing_name) != 0) {
-                snprintf(new_owner, sizeof(new_owner), "%.*s", MAX_NAME - 1, members[i]);
-                break;
+        char (*members)[MAX_NAME] = NULL;
+        int n = 0;
+        if (ds_db_room_load_members_dyn(self->db, r->name, &members, &n) == 0) {
+            for (int i = 0; i < n; i++) {
+                if (strcmp(members[i], departing_name) != 0) {
+                    snprintf(new_owner, sizeof(new_owner), "%.*s", MAX_NAME - 1, members[i]);
+                    break;
+                }
             }
         }
+        free(members);
     }
     if (new_owner[0] != '\0') {
         snprintf(r->owner, sizeof(r->owner), "%.*s", MAX_NAME - 1, new_owner);
@@ -766,31 +1101,33 @@ static void transfer_room_owner_if_needed(DsArbiter *self, struct room_info *r,
     }
 }
 
-static void handle_register(DsArbiter *self, struct qmsg *msg) {
+static void handle_register(DsArbiter *self, struct peer_conn *conn, struct qmsg *msg) {
     msg->name[MAX_NAME - 1] = '\0';
     msg->text[MAX_TEXT - 1] = '\0';
 
     char err[128] = "";
     int match_idx = find_client_by_name(self, msg->name);
 
-    if (!is_valid_ident(msg->name, MAX_NAME)) {
-        send_auth_reply(self, msg->reply_type, -1, 0, 0, 0, "invalid username");
+    if (conn->client_id > 0) {
+        send_auth_reply(self, conn, msg->req_id, -1, 0, 0, 0, "already logged in");
+    } else if (!is_valid_ident(msg->name, MAX_NAME)) {
+        send_auth_reply(self, conn, msg->req_id, -1, 0, 0, 0, "invalid username");
     } else if (match_idx >= 0 && self->clients[match_idx].active) {
-        send_auth_reply(self, msg->reply_type, -1, 0, 0, 0, "already online");
+        send_auth_reply(self, conn, msg->req_id, -1, 0, 0, 0, "already online");
     } else if (ds_db_register_user(self->db, msg->name, msg->text, err, sizeof(err)) != 0) {
-        send_auth_reply(self, msg->reply_type, -1, 0, 0, 0, err);
+        send_auth_reply(self, conn, msg->req_id, -1, 0, 0, 0, err);
     } else {
-        int idx = activate_client_slot(self, match_idx, 0, msg->reply_type, msg->name);
+        int idx = activate_client_slot(self, match_idx, 0, conn, msg->name);
         if (idx < 0) {
-            send_auth_reply(self, msg->reply_type, -1, 0, 0, 0, "server full");
+            send_auth_reply(self, conn, msg->req_id, -1, 0, 0, 0, "server full");
         } else {
-            send_auth_reply(self, msg->reply_type, self->clients[idx].id, 0, 0,
+            send_auth_reply(self, conn, msg->req_id, self->clients[idx].id, 0, 0,
                             self->clients[idx].session_token, "ok");
 
             char ts[16];
             get_timestamp(ts, sizeof(ts));
-            ds_printf(CLR_DIM "[%s] " CLR_RESET CLR_GREEN "+ registered: %s (id=%ld)\n" CLR_RESET,
-                      ts, self->clients[idx].name, self->clients[idx].id);
+            ds_printf(CLR_DIM "[%s] " CLR_RESET CLR_GREEN "+ registered: %s (id=%ld, pid=%ld)\n" CLR_RESET,
+                      ts, self->clients[idx].name, self->clients[idx].id, (long)conn->peer_pid);
             fflush(stdout);
 
             if (deliver_pending(self, self->clients[idx].name, self->clients[idx].id) > 0) {
@@ -801,40 +1138,42 @@ static void handle_register(DsArbiter *self, struct qmsg *msg) {
     e2e_zero(msg->text, sizeof(msg->text));
 }
 
-static void handle_login(DsArbiter *self, struct qmsg *msg) {
+static void handle_login(DsArbiter *self, struct peer_conn *conn, struct qmsg *msg) {
     msg->name[MAX_NAME - 1] = '\0';
     msg->text[MAX_TEXT - 1] = '\0';
 
     int match_idx = find_client_by_name(self, msg->name);
     char lock_err[64] = "";
 
-    if (!is_valid_ident(msg->name, MAX_NAME)) {
-        send_auth_reply(self, msg->reply_type, -1, 0, 0, 0, "invalid username");
+    if (conn->client_id > 0) {
+        send_auth_reply(self, conn, msg->req_id, -1, 0, 0, 0, "already logged in");
+    } else if (!is_valid_ident(msg->name, MAX_NAME)) {
+        send_auth_reply(self, conn, msg->req_id, -1, 0, 0, 0, "invalid username");
     } else if (strcasecmp(msg->name, "arbiter") == 0) {
-        send_auth_reply(self, msg->reply_type, -1, 0, 0, 0, "reserved name");
+        send_auth_reply(self, conn, msg->req_id, -1, 0, 0, 0, "reserved name");
     } else if (match_idx >= 0 && self->clients[match_idx].active) {
-        send_auth_reply(self, msg->reply_type, -1, 0, 0, 0, "already online");
+        send_auth_reply(self, conn, msg->req_id, -1, 0, 0, 0, "already online");
     } else if (auth_is_locked(self, msg->name, lock_err, sizeof(lock_err))) {
-        send_auth_reply(self, msg->reply_type, -1, 0, 0, 0, lock_err);
+        send_auth_reply(self, conn, msg->req_id, -1, 0, 0, 0, lock_err);
     } else if (is_debug_username(msg->name)) {
         if (!self->cfg->allow_debug_users) {
-            send_auth_reply(self, msg->reply_type, -1, 0, 0, 0, "debug accounts disabled");
+            send_auth_reply(self, conn, msg->req_id, -1, 0, 0, 0, "debug accounts disabled");
         } else if (!ds_db_check_debug_pass(msg->text)) {
             auth_record_fail(self, msg->name);
-            send_auth_reply(self, msg->reply_type, -1, 0, 0, 0, "wrong debug password");
+            send_auth_reply(self, conn, msg->req_id, -1, 0, 0, 0, "wrong debug password");
         } else {
-            int idx = activate_client_slot(self, match_idx, 1, msg->reply_type, msg->name);
+            int idx = activate_client_slot(self, match_idx, 1, conn, msg->name);
             auth_clear_fail(self, msg->name);
             if (idx < 0) {
-                send_auth_reply(self, msg->reply_type, -1, 0, 0, 0, "server full");
+                send_auth_reply(self, conn, msg->req_id, -1, 0, 0, 0, "server full");
             } else {
-                send_auth_reply(self, msg->reply_type, self->clients[idx].id, 1, 0,
+                send_auth_reply(self, conn, msg->req_id, self->clients[idx].id, 1, 0,
                                 self->clients[idx].session_token, "ok");
 
                 char ts[16];
                 get_timestamp(ts, sizeof(ts));
-                ds_printf(CLR_DIM "[%s] " CLR_RESET CLR_YELLOW "[DEBUG] + login: %s (id=%ld)\n" CLR_RESET,
-                          ts, self->clients[idx].name, self->clients[idx].id);
+                ds_printf(CLR_DIM "[%s] " CLR_RESET CLR_YELLOW "[DEBUG] + login: %s (id=%ld, pid=%ld)\n" CLR_RESET,
+                          ts, self->clients[idx].name, self->clients[idx].id, (long)conn->peer_pid);
                 fflush(stdout);
 
                 if (deliver_pending(self, self->clients[idx].name, self->clients[idx].id) > 0) {
@@ -847,21 +1186,21 @@ static void handle_login(DsArbiter *self, struct qmsg *msg) {
         char err[128] = "";
         if (ds_db_verify_user(self->db, msg->name, msg->text, &theme_id, err, sizeof(err)) != 0) {
             auth_record_fail(self, msg->name);
-            send_auth_reply(self, msg->reply_type, -1, 0, 0, 0, err);
+            send_auth_reply(self, conn, msg->req_id, -1, 0, 0, 0, err);
         } else {
-            int idx = activate_client_slot(self, match_idx, 0, msg->reply_type, msg->name);
+            int idx = activate_client_slot(self, match_idx, 0, conn, msg->name);
             auth_clear_fail(self, msg->name);
             if (idx < 0) {
-                send_auth_reply(self, msg->reply_type, -1, 0, 0, 0, "server full");
+                send_auth_reply(self, conn, msg->req_id, -1, 0, 0, 0, "server full");
             } else {
                 restore_user_rooms_in_memory(self, self->clients[idx].name, self->clients[idx].id);
-                send_auth_reply(self, msg->reply_type, self->clients[idx].id, 0, theme_id,
+                send_auth_reply(self, conn, msg->req_id, self->clients[idx].id, 0, theme_id,
                                 self->clients[idx].session_token, "ok");
 
                 char ts[16];
                 get_timestamp(ts, sizeof(ts));
-                ds_printf(CLR_DIM "[%s] " CLR_RESET CLR_GREEN "+ login: %s (id=%ld, theme=%d)\n" CLR_RESET,
-                          ts, self->clients[idx].name, self->clients[idx].id, theme_id);
+                ds_printf(CLR_DIM "[%s] " CLR_RESET CLR_GREEN "+ login: %s (id=%ld, theme=%d, pid=%ld)\n" CLR_RESET,
+                          ts, self->clients[idx].name, self->clients[idx].id, theme_id, (long)conn->peer_pid);
                 fflush(stdout);
 
                 if (deliver_pending(self, self->clients[idx].name, self->clients[idx].id) > 0) {
@@ -873,28 +1212,22 @@ static void handle_login(DsArbiter *self, struct qmsg *msg) {
     e2e_zero(msg->text, sizeof(msg->text));
 }
 
-static void handle_chat(DsArbiter *self, struct qmsg *msg) {
+static void handle_chat(DsArbiter *self, struct peer_conn *conn, struct qmsg *msg) {
     msg->name[MAX_NAME - 1] = '\0';
     msg->text[MAX_TEXT - 1] = '\0';
 
-    int cidx = find_authed_client(self, msg->sender_id, msg->session_token, msg->cmd);
-    if (cidx < 0 || !self->clients[cidx].active) {
-        if (msg->reply_type > 0) {
-            send_reply(self, msg->reply_type, -1, "not logged in");
-        }
+    int cidx = find_authed_client(self, conn, msg->sender_id, msg->session_token, msg->cmd);
+    if (cidx < 0) {
+        send_reply(self, conn, msg->req_id, -1, "not logged in");
         return;
     }
     if (msg->name[0] == '\0' || strcmp(msg->name, self->clients[cidx].name) == 0 ||
         strcasecmp(msg->name, "arbiter") == 0) {
-        if (msg->reply_type > 0) {
-            send_reply(self, msg->reply_type, -1, "invalid recipient");
-        }
+        send_reply(self, conn, msg->req_id, -1, "invalid recipient");
         return;
     }
     if (is_debug_username(msg->name) ? !self->cfg->allow_debug_users : !ds_db_user_exists(self->db, msg->name)) {
-        if (msg->reply_type > 0) {
-            send_reply(self, msg->reply_type, -1, "user not found");
-        }
+        send_reply(self, conn, msg->req_id, -1, "user not found");
         return;
     }
 
@@ -902,17 +1235,13 @@ static void handle_chat(DsArbiter *self, struct qmsg *msg) {
     time_t msg_ts = time(NULL);
     char ferr[64];
     if (check_flood_limit(self, &self->clients[cidx], ferr, sizeof(ferr))) {
-        if (msg->reply_type > 0) {
-            send_reply(self, msg->reply_type, -1, ferr);
-        }
+        send_reply(self, conn, msg->req_id, -1, ferr);
         return;
     }
 
     long db_id = ds_db_save_dm(self->db, self->clients[cidx].name, msg->name, msg->text, msg_ts);
     if (db_id < 0) {
-        if (msg->reply_type > 0) {
-            send_reply(self, msg->reply_type, -1, "db write failed");
-        }
+        send_reply(self, conn, msg->req_id, -1, "db write failed");
         return;
     }
     long eff_id = (db_id > 0) ? db_id : msg->msg_id;
@@ -921,34 +1250,27 @@ static void handle_chat(DsArbiter *self, struct qmsg *msg) {
     if (tidx >= 0 && self->clients[tidx].active) {
         struct qmsg out;
         memset(&out, 0, sizeof(out));
-        out.mtype = self->clients[tidx].id;
         out.cmd = CMD_CHAT;
         out.sender_id = self->clients[cidx].id;
         out.msg_id = eff_id;
         out.timestamp = (long)msg_ts;
         snprintf(out.sender_name, sizeof(out.sender_name), "%.*s", MAX_NAME - 1, self->clients[cidx].name);
         copy_utf8_safe(out.text, sizeof(out.text), msg->text);
-        if (ipc_send_retry(self->msqid, &out) == 0) {
-            if (msg->reply_type > 0) {
-                send_reply_id(self, msg->reply_type, self->clients[tidx].id, eff_id, "ok");
-            }
+        if (send_to_client(self, self->clients[tidx].id, &out, NULL) == 0) {
+            send_reply_id(self, conn, msg->req_id, self->clients[tidx].id, eff_id, "ok");
         } else {
             if (self->clients[cidx].is_debug || is_debug_username(msg->name)) {
                 store_pending(self, eff_id, self->clients[cidx].name, msg->name, msg->text);
                 save_backlog(self);
             }
-            if (msg->reply_type > 0) {
-                send_reply_id(self, msg->reply_type, 0, eff_id, "saved");
-            }
+            send_reply_id(self, conn, msg->req_id, 0, eff_id, "saved");
         }
     } else {
         if (self->clients[cidx].is_debug || is_debug_username(msg->name)) {
             store_pending(self, msg->msg_id, self->clients[cidx].name, msg->name, msg->text);
             save_backlog(self);
         }
-        if (msg->reply_type > 0) {
-            send_reply_id(self, msg->reply_type, 0, eff_id, "offline");
-        }
+        send_reply_id(self, conn, msg->req_id, 0, eff_id, "offline");
         char ts[16];
         get_timestamp(ts, sizeof(ts));
         ds_printf(CLR_DIM "[%s] " CLR_RESET CLR_YELLOW "~ offline msg: %s -> %s (#%ld)\n" CLR_RESET,
@@ -957,65 +1279,80 @@ static void handle_chat(DsArbiter *self, struct qmsg *msg) {
     }
 }
 
-static void handle_history(DsArbiter *self, struct qmsg *msg) {
+static void handle_history(DsArbiter *self, struct peer_conn *conn, struct qmsg *msg) {
     msg->name[MAX_NAME - 1] = '\0';
-    int cidx = find_authed_client(self, msg->sender_id, msg->session_token, msg->cmd);
-    if (cidx < 0 || !self->clients[cidx].active || self->clients[cidx].is_debug) {
+    int cidx = find_authed_client(self, conn, msg->sender_id, msg->session_token, msg->cmd);
+    if (cidx < 0 || self->clients[cidx].is_debug) {
         return;
     }
 
     self->clients[cidx].last_seen = time(NULL);
-    struct db_msg_record recs[MAX_HISTORY_LOAD];
+    long client_id = self->clients[cidx].id;
+    char viewer_name[MAX_NAME];
+    snprintf(viewer_name, sizeof(viewer_name), "%.*s", MAX_NAME - 1, self->clients[cidx].name);
+
+    struct db_msg_record *recs = NULL;
+    int cnt = 0;
 
     if (msg->name[0] == '#') {
         const char *rname = msg->name + 1;
         int ridx = find_room_by_name(self, rname);
         if (ridx >= 0 && find_room_member_pos(&self->rooms[ridx], msg->sender_id) >= 0) {
-            int cnt = ds_db_load_room_history(self->db, rname, self->clients[cidx].name,
-                                              recs, MAX_ROOM_HISTORY_LOAD);
-            send_history_records(self, self->clients[cidx].id, self->clients[cidx].name, recs, cnt);
+            if (ds_db_load_room_history_dyn(self->db, rname, viewer_name, 0, &recs, &cnt) == 0 && cnt > 0) {
+                send_history_records(self, client_id, viewer_name, recs, cnt);
+            }
+            free(recs);
         }
     } else if (msg->name[0] != '\0') {
-        int cnt = ds_db_load_dm_history(self->db, self->clients[cidx].name, msg->name,
-                                        recs, MAX_HISTORY_LOAD);
-        send_history_records(self, self->clients[cidx].id, self->clients[cidx].name, recs, cnt);
+        if (ds_db_load_dm_history_dyn(self->db, viewer_name, msg->name, 0, &recs, &cnt) == 0 && cnt > 0) {
+            send_history_records(self, client_id, viewer_name, recs, cnt);
+        }
+        free(recs);
     } else {
-        int cnt = ds_db_load_dm_history(self->db, self->clients[cidx].name, NULL,
-                                        recs, MAX_HISTORY_LOAD);
-        send_history_records(self, self->clients[cidx].id, self->clients[cidx].name, recs, cnt);
+        if (ds_db_load_dm_history_dyn(self->db, viewer_name, NULL, 0, &recs, &cnt) == 0 && cnt > 0) {
+            send_history_records(self, client_id, viewer_name, recs, cnt);
+        }
+        free(recs);
+        recs = NULL;
 
-        char saved_rooms[MAX_ROOMS][MAX_NAME];
-        int nrooms = ds_db_load_user_rooms(self->db, self->clients[cidx].name, saved_rooms, MAX_ROOMS);
-        for (int r = 0; r < nrooms; r++) {
-            int rcnt = ds_db_load_room_history(self->db, saved_rooms[r], self->clients[cidx].name,
-                                               recs, MAX_ROOM_HISTORY_LOAD);
-            send_history_records(self, self->clients[cidx].id, self->clients[cidx].name, recs, rcnt);
+        char (*saved_rooms)[MAX_NAME] = NULL;
+        int nrooms = 0;
+        if (ds_db_load_user_rooms_dyn(self->db, viewer_name, &saved_rooms, &nrooms) == 0) {
+            for (int r = 0; r < nrooms; r++) {
+                struct db_msg_record *rrecs = NULL;
+                int rcnt = 0;
+                if (ds_db_load_room_history_dyn(self->db, saved_rooms[r], viewer_name, 0, &rrecs, &rcnt) == 0 && rcnt > 0) {
+                    send_history_records(self, client_id, viewer_name, rrecs, rcnt);
+                }
+                free(rrecs);
 
-            int ri = find_room_by_name(self, saved_rooms[r]);
-            if (ri >= 0) {
-                send_room_meta_to_client(self, self->clients[cidx].id, &self->rooms[ri]);
+                int ri = find_room_by_name(self, saved_rooms[r]);
+                if (ri >= 0) {
+                    send_room_meta_to_client(self, client_id, &self->rooms[ri]);
+                }
             }
         }
+        free(saved_rooms);
     }
 }
 
-static void handle_delete_chat(DsArbiter *self, struct qmsg *msg) {
+static void handle_delete_chat(DsArbiter *self, struct peer_conn *conn, struct qmsg *msg) {
     msg->name[MAX_NAME - 1] = '\0';
-    int cidx = find_authed_client(self, msg->sender_id, msg->session_token, msg->cmd);
-    if (cidx < 0 || !self->clients[cidx].active) {
-        send_reply(self, msg->reply_type, -1, "not logged in");
+    int cidx = find_authed_client(self, conn, msg->sender_id, msg->session_token, msg->cmd);
+    if (cidx < 0) {
+        send_reply(self, conn, msg->req_id, -1, "not logged in");
         return;
     }
     if (msg->name[0] == '\0') {
-        send_reply(self, msg->reply_type, -1, "invalid peer");
+        send_reply(self, conn, msg->req_id, -1, "invalid peer");
         return;
     }
     self->clients[cidx].last_seen = time(NULL);
     if (ds_db_delete_dm_for_user(self->db, self->clients[cidx].name, msg->name) != 0) {
-        send_reply(self, msg->reply_type, -1, "db delete failed");
+        send_reply(self, conn, msg->req_id, -1, "db delete failed");
         return;
     }
-    send_reply(self, msg->reply_type, 1, "deleted");
+    send_reply(self, conn, msg->req_id, 1, "deleted");
     char ts[16];
     get_timestamp(ts, sizeof(ts));
     ds_printf(CLR_DIM "[%s] " CLR_RESET CLR_YELLOW "x chat deleted: %s <-> %s\n" CLR_RESET,
@@ -1023,15 +1360,15 @@ static void handle_delete_chat(DsArbiter *self, struct qmsg *msg) {
     fflush(stdout);
 }
 
-static void handle_delete_room(DsArbiter *self, struct qmsg *msg) {
+static void handle_delete_room(DsArbiter *self, struct peer_conn *conn, struct qmsg *msg) {
     msg->name[MAX_NAME - 1] = '\0';
-    int cidx = find_authed_client(self, msg->sender_id, msg->session_token, msg->cmd);
-    if (cidx < 0 || !self->clients[cidx].active) {
-        send_reply(self, msg->reply_type, -1, "not logged in");
+    int cidx = find_authed_client(self, conn, msg->sender_id, msg->session_token, msg->cmd);
+    if (cidx < 0) {
+        send_reply(self, conn, msg->req_id, -1, "not logged in");
         return;
     }
     if (msg->name[0] == '\0') {
-        send_reply(self, msg->reply_type, -1, "invalid room");
+        send_reply(self, conn, msg->req_id, -1, "invalid room");
         return;
     }
 
@@ -1048,22 +1385,27 @@ static void handle_delete_room(DsArbiter *self, struct qmsg *msg) {
                          self->clients[cidx].name, self->rooms[ridx].name);
                 broadcast_to_room(self, &self->rooms[ridx], msg->sender_id,
                                   "arbiter", 0, time(NULL), note);
-            } else {
-                self->rooms[ridx].used = 0;
             }
         }
-        remaining = self->rooms[ridx].used ? self->rooms[ridx].member_count : 0;
+        remaining = self->rooms[ridx].member_count;
     }
 
     if (ds_db_delete_room_for_user(self->db, self->clients[cidx].name, msg->name, remaining) != 0) {
-        send_reply(self, msg->reply_type, -1, "db delete failed");
+        if (ridx >= 0 && self->rooms[ridx].member_count == 0) {
+            remove_room_at(self, ridx);
+        }
+        send_reply(self, conn, msg->req_id, -1, "db delete failed");
         return;
     }
-    if (ridx >= 0 && self->rooms[ridx].used) {
-        transfer_room_owner_if_needed(self, &self->rooms[ridx],
-                                      self->clients[cidx].name, self->clients[cidx].is_debug);
+    if (ridx >= 0) {
+        if (self->rooms[ridx].member_count > 0) {
+            transfer_room_owner_if_needed(self, &self->rooms[ridx],
+                                          self->clients[cidx].name, self->clients[cidx].is_debug);
+        } else {
+            remove_room_at(self, ridx);
+        }
     }
-    send_reply(self, msg->reply_type, 1, "deleted");
+    send_reply(self, conn, msg->req_id, 1, "deleted");
     char ts[16];
     get_timestamp(ts, sizeof(ts));
     ds_printf(CLR_DIM "[%s] " CLR_RESET CLR_YELLOW "x room deleted for %s: #%s\n" CLR_RESET,
@@ -1071,93 +1413,69 @@ static void handle_delete_room(DsArbiter *self, struct qmsg *msg) {
     fflush(stdout);
 }
 
-static void handle_pubkey(DsArbiter *self, struct qmsg *msg) {
+static void handle_pubkey(DsArbiter *self, struct peer_conn *conn, struct qmsg *msg) {
     if (msg->cmd == CMD_PUBKEY_SET) {
         msg->text[MAX_TEXT - 1] = '\0';
-        int cidx = find_authed_client(self, msg->sender_id, msg->session_token, msg->cmd);
-        if (cidx < 0 || !self->clients[cidx].active) {
-            if (msg->reply_type > 0) {
-                send_reply(self, msg->reply_type, -1, "not logged in");
-            }
+        int cidx = find_authed_client(self, conn, msg->sender_id, msg->session_token, msg->cmd);
+        if (cidx < 0) {
+            send_reply(self, conn, msg->req_id, -1, "not logged in");
         } else if (self->clients[cidx].is_debug) {
-            if (msg->reply_type > 0) {
-                send_reply(self, msg->reply_type, -1, "debug account");
-            }
+            send_reply(self, conn, msg->req_id, -1, "debug account");
         } else {
             unsigned char tmp_pk[E2E_PK_BYTES];
             if (e2e_hex_to_pk(msg->text, tmp_pk) != 0) {
-                if (msg->reply_type > 0) {
-                    send_reply(self, msg->reply_type, -1, "invalid pubkey");
-                }
+                send_reply(self, conn, msg->req_id, -1, "invalid pubkey");
             } else {
                 self->clients[cidx].last_seen = time(NULL);
                 ds_db_set_pubkey(self->db, self->clients[cidx].name, msg->text);
-                if (msg->reply_type > 0) {
-                    send_reply(self, msg->reply_type, 1, "ok");
-                }
+                send_reply(self, conn, msg->req_id, 1, "ok");
             }
         }
         return;
     }
 
     msg->name[MAX_NAME - 1] = '\0';
-    int cidx = find_authed_client(self, msg->sender_id, msg->session_token, msg->cmd);
-    if (cidx < 0 || !self->clients[cidx].active) {
-        if (msg->reply_type > 0) {
-            send_reply(self, msg->reply_type, -1, "not logged in");
-        }
+    int cidx = find_authed_client(self, conn, msg->sender_id, msg->session_token, msg->cmd);
+    if (cidx < 0) {
+        send_reply(self, conn, msg->req_id, -1, "not logged in");
         return;
     }
     self->clients[cidx].last_seen = time(NULL);
     if (msg->name[0] == '\0' ||
         (is_debug_username(msg->name) ? !self->cfg->allow_debug_users : !ds_db_user_exists(self->db, msg->name))) {
-        if (msg->reply_type > 0) {
-            send_reply(self, msg->reply_type, -2, "user not found");
-        }
+        send_reply(self, conn, msg->req_id, -2, "user not found");
         return;
     }
     char pk_hex[E2E_PK_HEX_SIZE];
     if (ds_db_get_pubkey(self->db, msg->name, pk_hex, sizeof(pk_hex)) == 0) {
-        if (msg->reply_type > 0) {
-            send_reply(self, msg->reply_type, 1, pk_hex);
-        }
+        send_reply(self, conn, msg->req_id, 1, pk_hex);
     } else {
-        if (msg->reply_type > 0) {
-            send_reply(self, msg->reply_type, 0, "");
-        }
+        send_reply(self, conn, msg->req_id, 0, "");
     }
 }
 
-static void handle_msg_edit(DsArbiter *self, struct qmsg *msg) {
+static void handle_msg_edit(DsArbiter *self, struct peer_conn *conn, struct qmsg *msg) {
     msg->name[MAX_NAME - 1] = '\0';
     msg->text[MAX_TEXT - 1] = '\0';
     int is_room = (msg->target_id != 0);
 
-    int cidx = find_authed_client(self, msg->sender_id, msg->session_token, msg->cmd);
-    if (cidx < 0 || !self->clients[cidx].active) {
-        if (msg->reply_type > 0) {
-            send_reply(self, msg->reply_type, -1, "not logged in");
-        }
+    int cidx = find_authed_client(self, conn, msg->sender_id, msg->session_token, msg->cmd);
+    if (cidx < 0) {
+        send_reply(self, conn, msg->req_id, -1, "not logged in");
         return;
     }
     if (self->clients[cidx].is_debug || msg->msg_id <= 0 || msg->text[0] == '\0') {
-        if (msg->reply_type > 0) {
-            send_reply(self, msg->reply_type, -1, "cannot edit message");
-        }
+        send_reply(self, conn, msg->req_id, -1, "cannot edit message");
         return;
     }
 
     self->clients[cidx].last_seen = time(NULL);
     int changed = ds_db_edit_message(self->db, is_room, msg->msg_id, self->clients[cidx].name, msg->text);
     if (changed <= 0) {
-        if (msg->reply_type > 0) {
-            send_reply(self, msg->reply_type, -1, "edit forbidden or not found");
-        }
+        send_reply(self, conn, msg->req_id, -1, "edit forbidden or not found");
         return;
     }
-    if (msg->reply_type > 0) {
-        send_reply(self, msg->reply_type, 1, "ok");
-    }
+    send_reply(self, conn, msg->req_id, 1, "ok");
 
     if (is_room) {
         int ridx = find_room_by_name(self, msg->name);
@@ -1167,19 +1485,15 @@ static void handle_msg_edit(DsArbiter *self, struct qmsg *msg) {
                 if (mid == msg->sender_id) {
                     continue;
                 }
-                int midx = find_client_by_id(self, mid);
-                if (midx >= 0 && self->clients[midx].active) {
-                    struct qmsg out;
-                    memset(&out, 0, sizeof(out));
-                    out.mtype = mid;
-                    out.cmd = CMD_MSG_EDIT;
-                    out.target_id = 1;
-                    out.msg_id = msg->msg_id;
-                    snprintf(out.name, sizeof(out.name), "%.*s", MAX_NAME - 1, self->rooms[ridx].name);
-                    snprintf(out.sender_name, sizeof(out.sender_name), "%.*s", MAX_NAME - 1, self->clients[cidx].name);
-                    copy_utf8_safe(out.text, sizeof(out.text), msg->text);
-                    msgsnd(self->msqid, &out, MSG_SIZE, IPC_NOWAIT);
-                }
+                struct qmsg out;
+                memset(&out, 0, sizeof(out));
+                out.cmd = CMD_MSG_EDIT;
+                out.target_id = 1;
+                out.msg_id = msg->msg_id;
+                snprintf(out.name, sizeof(out.name), "%.*s", MAX_NAME - 1, self->rooms[ridx].name);
+                snprintf(out.sender_name, sizeof(out.sender_name), "%.*s", MAX_NAME - 1, self->clients[cidx].name);
+                copy_utf8_safe(out.text, sizeof(out.text), msg->text);
+                send_to_client(self, mid, &out, NULL);
             }
         }
     } else {
@@ -1187,33 +1501,29 @@ static void handle_msg_edit(DsArbiter *self, struct qmsg *msg) {
         if (tidx >= 0 && self->clients[tidx].active && tidx != cidx) {
             struct qmsg out;
             memset(&out, 0, sizeof(out));
-            out.mtype = self->clients[tidx].id;
             out.cmd = CMD_MSG_EDIT;
             out.target_id = 0;
             out.msg_id = msg->msg_id;
             snprintf(out.name, sizeof(out.name), "%.*s", MAX_NAME - 1, self->clients[cidx].name);
             snprintf(out.sender_name, sizeof(out.sender_name), "%.*s", MAX_NAME - 1, self->clients[cidx].name);
             copy_utf8_safe(out.text, sizeof(out.text), msg->text);
-            msgsnd(self->msqid, &out, MSG_SIZE, IPC_NOWAIT);
+            send_to_client(self, self->clients[tidx].id, &out, NULL);
         }
     }
 }
 
-static void handle_msg_delete(DsArbiter *self, struct qmsg *msg) {
+static void handle_msg_delete(DsArbiter *self, struct peer_conn *conn, struct qmsg *msg) {
     msg->name[MAX_NAME - 1] = '\0';
+    msg->text[MAX_TEXT - 1] = '\0';
     int is_room = (msg->target_id != 0);
 
-    int cidx = find_authed_client(self, msg->sender_id, msg->session_token, msg->cmd);
-    if (cidx < 0 || !self->clients[cidx].active) {
-        if (msg->reply_type > 0) {
-            send_reply(self, msg->reply_type, -1, "not logged in");
-        }
+    int cidx = find_authed_client(self, conn, msg->sender_id, msg->session_token, msg->cmd);
+    if (cidx < 0) {
+        send_reply(self, conn, msg->req_id, -1, "not logged in");
         return;
     }
     if (self->clients[cidx].is_debug || msg->msg_id <= 0) {
-        if (msg->reply_type > 0) {
-            send_reply(self, msg->reply_type, -1, "cannot delete message");
-        }
+        send_reply(self, conn, msg->req_id, -1, "cannot delete message");
         return;
     }
 
@@ -1223,26 +1533,38 @@ static void handle_msg_delete(DsArbiter *self, struct qmsg *msg) {
                                                self->clients[cidx].name, del_text, sizeof(del_text)) == 0);
     int changed = ds_db_delete_message(self->db, is_room, msg->msg_id, self->clients[cidx].name);
     if (changed <= 0) {
-        if (msg->reply_type > 0) {
-            send_reply(self, msg->reply_type, -1, "delete forbidden or not found");
-        }
+        send_reply(self, conn, msg->req_id, -1, "delete forbidden or not found");
         return;
     }
 
+    char unlink_stored[96] = "";
     if (has_del_text) {
         char stored[96];
         char orig[96];
         if (parse_file_marker(del_text, stored, sizeof(stored), NULL, orig, sizeof(orig)) &&
             is_safe_stored_name(stored)) {
-            char disk_path[CFG_PATH_MAX + 128];
-            snprintf(disk_path, sizeof(disk_path), "%s/%.95s", self->cfg->uploads_dir, stored);
-            unlink(disk_path);
-            ds_db_delete_file_acl(self->db, stored);
+            snprintf(unlink_stored, sizeof(unlink_stored), "%.*s", (int)sizeof(unlink_stored) - 1, stored);
         }
     }
-    if (msg->reply_type > 0) {
-        send_reply(self, msg->reply_type, 1, "ok");
+    if (unlink_stored[0] == '\0' && msg->text[0] != '\0' && is_safe_stored_name(msg->text)) {
+        int f_is_room = 0;
+        char f_owner[MAX_NAME];
+        char f_target[MAX_NAME];
+        if (ds_db_get_file_acl(self->db, msg->text, &f_is_room,
+                               f_owner, sizeof(f_owner), f_target, sizeof(f_target)) == 0 &&
+            f_is_room == is_room &&
+            strcmp(f_owner, self->clients[cidx].name) == 0 &&
+            strcmp(f_target, msg->name) == 0) {
+            snprintf(unlink_stored, sizeof(unlink_stored), "%.*s", (int)sizeof(unlink_stored) - 1, msg->text);
+        }
     }
+    if (unlink_stored[0] != '\0') {
+        char disk_path[CFG_PATH_MAX + 128];
+        snprintf(disk_path, sizeof(disk_path), "%s/%.95s", self->cfg->uploads_dir, unlink_stored);
+        unlink(disk_path);
+        ds_db_delete_file_acl(self->db, unlink_stored);
+    }
+    send_reply(self, conn, msg->req_id, 1, "ok");
 
     if (is_room) {
         int ridx = find_room_by_name(self, msg->name);
@@ -1252,18 +1574,14 @@ static void handle_msg_delete(DsArbiter *self, struct qmsg *msg) {
                 if (mid == msg->sender_id) {
                     continue;
                 }
-                int midx = find_client_by_id(self, mid);
-                if (midx >= 0 && self->clients[midx].active) {
-                    struct qmsg out;
-                    memset(&out, 0, sizeof(out));
-                    out.mtype = mid;
-                    out.cmd = CMD_MSG_DELETE;
-                    out.target_id = 1;
-                    out.msg_id = msg->msg_id;
-                    snprintf(out.name, sizeof(out.name), "%.*s", MAX_NAME - 1, self->rooms[ridx].name);
-                    snprintf(out.sender_name, sizeof(out.sender_name), "%.*s", MAX_NAME - 1, self->clients[cidx].name);
-                    msgsnd(self->msqid, &out, MSG_SIZE, IPC_NOWAIT);
-                }
+                struct qmsg out;
+                memset(&out, 0, sizeof(out));
+                out.cmd = CMD_MSG_DELETE;
+                out.target_id = 1;
+                out.msg_id = msg->msg_id;
+                snprintf(out.name, sizeof(out.name), "%.*s", MAX_NAME - 1, self->rooms[ridx].name);
+                snprintf(out.sender_name, sizeof(out.sender_name), "%.*s", MAX_NAME - 1, self->clients[cidx].name);
+                send_to_client(self, mid, &out, NULL);
             }
         }
     } else {
@@ -1271,38 +1589,41 @@ static void handle_msg_delete(DsArbiter *self, struct qmsg *msg) {
         if (tidx >= 0 && self->clients[tidx].active && tidx != cidx) {
             struct qmsg out;
             memset(&out, 0, sizeof(out));
-            out.mtype = self->clients[tidx].id;
             out.cmd = CMD_MSG_DELETE;
             out.target_id = 0;
             out.msg_id = msg->msg_id;
             snprintf(out.name, sizeof(out.name), "%.*s", MAX_NAME - 1, self->clients[cidx].name);
             snprintf(out.sender_name, sizeof(out.sender_name), "%.*s", MAX_NAME - 1, self->clients[cidx].name);
-            msgsnd(self->msqid, &out, MSG_SIZE, IPC_NOWAIT);
+            send_to_client(self, self->clients[tidx].id, &out, NULL);
         }
     }
 }
 
-static void handle_file_send(DsArbiter *self, struct qmsg *msg) {
+static void handle_file_send(DsArbiter *self, struct peer_conn *conn,
+                             struct qmsg *msg, const uint8_t *payload) {
     msg->name[MAX_NAME - 1] = '\0';
     msg->text[MAX_TEXT - 1] = '\0';
-    int shmid = (int)msg->target_id;
-    long fsize = msg->timestamp;
+    long fsize = (long)msg->payload_len;
 
-    int cidx = find_authed_client(self, msg->sender_id, msg->session_token, msg->cmd);
-    if (cidx < 0 || !self->clients[cidx].active) {
-        if (shmid >= 0) shmctl(shmid, IPC_RMID, NULL);
-        if (msg->reply_type > 0) send_reply(self, msg->reply_type, -1, "not logged in");
+    int cidx = find_authed_client(self, conn, msg->sender_id, msg->session_token, msg->cmd);
+    if (cidx < 0) {
+        send_reply(self, conn, msg->req_id, -1, "not logged in");
         return;
     }
-    if (shmid < 0 || fsize <= 0 || fsize > MAX_FILE_SIZE) {
-        if (shmid >= 0) shmctl(shmid, IPC_RMID, NULL);
-        if (msg->reply_type > 0) send_reply(self, msg->reply_type, -1, "invalid file size or shm");
+    int blob_only = (msg->target_id == 1);
+    if (payload == NULL || fsize <= 0 || fsize > MAX_WIRE_PAYLOAD) {
+        send_reply(self, conn, msg->req_id, -1, "invalid file size or payload");
         return;
     }
 
     self->clients[cidx].last_seen = time(NULL);
     int is_room = (msg->name[0] == '#');
     const char *target = is_room ? (msg->name + 1) : msg->name;
+
+    if (blob_only && (is_room || self->clients[cidx].is_debug || is_debug_username(target))) {
+        send_reply(self, conn, msg->req_id, -1, "blob-only upload only allowed for E2EE DM");
+        return;
+    }
 
     int ridx = -1;
     if (is_room) {
@@ -1311,25 +1632,21 @@ static void handle_file_send(DsArbiter *self, struct qmsg *msg) {
             ridx = ri;
         }
         if (ridx < 0) {
-            shmctl(shmid, IPC_RMID, NULL);
-            if (msg->reply_type > 0) send_reply(self, msg->reply_type, -1, "not in room");
+            send_reply(self, conn, msg->req_id, -1, "not in room");
             return;
         }
     } else if (target[0] == '\0' || strcmp(target, self->clients[cidx].name) == 0 ||
                strcasecmp(target, "arbiter") == 0) {
-        shmctl(shmid, IPC_RMID, NULL);
-        if (msg->reply_type > 0) send_reply(self, msg->reply_type, -1, "invalid recipient");
+        send_reply(self, conn, msg->req_id, -1, "invalid recipient");
         return;
     } else if (is_debug_username(target) ? !self->cfg->allow_debug_users : !ds_db_user_exists(self->db, target)) {
-        shmctl(shmid, IPC_RMID, NULL);
-        if (msg->reply_type > 0) send_reply(self, msg->reply_type, -1, "user not found");
+        send_reply(self, conn, msg->req_id, -1, "user not found");
         return;
     }
 
     char ferr[64];
     if (check_flood_limit(self, &self->clients[cidx], ferr, sizeof(ferr))) {
-        shmctl(shmid, IPC_RMID, NULL);
-        if (msg->reply_type > 0) send_reply(self, msg->reply_type, -1, ferr);
+        send_reply(self, conn, msg->req_id, -1, ferr);
         return;
     }
 
@@ -1349,20 +1666,30 @@ static void handle_file_send(DsArbiter *self, struct qmsg *msg) {
     char disk_path[CFG_PATH_MAX + 128];
     snprintf(disk_path, sizeof(disk_path), "%s/%s", self->cfg->uploads_dir, stored_name);
 
-    if (shm_save_to_file(shmid, fsize, disk_path) != 0) {
-        if (msg->reply_type > 0) send_reply(self, msg->reply_type, -1, "failed to store file");
+    if (ds_write_file_bytes(disk_path, payload, fsize, 0600) != 0) {
+        send_reply(self, conn, msg->req_id, -1, "failed to store file");
         return;
     }
 
     if (ds_db_register_file(self->db, stored_name, is_room, self->clients[cidx].name,
                             is_room ? self->rooms[ridx].name : target, msg_ts) != 0) {
         unlink(disk_path);
-        if (msg->reply_type > 0) send_reply(self, msg->reply_type, -1, "db write failed");
+        send_reply(self, conn, msg->req_id, -1, "db write failed");
+        return;
+    }
+
+    if (blob_only) {
+        char ts[16];
+        get_timestamp(ts, sizeof(ts));
+        ds_printf(CLR_DIM "[%s] " CLR_RESET CLR_CYAN "@ e2e file: %s -> %s (%ld B)\n" CLR_RESET,
+                  ts, self->clients[cidx].name, target, fsize);
+        fflush(stdout);
+        send_reply_id(self, conn, msg->req_id, 1, (long)msg_ts, stored_name);
         return;
     }
 
     char marker[MAX_TEXT];
-    snprintf(marker, sizeof(marker), "[[FILE:%s|%ld|%s]]", stored_name, fsize, orig_clean);
+    format_file_marker(marker, sizeof(marker), 0, stored_name, fsize, orig_clean);
 
     char ts[16];
     get_timestamp(ts, sizeof(ts));
@@ -1376,21 +1703,19 @@ static void handle_file_send(DsArbiter *self, struct qmsg *msg) {
         if (db_id < 0) {
             unlink(disk_path);
             ds_db_delete_file_acl(self->db, stored_name);
-            if (msg->reply_type > 0) send_reply(self, msg->reply_type, -1, "db write failed");
+            send_reply(self, conn, msg->req_id, -1, "db write failed");
             return;
         }
         long eff_id = (db_id > 0) ? db_id : msg->msg_id;
         int cnt = broadcast_to_room(self, &self->rooms[ridx], msg->sender_id,
                                     self->clients[cidx].name, eff_id, msg_ts, marker);
-        if (msg->reply_type > 0) {
-            send_reply_id(self, msg->reply_type, cnt, eff_id, marker);
-        }
+        send_reply_id(self, conn, msg->req_id, cnt, eff_id, marker);
     } else {
         long db_id = ds_db_save_dm(self->db, self->clients[cidx].name, target, marker, msg_ts);
         if (db_id < 0) {
             unlink(disk_path);
             ds_db_delete_file_acl(self->db, stored_name);
-            if (msg->reply_type > 0) send_reply(self, msg->reply_type, -1, "db write failed");
+            send_reply(self, conn, msg->req_id, -1, "db write failed");
             return;
         }
         long eff_id = (db_id > 0) ? db_id : msg->msg_id;
@@ -1398,38 +1723,33 @@ static void handle_file_send(DsArbiter *self, struct qmsg *msg) {
         if (tidx >= 0 && self->clients[tidx].active) {
             struct qmsg out;
             memset(&out, 0, sizeof(out));
-            out.mtype = self->clients[tidx].id;
             out.cmd = CMD_CHAT;
             out.sender_id = self->clients[cidx].id;
             out.msg_id = eff_id;
             out.timestamp = (long)msg_ts;
             snprintf(out.sender_name, sizeof(out.sender_name), "%.*s", MAX_NAME - 1, self->clients[cidx].name);
             copy_utf8_safe(out.text, sizeof(out.text), marker);
-            msgsnd(self->msqid, &out, MSG_SIZE, IPC_NOWAIT);
-            if (msg->reply_type > 0) {
-                send_reply_id(self, msg->reply_type, self->clients[tidx].id, eff_id, marker);
-            }
+            send_to_client(self, self->clients[tidx].id, &out, NULL);
+            send_reply_id(self, conn, msg->req_id, self->clients[tidx].id, eff_id, marker);
         } else {
             if (self->clients[cidx].is_debug || is_debug_username(target)) {
                 store_pending(self, msg->msg_id, self->clients[cidx].name, target, marker);
                 save_backlog(self);
             }
-            if (msg->reply_type > 0) {
-                send_reply_id(self, msg->reply_type, 0, eff_id, marker);
-            }
+            send_reply_id(self, conn, msg->req_id, 0, eff_id, marker);
         }
     }
 }
 
-static void handle_file_get(DsArbiter *self, struct qmsg *msg) {
+static void handle_file_get(DsArbiter *self, struct peer_conn *conn, struct qmsg *msg) {
     msg->text[MAX_TEXT - 1] = '\0';
-    int cidx = find_authed_client(self, msg->sender_id, msg->session_token, msg->cmd);
-    if (cidx < 0 || !self->clients[cidx].active) {
-        send_reply(self, msg->reply_type, -1, "not logged in");
+    int cidx = find_authed_client(self, conn, msg->sender_id, msg->session_token, msg->cmd);
+    if (cidx < 0) {
+        send_reply(self, conn, msg->req_id, -1, "not logged in");
         return;
     }
     if (!is_safe_stored_name(msg->text)) {
-        send_reply(self, msg->reply_type, -1, "invalid file id");
+        send_reply(self, conn, msg->req_id, -1, "invalid file id");
         return;
     }
 
@@ -1439,7 +1759,7 @@ static void handle_file_get(DsArbiter *self, struct qmsg *msg) {
     char f_target[MAX_NAME];
     if (ds_db_get_file_acl(self->db, msg->text, &f_is_room,
                            f_owner, sizeof(f_owner), f_target, sizeof(f_target)) != 0) {
-        send_reply(self, msg->reply_type, -1, "access denied");
+        send_reply(self, conn, msg->req_id, -1, "access denied");
         return;
     }
     int allowed = 0;
@@ -1457,63 +1777,53 @@ static void handle_file_get(DsArbiter *self, struct qmsg *msg) {
         allowed = 1;
     }
     if (!allowed) {
-        send_reply(self, msg->reply_type, -1, "access denied");
+        send_reply(self, conn, msg->req_id, -1, "access denied");
         return;
     }
 
     char disk_path[CFG_PATH_MAX + 128];
     snprintf(disk_path, sizeof(disk_path), "%s/%.95s", self->cfg->uploads_dir, msg->text);
 
+    uint8_t *file_buf = NULL;
     long fsize = 0;
     char err[64] = "";
-    int shmid = shm_alloc_from_file(disk_path, self->cfg->ipc_mode, &fsize, err, sizeof(err));
-    if (shmid < 0) {
-        send_reply(self, msg->reply_type, -1, err);
-    } else {
-        struct qmsg rep;
-        memset(&rep, 0, sizeof(rep));
-        rep.mtype = msg->reply_type;
-        rep.cmd = CMD_REPLY;
-        rep.target_id = shmid;
-        rep.timestamp = fsize;
-        snprintf(rep.text, sizeof(rep.text), "ok");
-        if (ipc_send_retry(self->msqid, &rep) < 0) {
-            shmctl(shmid, IPC_RMID, NULL);
-        }
+    if (ds_read_file_bytes(disk_path, &file_buf, &fsize, err, sizeof(err)) != 0) {
+        send_reply(self, conn, msg->req_id, -1, err);
+        return;
     }
+
+    struct qmsg rep;
+    memset(&rep, 0, sizeof(rep));
+    rep.cmd = CMD_REPLY;
+    rep.req_id = msg->req_id;
+    rep.target_id = fsize;
+    rep.timestamp = fsize;
+    rep.payload_len = (uint32_t)fsize;
+    snprintf(rep.text, sizeof(rep.text), "ok");
+    conn_send(self, conn, &rep, file_buf);
+    free(file_buf);
 }
 
-static void handle_room_cmd(DsArbiter *self, struct qmsg *msg) {
+static void handle_room_cmd(DsArbiter *self, struct peer_conn *conn, struct qmsg *msg) {
     if (msg->cmd == CMD_ROOM_JOIN) {
-        int cidx = find_authed_client(self, msg->sender_id, msg->session_token, msg->cmd);
-        if (cidx < 0 || !self->clients[cidx].active) {
-            send_reply(self, msg->reply_type, -1, "not logged in");
+        int cidx = find_authed_client(self, conn, msg->sender_id, msg->session_token, msg->cmd);
+        if (cidx < 0) {
+            send_reply(self, conn, msg->req_id, -1, "not logged in");
         } else if (msg->name[0] == '\0' || strchr(msg->name, '#') != NULL ||
                    strchr(msg->name, ',') != NULL || strchr(msg->name, ' ') != NULL ||
                    strlen(msg->name) >= MAX_NAME - 1) {
-            send_reply(self, msg->reply_type, -1, "invalid room name");
+            send_reply(self, conn, msg->req_id, -1, "invalid room name");
         } else {
             self->clients[cidx].last_seen = time(NULL);
-            int ridx = -1;
-            int free_idx = -1;
-            for (int i = 0; i < MAX_ROOMS; i++) {
-                if (self->rooms[i].used && strcmp(self->rooms[i].name, msg->name) == 0) {
-                    ridx = i;
-                    break;
-                }
-                if (!self->rooms[i].used && free_idx < 0) {
-                    free_idx = i;
-                }
-            }
+            int ridx = find_room_by_name(self, msg->name);
             if (ridx < 0) {
-                if (free_idx < 0) {
-                    send_reply(self, msg->reply_type, -1, "too many rooms");
+                ridx = create_room_slot(self, msg->name);
+                if (ridx < 0 || add_room_member(&self->rooms[ridx], msg->sender_id) < 0) {
+                    if (ridx >= 0 && self->rooms[ridx].member_count == 0) {
+                        remove_room_at(self, ridx);
+                    }
+                    send_reply(self, conn, msg->req_id, -1, "out of memory");
                 } else {
-                    ridx = free_idx;
-                    memset(&self->rooms[ridx], 0, sizeof(self->rooms[ridx]));
-                    self->rooms[ridx].used = 1;
-                    snprintf(self->rooms[ridx].name, sizeof(self->rooms[ridx].name), "%.*s", MAX_NAME - 2, msg->name);
-                    self->rooms[ridx].members[self->rooms[ridx].member_count++] = msg->sender_id;
                     if (!self->clients[cidx].is_debug) {
                         ds_db_room_add_member(self->db, self->rooms[ridx].name, self->clients[cidx].name);
                         ds_db_room_ensure_meta(self->db, self->rooms[ridx].name, self->clients[cidx].name);
@@ -1522,13 +1832,16 @@ static void handle_room_cmd(DsArbiter *self, struct qmsg *msg) {
                         snprintf(self->rooms[ridx].owner, sizeof(self->rooms[ridx].owner), "%.*s", MAX_NAME - 1,
                                  self->clients[cidx].name);
                     }
-                    send_reply(self, msg->reply_type, self->rooms[ridx].member_count, "created");
+                    send_reply(self, conn, msg->req_id, self->rooms[ridx].member_count, "created");
                     send_room_meta_to_client(self, self->clients[cidx].id, &self->rooms[ridx]);
                     if (!self->clients[cidx].is_debug) {
-                        struct db_msg_record recs[MAX_ROOM_HISTORY_LOAD];
-                        int rcnt = ds_db_load_room_history(self->db, self->rooms[ridx].name,
-                                                           self->clients[cidx].name, recs, MAX_ROOM_HISTORY_LOAD);
-                        send_history_records(self, self->clients[cidx].id, self->clients[cidx].name, recs, rcnt);
+                        struct db_msg_record *recs = NULL;
+                        int rcnt = 0;
+                        if (ds_db_load_room_history_dyn(self->db, self->rooms[ridx].name,
+                                                        self->clients[cidx].name, 0, &recs, &rcnt) == 0 && rcnt > 0) {
+                            send_history_records(self, self->clients[cidx].id, self->clients[cidx].name, recs, rcnt);
+                        }
+                        free(recs);
                     }
                     char ts[16];
                     get_timestamp(ts, sizeof(ts));
@@ -1538,12 +1851,11 @@ static void handle_room_cmd(DsArbiter *self, struct qmsg *msg) {
                 }
             } else {
                 int already = (find_room_member_pos(&self->rooms[ridx], msg->sender_id) >= 0);
-                if (!already && self->rooms[ridx].member_count >= MAX_CLIENTS) {
-                    send_reply(self, msg->reply_type, -1, "room is full");
+                if (!already && add_room_member(&self->rooms[ridx], msg->sender_id) < 0) {
+                    send_reply(self, conn, msg->req_id, -1, "out of memory");
                     return;
                 }
                 if (!already) {
-                    self->rooms[ridx].members[self->rooms[ridx].member_count++] = msg->sender_id;
                     if (!self->clients[cidx].is_debug) {
                         ds_db_room_add_member(self->db, self->rooms[ridx].name, self->clients[cidx].name);
                     }
@@ -1551,27 +1863,30 @@ static void handle_room_cmd(DsArbiter *self, struct qmsg *msg) {
                     snprintf(note, sizeof(note), "%s joined #%s", self->clients[cidx].name, self->rooms[ridx].name);
                     broadcast_to_room(self, &self->rooms[ridx], msg->sender_id, "arbiter", 0, time(NULL), note);
                 }
-                send_reply(self, msg->reply_type, self->rooms[ridx].member_count, "joined");
+                send_reply(self, conn, msg->req_id, self->rooms[ridx].member_count, "joined");
                 send_room_meta_to_client(self, self->clients[cidx].id, &self->rooms[ridx]);
                 if (!already && !self->clients[cidx].is_debug) {
-                    struct db_msg_record recs[MAX_ROOM_HISTORY_LOAD];
-                    int rcnt = ds_db_load_room_history(self->db, self->rooms[ridx].name,
-                                                       self->clients[cidx].name, recs, MAX_ROOM_HISTORY_LOAD);
-                    send_history_records(self, self->clients[cidx].id, self->clients[cidx].name, recs, rcnt);
+                    struct db_msg_record *recs = NULL;
+                    int rcnt = 0;
+                    if (ds_db_load_room_history_dyn(self->db, self->rooms[ridx].name,
+                                                    self->clients[cidx].name, 0, &recs, &rcnt) == 0 && rcnt > 0) {
+                        send_history_records(self, self->clients[cidx].id, self->clients[cidx].name, recs, rcnt);
+                    }
+                    free(recs);
                 }
             }
         }
     } else if (msg->cmd == CMD_ROOM_LEAVE) {
-        int cidx = find_authed_client(self, msg->sender_id, msg->session_token, msg->cmd);
+        int cidx = find_authed_client(self, conn, msg->sender_id, msg->session_token, msg->cmd);
         int ridx = find_room_by_name(self, msg->name);
         if (cidx < 0) {
-            send_reply(self, msg->reply_type, -1, "not logged in");
+            send_reply(self, conn, msg->req_id, -1, "not logged in");
         } else if (ridx < 0) {
-            send_reply(self, msg->reply_type, -1, "room not found");
+            send_reply(self, conn, msg->req_id, -1, "room not found");
         } else {
             int mpos = find_room_member_pos(&self->rooms[ridx], msg->sender_id);
             if (mpos < 0) {
-                send_reply(self, msg->reply_type, -1, "not in room");
+                send_reply(self, conn, msg->req_id, -1, "not in room");
             } else {
                 remove_room_member_at(&self->rooms[ridx], mpos);
                 if (!self->clients[cidx].is_debug) {
@@ -1584,106 +1899,94 @@ static void handle_room_cmd(DsArbiter *self, struct qmsg *msg) {
                     broadcast_to_room(self, &self->rooms[ridx], msg->sender_id, "arbiter", 0, time(NULL), note);
                     transfer_room_owner_if_needed(self, &self->rooms[ridx],
                                                   self->clients[cidx].name, self->clients[cidx].is_debug);
+                } else {
+                    remove_room_at(self, ridx);
                 }
-                if (self->rooms[ridx].member_count == 0) {
-                    self->rooms[ridx].used = 0;
-                }
-                send_reply(self, msg->reply_type, 1, "left");
+                send_reply(self, conn, msg->req_id, 1, "left");
             }
         }
     } else if (msg->cmd == CMD_ROOM_MSG) {
-        int cidx = find_authed_client(self, msg->sender_id, msg->session_token, msg->cmd);
+        int cidx = find_authed_client(self, conn, msg->sender_id, msg->session_token, msg->cmd);
         int ridx = find_room_by_name(self, msg->name);
-        if (cidx < 0 || !self->clients[cidx].active) {
-            send_reply(self, msg->reply_type, -1, "not logged in");
+        if (cidx < 0) {
+            send_reply(self, conn, msg->req_id, -1, "not logged in");
         } else if (ridx < 0) {
-            send_reply(self, msg->reply_type, -1, "room not found");
+            send_reply(self, conn, msg->req_id, -1, "room not found");
         } else {
             self->clients[cidx].last_seen = time(NULL);
             if (find_room_member_pos(&self->rooms[ridx], msg->sender_id) < 0) {
-                send_reply(self, msg->reply_type, -1, "not in room");
+                send_reply(self, conn, msg->req_id, -1, "not in room");
             } else {
                 char ferr[64];
                 if (check_flood_limit(self, &self->clients[cidx], ferr, sizeof(ferr))) {
-                    send_reply(self, msg->reply_type, -1, ferr);
+                    send_reply(self, conn, msg->req_id, -1, ferr);
                 } else {
                     time_t msg_ts = time(NULL);
                     long db_id = ds_db_save_room_msg(self->db, self->rooms[ridx].name,
                                                      self->clients[cidx].name, msg->text, msg_ts);
                     if (db_id < 0) {
-                        send_reply(self, msg->reply_type, -1, "db write failed");
+                        send_reply(self, conn, msg->req_id, -1, "db write failed");
                         return;
                     }
                     long eff_id = (db_id > 0) ? db_id : msg->msg_id;
                     int cnt = broadcast_to_room(self, &self->rooms[ridx], msg->sender_id,
                                                 self->clients[cidx].name, eff_id, msg_ts, msg->text);
-                    send_reply_id(self, msg->reply_type, cnt, eff_id, "ok");
+                    send_reply_id(self, conn, msg->req_id, cnt, eff_id, "ok");
                 }
             }
         }
     } else if (msg->cmd == CMD_ROOM_LIST) {
-        int cidx = find_authed_client(self, msg->sender_id, msg->session_token, msg->cmd);
+        int cidx = find_authed_client(self, conn, msg->sender_id, msg->session_token, msg->cmd);
         if (cidx < 0) {
-            send_reply(self, msg->reply_type, -1, "not logged in");
+            send_reply(self, conn, msg->req_id, -1, "not logged in");
         } else {
             self->clients[cidx].last_seen = time(NULL);
-            char list[MAX_TEXT];
-            list[0] = '\0';
-            size_t pos = 0;
+            struct ds_strbuf list = {0};
             long count = 0;
-            for (int i = 0; i < MAX_ROOMS; i++) {
-                if (!self->rooms[i].used) continue;
+            for (int i = 0; i < self->room_count; i++) {
                 int is_member = (find_room_member_pos(&self->rooms[i], msg->sender_id) >= 0);
-                int written = snprintf(list + pos, sizeof(list) - pos, "%s%s%s(%d)",
-                                       count > 0 ? ", " : "",
-                                       is_member ? "*" : "",
-                                       self->rooms[i].name,
-                                       self->rooms[i].member_count);
-                if (written > 0 && pos + (size_t)written < sizeof(list)) {
-                    pos += (size_t)written;
-                }
+                strbuf_appendf(&list, "%s%s%s(%d)",
+                               count > 0 ? ", " : "",
+                               is_member ? "*" : "",
+                               self->rooms[i].name,
+                               self->rooms[i].member_count);
                 count++;
             }
-            send_reply(self, msg->reply_type, count, list);
+            send_reply_strbuf(self, conn, msg->req_id, count, NULL, &list);
+            strbuf_free(&list);
         }
     } else if (msg->cmd == CMD_ROOM_INFO) {
         msg->name[MAX_NAME - 1] = '\0';
-        int cidx = find_authed_client(self, msg->sender_id, msg->session_token, msg->cmd);
+        int cidx = find_authed_client(self, conn, msg->sender_id, msg->session_token, msg->cmd);
         int ridx = find_room_by_name(self, msg->name);
-        if (cidx < 0 || !self->clients[cidx].active) {
-            if (msg->reply_type > 0) send_reply(self, msg->reply_type, -1, "not logged in");
+        if (cidx < 0) {
+            send_reply(self, conn, msg->req_id, -1, "not logged in");
         } else if (ridx < 0) {
-            if (msg->reply_type > 0) send_reply(self, msg->reply_type, -1, "room not found");
+            send_reply(self, conn, msg->req_id, -1, "room not found");
         } else {
             self->clients[cidx].last_seen = time(NULL);
             send_room_meta_to_client(self, self->clients[cidx].id, &self->rooms[ridx]);
-            if (msg->reply_type > 0) {
-                char mlist[MAX_TEXT];
-                int mcnt = build_room_members_list(self, &self->rooms[ridx], mlist, sizeof(mlist));
-                struct qmsg rep;
-                memset(&rep, 0, sizeof(rep));
-                rep.mtype = msg->reply_type;
-                rep.cmd = CMD_REPLY;
-                rep.target_id = mcnt;
-                snprintf(rep.sender_name, sizeof(rep.sender_name), "%.*s", MAX_NAME - 1, self->rooms[ridx].owner);
-                copy_utf8_safe(rep.text, sizeof(rep.text), mlist);
-                ipc_send_retry(self->msqid, &rep);
+            if (msg->req_id != 0) {
+                struct ds_strbuf mlist = {0};
+                int mcnt = build_room_members_list(self, &self->rooms[ridx], &mlist);
+                send_reply_strbuf(self, conn, msg->req_id, mcnt, self->rooms[ridx].owner, &mlist);
+                strbuf_free(&mlist);
             }
         }
     } else if (msg->cmd == CMD_ROOM_KICK) {
         msg->name[MAX_NAME - 1] = '\0';
         msg->text[MAX_TEXT - 1] = '\0';
-        int cidx = find_authed_client(self, msg->sender_id, msg->session_token, msg->cmd);
+        int cidx = find_authed_client(self, conn, msg->sender_id, msg->session_token, msg->cmd);
         int ridx = find_room_by_name(self, msg->name);
-        if (cidx < 0 || !self->clients[cidx].active) {
-            if (msg->reply_type > 0) send_reply(self, msg->reply_type, -1, "not logged in");
+        if (cidx < 0) {
+            send_reply(self, conn, msg->req_id, -1, "not logged in");
         } else if (ridx < 0) {
-            if (msg->reply_type > 0) send_reply(self, msg->reply_type, -1, "room not found");
+            send_reply(self, conn, msg->req_id, -1, "room not found");
         } else if (self->rooms[ridx].owner[0] == '\0' ||
                    strcmp(self->rooms[ridx].owner, self->clients[cidx].name) != 0) {
-            if (msg->reply_type > 0) send_reply(self, msg->reply_type, -1, "only room owner can kick");
+            send_reply(self, conn, msg->req_id, -1, "only room owner can kick");
         } else if (msg->text[0] == '\0' || strcmp(msg->text, self->clients[cidx].name) == 0) {
-            if (msg->reply_type > 0) send_reply(self, msg->reply_type, -1, "invalid target");
+            send_reply(self, conn, msg->req_id, -1, "invalid target");
         } else {
             self->clients[cidx].last_seen = time(NULL);
             int tidx = find_client_by_name(self, msg->text);
@@ -1696,11 +1999,10 @@ static void handle_room_cmd(DsArbiter *self, struct qmsg *msg) {
             if (tidx >= 0 && self->clients[tidx].active) {
                 struct qmsg kmsg;
                 memset(&kmsg, 0, sizeof(kmsg));
-                kmsg.mtype = self->clients[tidx].id;
                 kmsg.cmd = CMD_ROOM_KICK;
                 snprintf(kmsg.name, sizeof(kmsg.name), "%.*s", MAX_NAME - 1, self->rooms[ridx].name);
                 snprintf(kmsg.sender_name, sizeof(kmsg.sender_name), "%.*s", MAX_NAME - 1, self->clients[cidx].name);
-                msgsnd(self->msqid, &kmsg, MSG_SIZE, IPC_NOWAIT);
+                send_to_client(self, self->clients[tidx].id, &kmsg, NULL);
             }
 
             char note[MAX_TEXT];
@@ -1708,7 +2010,7 @@ static void handle_room_cmd(DsArbiter *self, struct qmsg *msg) {
                      MAX_NAME - 1, msg->text, MAX_NAME - 1, self->clients[cidx].name);
             broadcast_to_room(self, &self->rooms[ridx], -1, "arbiter", 0, time(NULL), note);
 
-            if (msg->reply_type > 0) send_reply(self, msg->reply_type, 1, "kicked");
+            send_reply(self, conn, msg->req_id, 1, "kicked");
             char ts[16];
             get_timestamp(ts, sizeof(ts));
             ds_printf(CLR_DIM "[%s] " CLR_RESET CLR_YELLOW "! kick: %s removed %s from #%s\n" CLR_RESET,
@@ -1719,18 +2021,16 @@ static void handle_room_cmd(DsArbiter *self, struct qmsg *msg) {
         int is_pin = (msg->cmd == CMD_ROOM_PIN);
         msg->name[MAX_NAME - 1] = '\0';
         msg->text[MAX_TEXT - 1] = '\0';
-        int cidx = find_authed_client(self, msg->sender_id, msg->session_token, msg->cmd);
+        int cidx = find_authed_client(self, conn, msg->sender_id, msg->session_token, msg->cmd);
         int ridx = find_room_by_name(self, msg->name);
-        if (cidx < 0 || !self->clients[cidx].active) {
-            if (msg->reply_type > 0) send_reply(self, msg->reply_type, -1, "not logged in");
+        if (cidx < 0) {
+            send_reply(self, conn, msg->req_id, -1, "not logged in");
         } else if (ridx < 0) {
-            if (msg->reply_type > 0) send_reply(self, msg->reply_type, -1, "room not found");
+            send_reply(self, conn, msg->req_id, -1, "room not found");
         } else if (self->rooms[ridx].owner[0] == '\0' ||
                    strcmp(self->rooms[ridx].owner, self->clients[cidx].name) != 0) {
-            if (msg->reply_type > 0) {
-                send_reply(self, msg->reply_type, -1,
-                           is_pin ? "only room owner can pin" : "only room owner can change topic");
-            }
+            send_reply(self, conn, msg->req_id, -1,
+                       is_pin ? "only room owner can pin" : "only room owner can change topic");
         } else {
             self->clients[cidx].last_seen = time(NULL);
             if (is_pin) {
@@ -1744,7 +2044,7 @@ static void handle_room_cmd(DsArbiter *self, struct qmsg *msg) {
                     ds_db_room_set_topic(self->db, self->rooms[ridx].name, self->rooms[ridx].topic);
                 }
             }
-            if (msg->reply_type > 0) send_reply(self, msg->reply_type, 1, "ok");
+            send_reply(self, conn, msg->req_id, 1, "ok");
             broadcast_room_meta(self, &self->rooms[ridx], is_pin ? 1 : 0);
             char note[MAX_TEXT];
             if (is_pin) {
@@ -1758,24 +2058,66 @@ static void handle_room_cmd(DsArbiter *self, struct qmsg *msg) {
     }
 }
 
-static void handle_misc_cmd(DsArbiter *self, struct qmsg *msg) {
+static void handle_misc_cmd(DsArbiter *self, struct peer_conn *conn, struct qmsg *msg) {
     if (msg->cmd == CMD_HEARTBEAT) {
-        int cidx = find_authed_client(self, msg->sender_id, msg->session_token, msg->cmd);
+        int cidx = find_authed_client(self, conn, msg->sender_id, msg->session_token, msg->cmd);
         if (cidx >= 0) {
             self->clients[cidx].last_seen = time(NULL);
         }
     } else if (msg->cmd == CMD_SET_THEME) {
-        int cidx = find_authed_client(self, msg->sender_id, msg->session_token, msg->cmd);
-        if (cidx >= 0 && self->clients[cidx].active) {
+        int cidx = find_authed_client(self, conn, msg->sender_id, msg->session_token, msg->cmd);
+        if (cidx >= 0) {
             self->clients[cidx].last_seen = time(NULL);
             if (!self->clients[cidx].is_debug) {
                 ds_db_set_theme(self->db, self->clients[cidx].name, (int)msg->msg_id);
             }
         }
+    } else if (msg->cmd == CMD_SET_GEOM) {
+        msg->text[MAX_TEXT - 1] = '\0';
+        int cidx = find_authed_client(self, conn, msg->sender_id, msg->session_token, msg->cmd);
+        if (cidx < 0) {
+            send_reply(self, conn, msg->req_id, -1, "not logged in");
+            return;
+        }
+        self->clients[cidx].last_seen = time(NULL);
+        int ok = 0;
+        if (!self->clients[cidx].is_debug) {
+            struct client_config cfg;
+            client_config_defaults(&cfg);
+            if (client_config_unpack_geom(msg->text, &cfg) == 0 &&
+                ds_db_set_geometry(self->db, self->clients[cidx].name,
+                                   cfg.x_rel, cfg.y_rel, cfg.w_rel, cfg.h_rel,
+                                   cfg.manual_font_size) == 0) {
+                ok = 1;
+            }
+        }
+        if (msg->req_id > 0) {
+            send_reply(self, conn, msg->req_id, ok ? 1 : -1, ok ? "ok" : "invalid geometry");
+        }
+    } else if (msg->cmd == CMD_GET_GEOM) {
+        int cidx = find_authed_client(self, conn, msg->sender_id, msg->session_token, msg->cmd);
+        if (cidx < 0) {
+            send_reply(self, conn, msg->req_id, -1, "not logged in");
+            return;
+        }
+        self->clients[cidx].last_seen = time(NULL);
+        struct client_config cfg;
+        client_config_defaults(&cfg);
+        if (!self->clients[cidx].is_debug) {
+            ds_db_get_geometry(self->db, self->clients[cidx].name,
+                               &cfg.has_geometry, &cfg.x_rel, &cfg.y_rel,
+                               &cfg.w_rel, &cfg.h_rel, &cfg.manual_font_size);
+        }
+        char packed[128] = "";
+        if (cfg.has_geometry && client_config_pack_geom(&cfg, packed, sizeof(packed)) == 0) {
+            send_reply(self, conn, msg->req_id, 1, packed);
+        } else {
+            send_reply(self, conn, msg->req_id, 0, "");
+        }
     } else if (msg->cmd == CMD_MARK_READ) {
         msg->name[MAX_NAME - 1] = '\0';
-        int cidx = find_authed_client(self, msg->sender_id, msg->session_token, msg->cmd);
-        if (cidx >= 0 && self->clients[cidx].active && !self->clients[cidx].is_debug && msg->name[0] != '\0') {
+        int cidx = find_authed_client(self, conn, msg->sender_id, msg->session_token, msg->cmd);
+        if (cidx >= 0 && !self->clients[cidx].is_debug && msg->name[0] != '\0') {
             self->clients[cidx].last_seen = time(NULL);
             if (msg->target_id != 0) {
                 ds_db_mark_room_read(self->db, self->clients[cidx].name, msg->name);
@@ -1784,18 +2126,17 @@ static void handle_misc_cmd(DsArbiter *self, struct qmsg *msg) {
                 if (tidx >= 0 && self->clients[tidx].active) {
                     struct qmsg ack;
                     memset(&ack, 0, sizeof(ack));
-                    ack.mtype = self->clients[tidx].id;
                     ack.cmd = CMD_ACK;
                     ack.msg_id = 0;
                     snprintf(ack.sender_name, sizeof(ack.sender_name), "%.*s", MAX_NAME - 1, self->clients[cidx].name);
-                    msgsnd(self->msqid, &ack, MSG_SIZE, IPC_NOWAIT);
+                    send_to_client(self, self->clients[tidx].id, &ack, NULL);
                 }
             }
         }
     } else if (msg->cmd == CMD_TYPING) {
         msg->name[MAX_NAME - 1] = '\0';
-        int cidx = find_authed_client(self, msg->sender_id, msg->session_token, msg->cmd);
-        if (cidx >= 0 && self->clients[cidx].active && msg->name[0] != '\0') {
+        int cidx = find_authed_client(self, conn, msg->sender_id, msg->session_token, msg->cmd);
+        if (cidx >= 0 && msg->name[0] != '\0') {
             self->clients[cidx].last_seen = time(NULL);
             if (msg->target_id != 0) {
                 int ridx = find_room_by_name(self, msg->name);
@@ -1803,17 +2144,13 @@ static void handle_misc_cmd(DsArbiter *self, struct qmsg *msg) {
                     for (int j = 0; j < self->rooms[ridx].member_count; j++) {
                         long mid = self->rooms[ridx].members[j];
                         if (mid == msg->sender_id) continue;
-                        int midx = find_client_by_id(self, mid);
-                        if (midx >= 0 && self->clients[midx].active) {
-                            struct qmsg out;
-                            memset(&out, 0, sizeof(out));
-                            out.mtype = mid;
-                            out.cmd = CMD_TYPING;
-                            out.target_id = 1;
-                            snprintf(out.name, sizeof(out.name), "%.*s", MAX_NAME - 1, self->rooms[ridx].name);
-                            snprintf(out.sender_name, sizeof(out.sender_name), "%.*s", MAX_NAME - 1, self->clients[cidx].name);
-                            msgsnd(self->msqid, &out, MSG_SIZE, IPC_NOWAIT);
-                        }
+                        struct qmsg out;
+                        memset(&out, 0, sizeof(out));
+                        out.cmd = CMD_TYPING;
+                        out.target_id = 1;
+                        snprintf(out.name, sizeof(out.name), "%.*s", MAX_NAME - 1, self->rooms[ridx].name);
+                        snprintf(out.sender_name, sizeof(out.sender_name), "%.*s", MAX_NAME - 1, self->clients[cidx].name);
+                        send_to_client(self, mid, &out, NULL);
                     }
                 }
             } else {
@@ -1821,53 +2158,43 @@ static void handle_misc_cmd(DsArbiter *self, struct qmsg *msg) {
                 if (tidx >= 0 && self->clients[tidx].active && tidx != cidx) {
                     struct qmsg out;
                     memset(&out, 0, sizeof(out));
-                    out.mtype = self->clients[tidx].id;
                     out.cmd = CMD_TYPING;
                     out.target_id = 0;
                     snprintf(out.name, sizeof(out.name), "%.*s", MAX_NAME - 1, self->clients[cidx].name);
                     snprintf(out.sender_name, sizeof(out.sender_name), "%.*s", MAX_NAME - 1, self->clients[cidx].name);
-                    msgsnd(self->msqid, &out, MSG_SIZE, IPC_NOWAIT);
+                    send_to_client(self, self->clients[tidx].id, &out, NULL);
                 }
             }
         }
     } else if (msg->cmd == CMD_LOOKUP) {
-        int cidx = find_authed_client(self, msg->sender_id, msg->session_token, msg->cmd);
+        int cidx = find_authed_client(self, conn, msg->sender_id, msg->session_token, msg->cmd);
         if (cidx < 0) {
-            send_reply(self, msg->reply_type, -1, "not logged in");
+            send_reply(self, conn, msg->req_id, -1, "not logged in");
         } else {
             self->clients[cidx].last_seen = time(NULL);
-            long found_id = -1;
-            for (int i = 0; i < MAX_CLIENTS; i++) {
-                if (self->clients[i].active && strcmp(self->clients[i].name, msg->name) == 0) {
-                    found_id = self->clients[i].id;
-                }
-            }
-            send_reply(self, msg->reply_type, found_id, found_id > 0 ? "ok" : "offline");
+            int tidx = find_client_by_name(self, msg->name);
+            long found_id = (tidx >= 0) ? self->clients[tidx].id : -1;
+            send_reply(self, conn, msg->req_id, found_id, found_id > 0 ? "ok" : "offline");
         }
     } else if (msg->cmd == CMD_WHO) {
-        int cidx = find_authed_client(self, msg->sender_id, msg->session_token, msg->cmd);
+        int cidx = find_authed_client(self, conn, msg->sender_id, msg->session_token, msg->cmd);
         if (cidx < 0) {
-            send_reply(self, msg->reply_type, -1, "not logged in");
+            send_reply(self, conn, msg->req_id, -1, "not logged in");
             return;
         }
         self->clients[cidx].last_seen = time(NULL);
-        char list[MAX_TEXT];
-        size_t pos = 0;
+        struct ds_strbuf list = {0};
         long count = 0;
-        list[0] = '\0';
-        for (int i = 0; i < MAX_CLIENTS; i++) {
+        for (int i = 0; i < self->client_count; i++) {
             if (self->clients[i].active) {
-                int written = snprintf(list + pos, sizeof(list) - pos, "%s%s",
-                                       count > 0 ? ", " : "", self->clients[i].name);
-                if (written > 0 && pos + (size_t)written < sizeof(list)) {
-                    pos += (size_t)written;
-                }
+                strbuf_appendf(&list, "%s%s", count > 0 ? ", " : "", self->clients[i].name);
                 count++;
             }
         }
-        send_reply(self, msg->reply_type, count, list);
+        send_reply_strbuf(self, conn, msg->req_id, count, NULL, &list);
+        strbuf_free(&list);
     } else if (msg->cmd == CMD_STORE) {
-        int cidx = find_authed_client(self, msg->sender_id, msg->session_token, msg->cmd);
+        int cidx = find_authed_client(self, conn, msg->sender_id, msg->session_token, msg->cmd);
         if (cidx >= 0) {
             self->clients[cidx].last_seen = time(NULL);
             msg->sender_name[MAX_NAME - 1] = '\0';
@@ -1882,25 +2209,23 @@ static void handle_misc_cmd(DsArbiter *self, struct qmsg *msg) {
             fflush(stdout);
         }
     } else if (msg->cmd == CMD_ACK) {
-        int cidx = find_authed_client(self, msg->sender_id, msg->session_token, msg->cmd);
+        int cidx = find_authed_client(self, conn, msg->sender_id, msg->session_token, msg->cmd);
         if (cidx >= 0) {
             self->clients[cidx].last_seen = time(NULL);
             msg->name[MAX_NAME - 1] = '\0';
             msg->sender_name[MAX_NAME - 1] = '\0';
-            long sender_target = -1;
-            for (int i = 0; i < MAX_CLIENTS; i++) {
-                if (self->clients[i].active && strcmp(self->clients[i].name, msg->name) == 0) {
-                    sender_target = self->clients[i].id;
-                }
+            if (!self->clients[cidx].is_debug && msg->msg_id > 0 && msg->name[0] != '\0') {
+                ds_db_mark_dm_msg_read(self->db, self->clients[cidx].name, msg->name, msg->msg_id);
             }
+            int tidx = find_client_by_name(self, msg->name);
+            long sender_target = (tidx >= 0) ? self->clients[tidx].id : -1;
             if (sender_target > 0) {
                 struct qmsg ack;
                 memset(&ack, 0, sizeof(ack));
-                ack.mtype = sender_target;
                 ack.cmd = CMD_ACK;
                 ack.msg_id = msg->msg_id;
                 snprintf(ack.sender_name, sizeof(ack.sender_name), "%.*s", MAX_NAME - 1, self->clients[cidx].name);
-                msgsnd(self->msqid, &ack, MSG_SIZE, IPC_NOWAIT);
+                send_to_client(self, sender_target, &ack, NULL);
             }
             char ts[16];
             get_timestamp(ts, sizeof(ts));
@@ -1909,39 +2234,39 @@ static void handle_misc_cmd(DsArbiter *self, struct qmsg *msg) {
             fflush(stdout);
         }
     } else if (msg->cmd == CMD_LOGOUT) {
-        int cidx = find_authed_client(self, msg->sender_id, msg->session_token, msg->cmd);
+        int cidx = find_authed_client(self, conn, msg->sender_id, msg->session_token, msg->cmd);
         if (cidx >= 0) {
             char ts[16];
             get_timestamp(ts, sizeof(ts));
             ds_printf(CLR_DIM "[%s] " CLR_RESET CLR_YELLOW "- logout: %s (id=%ld)\n" CLR_RESET,
                       ts, self->clients[cidx].name, self->clients[cidx].id);
             fflush(stdout);
-            if (salvage_messages(self, self->clients[cidx].id, self->clients[cidx].name) > 0) {
+            if (salvage_conn_tx(self, conn, self->clients[cidx].name) > 0) {
                 save_backlog(self);
             }
-            drain_type(self->msqid, self->clients[cidx].reply_type);
             remove_client_from_all_rooms(self, self->clients[cidx].id);
-            self->clients[cidx].session_token = 0;
-            self->clients[cidx].active = 0;
+            remove_client_at(self, cidx);
+            conn->client_id = 0;
         }
     }
 }
 
-static void arbiter_dispatch(DsArbiter *self, struct qmsg *msg) {
+static void arbiter_dispatch(DsArbiter *self, struct peer_conn *conn,
+                             struct qmsg *msg, const uint8_t *payload) {
     switch (msg->cmd) {
-        case CMD_REGISTER:     handle_register(self, msg); break;
+        case CMD_REGISTER:     handle_register(self, conn, msg); break;
         case CMD_LOGIN:
-        case CMD_RECONNECT:    handle_login(self, msg); break;
-        case CMD_CHAT:         handle_chat(self, msg); break;
-        case CMD_HISTORY:      handle_history(self, msg); break;
-        case CMD_DELETE_CHAT:  handle_delete_chat(self, msg); break;
-        case CMD_DELETE_ROOM:  handle_delete_room(self, msg); break;
+        case CMD_RECONNECT:    handle_login(self, conn, msg); break;
+        case CMD_CHAT:         handle_chat(self, conn, msg); break;
+        case CMD_HISTORY:      handle_history(self, conn, msg); break;
+        case CMD_DELETE_CHAT:  handle_delete_chat(self, conn, msg); break;
+        case CMD_DELETE_ROOM:  handle_delete_room(self, conn, msg); break;
         case CMD_PUBKEY_SET:
-        case CMD_PUBKEY_GET:   handle_pubkey(self, msg); break;
-        case CMD_MSG_EDIT:     handle_msg_edit(self, msg); break;
-        case CMD_MSG_DELETE:   handle_msg_delete(self, msg); break;
-        case CMD_FILE_SEND:    handle_file_send(self, msg); break;
-        case CMD_FILE_GET:     handle_file_get(self, msg); break;
+        case CMD_PUBKEY_GET:   handle_pubkey(self, conn, msg); break;
+        case CMD_MSG_EDIT:     handle_msg_edit(self, conn, msg); break;
+        case CMD_MSG_DELETE:   handle_msg_delete(self, conn, msg); break;
+        case CMD_FILE_SEND:    handle_file_send(self, conn, msg, payload); break;
+        case CMD_FILE_GET:     handle_file_get(self, conn, msg); break;
         case CMD_ROOM_JOIN:
         case CMD_ROOM_LEAVE:
         case CMD_ROOM_MSG:
@@ -1949,8 +2274,126 @@ static void arbiter_dispatch(DsArbiter *self, struct qmsg *msg) {
         case CMD_ROOM_INFO:
         case CMD_ROOM_KICK:
         case CMD_ROOM_PIN:
-        case CMD_ROOM_TOPIC:   handle_room_cmd(self, msg); break;
-        default:               handle_misc_cmd(self, msg); break;
+        case CMD_ROOM_TOPIC:   handle_room_cmd(self, conn, msg); break;
+        default:               handle_misc_cmd(self, conn, msg); break;
+    }
+}
+
+static void arbiter_handle_accept(DsArbiter *self) {
+    for (;;) {
+        int cfd = accept4(self->listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (cfd < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+
+        if (self->conn_count >= self->conn_cap) {
+            struct peer_conn **nb = ds_grow_array(self->conns, &self->conn_cap,
+                                                  self->conn_count + 1, 32, sizeof(*self->conns));
+            if (nb == NULL) {
+                close(cfd);
+                continue;
+            }
+            self->conns = nb;
+        }
+
+        struct peer_conn *conn = calloc(1, sizeof(*conn));
+        if (conn == NULL) {
+            close(cfd);
+            continue;
+        }
+        conn->used = 1;
+        conn->fd = cfd;
+
+        struct ucred cred;
+        socklen_t clen = sizeof(cred);
+        if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) == 0) {
+            conn->peer_uid = cred.uid;
+            conn->peer_pid = cred.pid;
+        }
+
+        struct epoll_event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.events = EPOLLIN;
+        ev.data.ptr = conn;
+        if (epoll_ctl(self->epfd, EPOLL_CTL_ADD, cfd, &ev) < 0) {
+            close(cfd);
+            free(conn);
+            continue;
+        }
+        conn->epoll_events = EPOLLIN;
+        self->conns[self->conn_count++] = conn;
+    }
+}
+
+static void arbiter_handle_conn_read(DsArbiter *self, struct peer_conn *conn) {
+    while (conn->used && conn->fd >= 0) {
+        if (conn->hdr_have < MSG_SIZE) {
+            ssize_t n = recv(conn->fd, conn->hdr_buf + conn->hdr_have,
+                             MSG_SIZE - conn->hdr_have, MSG_DONTWAIT);
+            if (n > 0) {
+                conn->hdr_have += (size_t)n;
+                if (conn->hdr_have < MSG_SIZE) {
+                    continue;
+                }
+                memcpy(&conn->rx_hdr, conn->hdr_buf, MSG_SIZE);
+                if (conn->rx_hdr.payload_len > MAX_WIRE_PAYLOAD) {
+                    arbiter_drop_conn(self, conn, "oversized payload");
+                    return;
+                }
+                if (conn->rx_hdr.payload_len == 0) {
+                    struct qmsg msg = conn->rx_hdr;
+                    conn->hdr_have = 0;
+                    arbiter_dispatch(self, conn, &msg, NULL);
+                    continue;
+                }
+                conn->rx_payload = malloc(conn->rx_hdr.payload_len);
+                if (conn->rx_payload == NULL) {
+                    arbiter_drop_conn(self, conn, "oom");
+                    return;
+                }
+                conn->rx_pay_have = 0;
+            } else if (n == 0) {
+                arbiter_drop_conn(self, conn, "disconnected");
+                return;
+            } else if (errno == EINTR) {
+                continue;
+            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return;
+            } else {
+                arbiter_drop_conn(self, conn, "read error");
+                return;
+            }
+        }
+
+        if (conn->hdr_have == MSG_SIZE && conn->rx_payload != NULL) {
+            size_t need = conn->rx_hdr.payload_len - conn->rx_pay_have;
+            ssize_t n = recv(conn->fd, conn->rx_payload + conn->rx_pay_have, need, MSG_DONTWAIT);
+            if (n > 0) {
+                conn->rx_pay_have += (size_t)n;
+                if (conn->rx_pay_have == conn->rx_hdr.payload_len) {
+                    struct qmsg msg = conn->rx_hdr;
+                    uint8_t *payload = conn->rx_payload;
+                    conn->rx_payload = NULL;
+                    conn->rx_pay_have = 0;
+                    conn->hdr_have = 0;
+                    arbiter_dispatch(self, conn, &msg, payload);
+                    free(payload);
+                }
+            } else if (n == 0) {
+                arbiter_drop_conn(self, conn, "disconnected");
+                return;
+            } else if (errno == EINTR) {
+                continue;
+            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return;
+            } else {
+                arbiter_drop_conn(self, conn, "read error");
+                return;
+            }
+        }
     }
 }
 
@@ -1959,51 +2402,74 @@ static void arbiter_tick_maintenance(DsArbiter *self) {
     if (expire_pending(self, now) > 0) {
         save_backlog(self);
     }
-    for (int i = 0; i < MAX_CLIENTS; i++) {
+    for (int i = self->client_count - 1; i >= 0; i--) {
         if (self->clients[i].active && (now - self->clients[i].last_seen) > self->cfg->heartbeat_timeout) {
-            char ts[16];
-            get_timestamp(ts, sizeof(ts));
-            ds_printf(CLR_DIM "[%s] " CLR_RESET CLR_RED "- timeout: %s (id=%ld)\n" CLR_RESET,
-                      ts, self->clients[i].name, self->clients[i].id);
-            fflush(stdout);
-            if (salvage_messages(self, self->clients[i].id, self->clients[i].name) > 0) {
-                save_backlog(self);
+            struct peer_conn *c = self->clients[i].conn;
+            if (c != NULL) {
+                arbiter_drop_conn(self, c, "timeout");
+            } else {
+                char ts[16];
+                get_timestamp(ts, sizeof(ts));
+                ds_printf(CLR_DIM "[%s] " CLR_RESET CLR_RED "- timeout: %s (id=%ld)\n" CLR_RESET,
+                          ts, self->clients[i].name, self->clients[i].id);
+                fflush(stdout);
+                remove_client_from_all_rooms(self, self->clients[i].id);
+                remove_client_at(self, i);
             }
-            drain_type(self->msqid, self->clients[i].reply_type);
-            remove_client_from_all_rooms(self, self->clients[i].id);
-            self->clients[i].session_token = 0;
-            self->clients[i].active = 0;
         }
     }
+    sweep_closed_conns(self);
 }
 
-static void print_arbiter_banner(const struct server_config *cfg, int msqid, int restored) {
+static void print_arbiter_banner(const struct server_config *cfg, int restored) {
     ds_printf(CLR_MAGENTA "╔══════════════════════════════════════════════════╗\n");
     ds_printf("║" CLR_BOLD "                DeepSpeak Arbiter                 " CLR_RESET CLR_MAGENTA "║\n");
     ds_printf("╚══════════════════════════════════════════════════╝\n" CLR_RESET);
     char ts[16];
     get_timestamp(ts, sizeof(ts));
     ds_printf(CLR_DIM "[%s] " CLR_RESET CLR_GREEN "started" CLR_RESET
-              " (msqid=%d, db=%s, heartbeat=%ds, offline_ttl=%ds, restored=%d)\n",
-              ts, msqid, cfg->db_path, cfg->heartbeat_timeout, cfg->offline_ttl, restored);
+              " (sock=%s, db=%s, heartbeat=%ds, offline_ttl=%ds, restored=%d)\n",
+              ts, cfg->socket_path, cfg->db_path, cfg->heartbeat_timeout, cfg->offline_ttl, restored);
     fflush(stdout);
 }
 
-DsArbiter *ds_arbiter_create(int msqid, const struct server_config *cfg,
+DsArbiter *ds_arbiter_create(int listen_fd, const struct server_config *cfg,
                              volatile sig_atomic_t *running_flag) {
-    if (msqid < 0 || cfg == NULL || running_flag == NULL) {
+    if (listen_fd < 0 || cfg == NULL || running_flag == NULL) {
         return NULL;
     }
     DsArbiter *self = calloc(1, sizeof(*self));
     if (self == NULL) {
         return NULL;
     }
-    self->msqid = msqid;
+    self->listen_fd = listen_fd;
+    self->epfd = -1;
     self->cfg = cfg;
     self->running = running_flag;
     self->next_id = 2;
+
+    if (set_nonblocking(listen_fd) < 0) {
+        free(self);
+        return NULL;
+    }
+    self->epfd = epoll_create1(EPOLL_CLOEXEC);
+    if (self->epfd < 0) {
+        free(self);
+        return NULL;
+    }
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN;
+    ev.data.ptr = NULL; /* sentinel for listen_fd */
+    if (epoll_ctl(self->epfd, EPOLL_CTL_ADD, listen_fd, &ev) < 0) {
+        close(self->epfd);
+        free(self);
+        return NULL;
+    }
+
     self->db = ds_db_open(cfg->db_path, cfg->seed_demo_users);
     if (self->db == NULL) {
+        close(self->epfd);
         free(self);
         return NULL;
     }
@@ -2034,31 +2500,59 @@ int ds_arbiter_run(DsArbiter *self, int ready_fd) {
         (void)w;
         close(ready_fd);
     }
-    print_arbiter_banner(self->cfg, self->msqid, restored);
+    print_arbiter_banner(self->cfg, restored);
+
+    time_t last_maint = time(NULL);
+    struct epoll_event events[MAX_EPOLL_EVENTS];
 
     while (*self->running) {
-        arbiter_tick_maintenance(self);
-
-        struct qmsg msg;
-        ssize_t n = msgrcv(self->msqid, &msg, MSG_SIZE, ARBITER_TYPE, IPC_NOWAIT);
-        if (n < 0) {
-            if (errno == ENOMSG) {
-                usleep(50000);
-                continue;
-            }
+        int nfds = epoll_wait(self->epfd, events, MAX_EPOLL_EVENTS, 1000);
+        if (nfds < 0) {
             if (errno == EINTR) {
                 continue;
             }
             break;
         }
-        arbiter_dispatch(self, &msg);
-    }
 
-    for (int i = 0; i < MAX_CLIENTS; i++) {
-        if (self->clients[i].active) {
-            salvage_messages(self, self->clients[i].id, self->clients[i].name);
+        for (int i = 0; i < nfds; i++) {
+            if (events[i].data.ptr == NULL) {
+                arbiter_handle_accept(self);
+                continue;
+            }
+            struct peer_conn *conn = (struct peer_conn *)events[i].data.ptr;
+            if (!conn->used) {
+                continue;
+            }
+            if ((events[i].events & (EPOLLERR | EPOLLHUP)) != 0 &&
+                (events[i].events & EPOLLIN) == 0) {
+                arbiter_drop_conn(self, conn, "disconnected");
+                continue;
+            }
+            if (events[i].events & EPOLLIN) {
+                arbiter_handle_conn_read(self, conn);
+            }
+            if (conn->used && (events[i].events & EPOLLOUT) != 0) {
+                if (conn_flush_tx(self, conn) < 0) {
+                    arbiter_drop_conn(self, conn, "write error");
+                }
+            }
+        }
+
+        time_t now = time(NULL);
+        if (now != last_maint) {
+            last_maint = now;
+            arbiter_tick_maintenance(self);
+        } else {
+            sweep_closed_conns(self);
         }
     }
+
+    for (int i = 0; i < self->conn_count; i++) {
+        if (self->conns[i]->used) {
+            arbiter_drop_conn(self, self->conns[i], "shutdown");
+        }
+    }
+    sweep_closed_conns(self);
     save_backlog(self);
     return 0;
 }
@@ -2067,16 +2561,32 @@ void ds_arbiter_destroy(DsArbiter *self) {
     if (self == NULL) {
         return;
     }
+    for (int i = 0; i < self->conn_count; i++) {
+        free(self->conns[i]);
+    }
+    free(self->conns);
+    free(self->clients);
+    free(self->pending);
+    for (int i = 0; i < self->room_count; i++) {
+        free(self->rooms[i].members);
+    }
+    free(self->rooms);
+    free(self->auth_limits);
     if (self->db != NULL) {
         ds_db_close(self->db);
         self->db = NULL;
     }
-    if (self->msqid >= 0) {
-        msgctl(self->msqid, IPC_RMID, NULL);
-        self->msqid = -1;
+    if (self->epfd >= 0) {
+        close(self->epfd);
+        self->epfd = -1;
+    }
+    if (self->listen_fd >= 0) {
+        close(self->listen_fd);
+        self->listen_fd = -1;
+        unlink(self->cfg->socket_path);
     }
     char ts[16];
     get_timestamp(ts, sizeof(ts));
-    ds_printf("\n" CLR_DIM "[%s] " CLR_RESET CLR_RED "stopped, backlog saved, db closed, queue removed\n" CLR_RESET, ts);
+    ds_printf("\n" CLR_DIM "[%s] " CLR_RESET CLR_RED "stopped, backlog saved, db closed, socket removed\n" CLR_RESET, ts);
     free(self);
 }

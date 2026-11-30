@@ -8,9 +8,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/ipc.h>
-#include <sys/msg.h>
-#include <sys/shm.h>
 
 void ui_scroll_if_active(DsGuiApp *app, GtkTextBuffer *buf) {
     if (app->w.chat_view == NULL || buf == NULL) {
@@ -20,9 +17,14 @@ void ui_scroll_if_active(DsGuiApp *app, GtkTextBuffer *buf) {
         return;
     }
     GtkTextIter end;
-    GtkTextMark *mark = gtk_text_buffer_get_insert(buf);
     gtk_text_buffer_get_end_iter(buf, &end);
-    gtk_text_buffer_move_mark(buf, mark, &end);
+    /* Use a dedicated mark so scrolling never moves insert away from selection_bound. */
+    GtkTextMark *mark = gtk_text_buffer_get_mark(buf, "scroll_end");
+    if (mark == NULL) {
+        mark = gtk_text_buffer_create_mark(buf, "scroll_end", &end, FALSE);
+    } else {
+        gtk_text_buffer_move_mark(buf, mark, &end);
+    }
     gtk_text_view_scroll_to_mark(GTK_TEXT_VIEW(app->w.chat_view), mark, 0.0, TRUE, 0.0, 1.0);
 }
 
@@ -74,17 +76,147 @@ void ui_append_error(DsGuiApp *app, const char *text) {
     ui_append_line_to(app, cur != NULL ? cur : app->sys_buf, "err", text, NULL);
 }
 
+static int fetch_and_decrypt_attachment(DsGuiApp *app, const char *stored, int is_e2e,
+                                        const char *peer, uint8_t **out_data, size_t *out_len,
+                                        char *err_buf, size_t err_size) {
+    if (out_data != NULL) *out_data = NULL;
+    if (out_len != NULL) *out_len = 0;
+    if (app == NULL || app->conn == NULL || stored == NULL || stored[0] == '\0' ||
+        out_data == NULL || out_len == NULL) {
+        if (err_buf != NULL && err_size > 0) snprintf(err_buf, err_size, "invalid request");
+        return -1;
+    }
+
+    int e2e_ok = 0;
+    unsigned char my_sk[E2E_SK_BYTES];
+    char cur_name[MAX_NAME];
+    pthread_mutex_lock(&app->mtx);
+    long cur_id = app->my_id;
+    uint64_t cur_tok = app->session_token;
+    e2e_ok = app->e2e_ready;
+    if (e2e_ok) {
+        memcpy(my_sk, app->my_sk, E2E_SK_BYTES);
+    }
+    snprintf(cur_name, sizeof(cur_name), "%.*s", MAX_NAME - 1, app->my_name);
+    pthread_mutex_unlock(&app->mtx);
+
+    if (cur_id <= 0) {
+        e2e_zero(my_sk, sizeof(my_sk));
+        if (err_buf != NULL && err_size > 0) snprintf(err_buf, err_size, "login first");
+        return -1;
+    }
+
+    unsigned char peer_pk[E2E_PK_BYTES];
+    if (is_e2e) {
+        if (!e2e_ok || peer == NULL || peer[0] == '\0') {
+            e2e_zero(my_sk, sizeof(my_sk));
+            if (err_buf != NULL && err_size > 0) snprintf(err_buf, err_size, "E2EE key unavailable");
+            return -1;
+        }
+        struct dialog_entry *d = find_dialog(app, peer, 0);
+        if (d != NULL) {
+            if (!ensure_dialog_peer_pk(app, d, 0) || d->pk_mismatch) {
+                e2e_zero(my_sk, sizeof(my_sk));
+                if (err_buf != NULL && err_size > 0) {
+                    snprintf(err_buf, err_size,
+                             d->pk_mismatch ? "key changed for peer (TOFU mismatch)" : "peer public key unavailable");
+                }
+                return -1;
+            }
+            memcpy(peer_pk, d->peer_pk, E2E_PK_BYTES);
+        } else {
+            if (!client_ipc_fetch_pubkey(app->conn, cur_id, cur_tok, peer, peer_pk, NULL)) {
+                e2e_zero(my_sk, sizeof(my_sk));
+                if (err_buf != NULL && err_size > 0) snprintf(err_buf, err_size, "peer public key unavailable");
+                return -1;
+            }
+            if (e2e_tofu_verify(cur_name, peer, peer_pk) == E2E_TOFU_MISMATCH) {
+                e2e_zero(my_sk, sizeof(my_sk));
+                if (err_buf != NULL && err_size > 0) snprintf(err_buf, err_size, "key changed for peer (TOFU mismatch)");
+                return -1;
+            }
+        }
+    }
+
+    struct qmsg req;
+    memset(&req, 0, sizeof(req));
+    req.cmd = CMD_FILE_GET;
+    req.sender_id = cur_id;
+    req.session_token = cur_tok;
+    snprintf(req.text, sizeof(req.text), "%.*s", MAX_TEXT - 1, stored);
+
+    struct qmsg rep;
+    uint8_t *file_buf = NULL;
+    if (ds_conn_request(app->conn, &req, NULL, &rep, &file_buf, 5000) < 0) {
+        free(file_buf);
+        e2e_zero(my_sk, sizeof(my_sk));
+        if (err_buf != NULL && err_size > 0) snprintf(err_buf, err_size, "No response from arbiter.");
+        return -1;
+    }
+    rep.text[MAX_TEXT - 1] = '\0';
+
+    long fsize = (long)rep.payload_len;
+    if (rep.target_id < 0 || file_buf == NULL || fsize <= 0 || fsize > MAX_WIRE_PAYLOAD) {
+        free(file_buf);
+        e2e_zero(my_sk, sizeof(my_sk));
+        if (err_buf != NULL && err_size > 0) {
+            snprintf(err_buf, err_size, "Download failed: %s",
+                     rep.text[0] != '\0' ? rep.text : "empty payload");
+        }
+        return -1;
+    }
+
+    if (is_e2e || e2e_is_encrypted_blob(file_buf, (size_t)fsize)) {
+        if (!e2e_ok || peer == NULL || peer[0] == '\0') {
+            e2e_zero(file_buf, (size_t)fsize);
+            free(file_buf);
+            e2e_zero(my_sk, sizeof(my_sk));
+            if (err_buf != NULL && err_size > 0) snprintf(err_buf, err_size, "Decryption failed (missing key)");
+            return -1;
+        }
+        if (!is_e2e) {
+            if (!client_ipc_fetch_pubkey(app->conn, cur_id, cur_tok, peer, peer_pk, NULL) ||
+                e2e_tofu_verify(cur_name, peer, peer_pk) == E2E_TOFU_MISMATCH) {
+                e2e_zero(file_buf, (size_t)fsize);
+                free(file_buf);
+                e2e_zero(my_sk, sizeof(my_sk));
+                if (err_buf != NULL && err_size > 0) snprintf(err_buf, err_size, "Decryption failed (key verification)");
+                return -1;
+            }
+        }
+        uint8_t *plain = NULL;
+        size_t plain_len = 0;
+        int drc = e2e_decrypt_blob(file_buf, (size_t)fsize, peer_pk, my_sk, &plain, &plain_len);
+        e2e_zero(file_buf, (size_t)fsize);
+        free(file_buf);
+        e2e_zero(my_sk, sizeof(my_sk));
+        if (drc != 0) {
+            if (err_buf != NULL && err_size > 0) snprintf(err_buf, err_size, "E2EE decryption failed");
+            return -1;
+        }
+        *out_data = plain;
+        *out_len = plain_len;
+        return 0;
+    }
+
+    e2e_zero(my_sk, sizeof(my_sk));
+    *out_data = file_buf;
+    *out_len = (size_t)fsize;
+    return 0;
+}
+
 static void on_file_download_clicked(GtkWidget *btn, gpointer data) {
     DsGuiApp *app = (DsGuiApp *)data;
     const char *stored = g_object_get_data(G_OBJECT(btn), "stored");
     const char *orig = g_object_get_data(G_OBJECT(btn), "orig");
+    const char *peer = g_object_get_data(G_OBJECT(btn), "peer");
+    int is_e2e = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(btn), "is_e2e"));
     if (app == NULL || stored == NULL || stored[0] == '\0') {
         return;
     }
 
     pthread_mutex_lock(&app->mtx);
     long cur_id = app->my_id;
-    uint64_t cur_tok = app->session_token;
     pthread_mutex_unlock(&app->mtx);
     if (cur_id <= 0) {
         ui_append_error(app, "Login first.");
@@ -112,41 +244,21 @@ static void on_file_download_clicked(GtkWidget *btn, gpointer data) {
         return;
     }
 
-    drain_type(app->msqid, app->reply_type);
-
-    struct qmsg req;
-    memset(&req, 0, sizeof(req));
-    req.mtype = ARBITER_TYPE;
-    req.cmd = CMD_FILE_GET;
-    req.sender_id = cur_id;
-    req.session_token = cur_tok;
-    req.reply_type = app->reply_type;
-    snprintf(req.text, sizeof(req.text), "%.*s", MAX_TEXT - 1, stored);
-
-    if (msgsnd(app->msqid, &req, MSG_SIZE, IPC_NOWAIT) < 0) {
-        g_free(save_path);
-        ui_append_error(app, "Failed to request file from arbiter.");
-        return;
-    }
-
-    struct qmsg rep;
-    if (ipc_wait_reply(app->msqid, app->reply_type, &rep, 200) < 0) {
-        g_free(save_path);
-        ui_append_error(app, "No response from arbiter.");
-        return;
-    }
-    rep.text[MAX_TEXT - 1] = '\0';
-
-    if (rep.target_id < 0) {
-        char err[MAX_TEXT + 32];
-        snprintf(err, sizeof(err), "Download failed: %s", rep.text);
-        ui_append_error(app, err);
-    } else if (shm_save_to_file((int)rep.target_id, rep.timestamp, save_path) == 0) {
+    uint8_t *plain_buf = NULL;
+    size_t plain_len = 0;
+    char err[MAX_TEXT + 64] = "";
+    if (fetch_and_decrypt_attachment(app, stored, is_e2e, peer, &plain_buf, &plain_len, err, sizeof(err)) != 0) {
+        ui_append_error(app, err[0] != '\0' ? err : "Download failed.");
+    } else if (ds_write_file_bytes(save_path, plain_buf, (long)plain_len, 0600) == 0) {
         char note[320];
-        snprintf(note, sizeof(note), "Saved file to %s", save_path);
+        snprintf(note, sizeof(note), "Saved%s file to %s", is_e2e ? " decrypted (E2EE)" : "", save_path);
         ui_append_sys(app, "sys", note);
     } else {
         ui_append_error(app, "Failed to save file to disk.");
+    }
+    if (plain_buf != NULL) {
+        e2e_zero(plain_buf, plain_len);
+        free(plain_buf);
     }
     g_free(save_path);
 }
@@ -167,68 +279,20 @@ static int is_image_filename(const char *name) {
            strcasecmp(dot, ".webp") == 0;
 }
 
-static GdkPixbuf *shm_fetch_pixbuf(DsGuiApp *app, const char *stored) {
-    if (stored == NULL || stored[0] == '\0' || app->msqid < 0) {
-        return NULL;
-    }
-
-    pthread_mutex_lock(&app->mtx);
-    long cur_id = app->my_id;
-    uint64_t cur_tok = app->session_token;
-    pthread_mutex_unlock(&app->mtx);
-    if (cur_id <= 0) {
-        return NULL;
-    }
-
-    drain_type(app->msqid, app->reply_type);
-
-    struct qmsg req;
-    memset(&req, 0, sizeof(req));
-    req.mtype = ARBITER_TYPE;
-    req.cmd = CMD_FILE_GET;
-    req.sender_id = cur_id;
-    req.session_token = cur_tok;
-    req.reply_type = app->reply_type;
-    snprintf(req.text, sizeof(req.text), "%.*s", MAX_TEXT - 1, stored);
-
-    if (msgsnd(app->msqid, &req, MSG_SIZE, IPC_NOWAIT) < 0) {
-        return NULL;
-    }
-
-    struct qmsg rep;
-    if (ipc_wait_reply(app->msqid, app->reply_type, &rep, 200) < 0) {
-        return NULL;
-    }
-
-    int shmid = (int)rep.target_id;
-    long fsize = rep.timestamp;
-    if (shmid < 0 || fsize <= 0 || fsize > MAX_FILE_SIZE) {
-        if (shmid >= 0) {
-            shmctl(shmid, IPC_RMID, NULL);
-        }
-        return NULL;
-    }
-
-    struct shmid_ds ds;
-    if (shmctl(shmid, IPC_STAT, &ds) < 0 || (size_t)fsize > ds.shm_segsz) {
-        shmctl(shmid, IPC_RMID, NULL);
-        return NULL;
-    }
-
-    void *ptr = shmat(shmid, NULL, SHM_RDONLY);
-    if (ptr == (void *)-1) {
-        shmctl(shmid, IPC_RMID, NULL);
+static GdkPixbuf *conn_fetch_pixbuf(DsGuiApp *app, const char *stored, int is_e2e, const char *peer) {
+    uint8_t *file_buf = NULL;
+    size_t fsize = 0;
+    if (fetch_and_decrypt_attachment(app, stored, is_e2e, peer, &file_buf, &fsize, NULL, 0) != 0) {
         return NULL;
     }
 
     GdkPixbufLoader *loader = gdk_pixbuf_loader_new();
-    gboolean ok = gdk_pixbuf_loader_write(loader, (const guchar *)ptr, (gsize)fsize, NULL);
+    gboolean ok = gdk_pixbuf_loader_write(loader, (const guchar *)file_buf, (gsize)fsize, NULL);
     if (!gdk_pixbuf_loader_close(loader, NULL)) {
         ok = FALSE;
     }
-
-    shmdt(ptr);
-    shmctl(shmid, IPC_RMID, NULL);
+    e2e_zero(file_buf, fsize);
+    free(file_buf);
 
     GdkPixbuf *result = NULL;
     if (ok) {
@@ -268,6 +332,8 @@ static void ui_attach_file_widget(DsGuiApp *app, GtkTextChildAnchor *anchor) {
     }
     const char *stored = g_object_get_data(G_OBJECT(anchor), "stored");
     const char *orig = g_object_get_data(G_OBJECT(anchor), "orig");
+    const char *peer = g_object_get_data(G_OBJECT(anchor), "peer");
+    int is_e2e = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(anchor), "is_e2e"));
     long fsize = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(anchor), "fsize"));
     if (stored == NULL || orig == NULL) {
         return;
@@ -281,7 +347,7 @@ static void ui_attach_file_widget(DsGuiApp *app, GtkTextChildAnchor *anchor) {
         GdkPixbuf *pb = g_object_get_data(G_OBJECT(anchor), "pixbuf");
         if (pb == NULL && g_object_get_data(G_OBJECT(anchor), "pb_tried") == NULL) {
             g_object_set_data(G_OBJECT(anchor), "pb_tried", GINT_TO_POINTER(1));
-            pb = shm_fetch_pixbuf(app, stored);
+            pb = conn_fetch_pixbuf(app, stored, is_e2e, peer);
             if (pb != NULL) {
                 g_object_set_data_full(G_OBJECT(anchor), "pixbuf", pb, g_object_unref);
             }
@@ -289,12 +355,12 @@ static void ui_attach_file_widget(DsGuiApp *app, GtkTextChildAnchor *anchor) {
         if (pb != NULL) {
             btn = gtk_button_new();
             gtk_style_context_add_class(gtk_widget_get_style_context(btn), "photo-btn");
-            gtk_widget_set_tooltip_text(btn, "Click to save photo");
+            gtk_widget_set_tooltip_text(btn, is_e2e ? "Click to save photo (E2EE)" : "Click to save photo");
 
             GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
             GtkWidget *img = gtk_image_new_from_pixbuf(pb);
-            char cap[160];
-            snprintf(cap, sizeof(cap), "%s (%s)", orig, sz_str);
+            char cap[168];
+            snprintf(cap, sizeof(cap), "%s%s (%s)", is_e2e ? "🔒 " : "", orig, sz_str);
             GtkWidget *lbl = gtk_label_new(cap);
             gtk_box_pack_start(GTK_BOX(box), img, FALSE, FALSE, 0);
             gtk_box_pack_start(GTK_BOX(box), lbl, FALSE, FALSE, 0);
@@ -303,15 +369,19 @@ static void ui_attach_file_widget(DsGuiApp *app, GtkTextChildAnchor *anchor) {
     }
 
     if (btn == NULL) {
-        char label[160];
-        snprintf(label, sizeof(label), "File: %s (%s)", orig, sz_str);
+        char label[168];
+        snprintf(label, sizeof(label), "%sFile: %s (%s)", is_e2e ? "🔒 " : "", orig, sz_str);
         btn = gtk_button_new_with_label(label);
         gtk_style_context_add_class(gtk_widget_get_style_context(btn), "file-btn");
-        gtk_widget_set_tooltip_text(btn, "Click to save file");
+        gtk_widget_set_tooltip_text(btn, is_e2e ? "Click to save encrypted file (E2EE)" : "Click to save file");
     }
 
     g_object_set_data_full(G_OBJECT(btn), "stored", g_strdup(stored), g_free);
     g_object_set_data_full(G_OBJECT(btn), "orig", g_strdup(orig), g_free);
+    g_object_set_data(G_OBJECT(btn), "is_e2e", GINT_TO_POINTER(is_e2e));
+    if (peer != NULL) {
+        g_object_set_data_full(G_OBJECT(btn), "peer", g_strdup(peer), g_free);
+    }
     g_signal_connect(btn, "clicked", G_CALLBACK(on_file_download_clicked), app);
 
     gtk_text_view_add_child_at_anchor(GTK_TEXT_VIEW(app->w.chat_view), btn, anchor);
@@ -339,11 +409,14 @@ static GtkTextChildAnchor *ui_insert_file_or_text(DsGuiApp *app, struct dialog_e
     char stored[96];
     char orig[96];
     long fsize = 0;
-    if (d != NULL && parse_file_marker(body, stored, sizeof(stored), &fsize, orig, sizeof(orig))) {
+    int is_e2e = 0;
+    if (d != NULL && parse_file_marker_ex(body, stored, sizeof(stored), &fsize, orig, sizeof(orig), &is_e2e)) {
         GtkTextChildAnchor *anchor = gtk_text_buffer_create_child_anchor(buf, end);
         g_object_set_data_full(G_OBJECT(anchor), "stored", g_strdup(stored), g_free);
         g_object_set_data_full(G_OBJECT(anchor), "orig", g_strdup(orig), g_free);
         g_object_set_data(G_OBJECT(anchor), "fsize", GINT_TO_POINTER((int)fsize));
+        g_object_set_data(G_OBJECT(anchor), "is_e2e", GINT_TO_POINTER(is_e2e));
+        g_object_set_data_full(G_OBJECT(anchor), "peer", g_strdup(d->peer), g_free);
         if (app->w.chat_view != NULL && gtk_text_view_get_buffer(GTK_TEXT_VIEW(app->w.chat_view)) == buf) {
             ui_attach_file_widget(app, anchor);
         }
@@ -361,19 +434,13 @@ static void ui_record_msg_slot(struct dialog_entry *d, long msg_id, int is_outgo
     if (d == NULL || ls == NULL || bs == NULL || be == NULL || le == NULL) {
         return;
     }
-    if (d->msg_count >= MAX_TRACKED_MSGS) {
-        if (d->buf != NULL) {
-            gtk_text_buffer_delete_mark(d->buf, d->msgs[0].line_start);
-            gtk_text_buffer_delete_mark(d->buf, d->msgs[0].body_start);
-            gtk_text_buffer_delete_mark(d->buf, d->msgs[0].body_end);
-            gtk_text_buffer_delete_mark(d->buf, d->msgs[0].line_end);
+    if (d->msg_count >= d->msg_cap) {
+        struct msg_slot *nb = ds_grow_array(d->msgs, &d->msg_cap,
+                                            d->msg_count + 1, 64, sizeof(*d->msgs));
+        if (nb == NULL) {
+            return;
         }
-        if (d->msgs[0].file_anchor != NULL) {
-            g_object_unref(d->msgs[0].file_anchor);
-            d->msgs[0].file_anchor = NULL;
-        }
-        memmove(&d->msgs[0], &d->msgs[1], sizeof(struct msg_slot) * (MAX_TRACKED_MSGS - 1));
-        d->msg_count = MAX_TRACKED_MSGS - 1;
+        d->msgs = nb;
     }
     struct msg_slot *s = &d->msgs[d->msg_count++];
     memset(s, 0, sizeof(*s));
@@ -458,7 +525,7 @@ void ui_apply_msg_delete(DsGuiApp *app, struct dialog_entry *d, long msg_id) {
 }
 
 void ui_append_dialog_msg_ts(DsGuiApp *app, struct dialog_entry *d, long msg_id, time_t ts_val,
-                             int is_outgoing, int is_edited,
+                             int is_outgoing, int is_edited, int read_state,
                              const char *tag_name, const char *sender_name,
                              const char *prefix, const char *body) {
     if (d == NULL || d->buf == NULL) {
@@ -509,6 +576,20 @@ void ui_append_dialog_msg_ts(DsGuiApp *app, struct dialog_entry *d, long msg_id,
     gtk_text_buffer_get_end_iter(d->buf, &end);
     GtkTextMark *be = gtk_text_buffer_create_mark(d->buf, NULL, &end, TRUE);
 
+    if (is_outgoing && read_state == 1) {
+        gtk_text_buffer_insert_with_tags_by_name(d->buf, &end, " ✓✓", -1, "ack", NULL);
+    } else if (is_outgoing && read_state == 0 && msg_id > 0) {
+        char m_start[32];
+        char m_end[32];
+        snprintf(m_start, sizeof(m_start), "ms_%ld", msg_id);
+        snprintf(m_end, sizeof(m_end), "me_%ld", msg_id);
+
+        gtk_text_buffer_create_mark(d->buf, m_start, &end, TRUE);
+        gtk_text_buffer_insert_with_tags_by_name(d->buf, &end, " ✓", -1, "time", NULL);
+        gtk_text_buffer_get_end_iter(d->buf, &end);
+        gtk_text_buffer_create_mark(d->buf, m_end, &end, TRUE);
+    }
+
     gtk_text_buffer_insert(d->buf, &end, "\n", -1);
     gtk_text_buffer_get_end_iter(d->buf, &end);
     GtkTextMark *le = gtk_text_buffer_create_mark(d->buf, NULL, &end, TRUE);
@@ -522,76 +603,25 @@ void ui_append_dialog_msg_ts(DsGuiApp *app, struct dialog_entry *d, long msg_id,
 }
 
 void ui_append_outgoing_to(DsGuiApp *app, struct dialog_entry *d, long msg_id, const char *body) {
-    if (d == NULL || d->buf == NULL) {
-        return;
-    }
-
-    char ts[16];
-    get_timestamp(ts, sizeof(ts));
-
-    GtkTextIter end;
-    gtk_text_buffer_get_end_iter(d->buf, &end);
-    GtkTextMark *ls = gtk_text_buffer_create_mark(d->buf, NULL, &end, TRUE);
-
-    char rauthor[MAX_NAME];
-    char rsnip[64];
-    const char *display_body = (body != NULL) ? body : "";
-    if (parse_reply_prefix(display_body, rauthor, sizeof(rauthor), rsnip, sizeof(rsnip), &display_body)) {
-        char qline[MAX_NAME + 80];
-        snprintf(qline, sizeof(qline), "  ↳ %s: %s\n", rauthor, rsnip);
-        gtk_text_buffer_insert_with_tags_by_name(d->buf, &end, qline, -1, "quote", NULL);
-    }
-
-    char ts_str[24];
-    snprintf(ts_str, sizeof(ts_str), "[%s] ", ts);
-    gtk_text_buffer_insert_with_tags_by_name(d->buf, &end, ts_str, -1, "time", NULL);
-    gtk_text_buffer_insert_with_tags_by_name(d->buf, &end, "you: ", -1, "outgoing", NULL);
-
-    gtk_text_buffer_get_end_iter(d->buf, &end);
-    GtkTextMark *bs = gtk_text_buffer_create_mark(d->buf, NULL, &end, TRUE);
-
-    char dummy_s[96];
-    char dummy_o[96];
-    int is_file = parse_file_marker(display_body, dummy_s, sizeof(dummy_s), NULL, dummy_o, sizeof(dummy_o));
-    GtkTextChildAnchor *anc = ui_insert_file_or_text(app, d, d->buf, &end, display_body);
-
-    gtk_text_buffer_get_end_iter(d->buf, &end);
-    GtkTextMark *be = gtk_text_buffer_create_mark(d->buf, NULL, &end, TRUE);
-
-    char m_start[32];
-    char m_end[32];
-    snprintf(m_start, sizeof(m_start), "ms_%ld", msg_id);
-    snprintf(m_end, sizeof(m_end), "me_%ld", msg_id);
-
-    gtk_text_buffer_create_mark(d->buf, m_start, &end, TRUE);
-    gtk_text_buffer_insert_with_tags_by_name(d->buf, &end, " ✓", -1, "time", NULL);
-    gtk_text_buffer_get_end_iter(d->buf, &end);
-    gtk_text_buffer_create_mark(d->buf, m_end, &end, TRUE);
-    gtk_text_buffer_insert(d->buf, &end, "\n", -1);
-
-    gtk_text_buffer_get_end_iter(d->buf, &end);
-    GtkTextMark *le = gtk_text_buffer_create_mark(d->buf, NULL, &end, TRUE);
-
-    GtkTextIter ls_it;
-    gtk_text_buffer_get_iter_at_mark(d->buf, &ls_it, ls);
-    gtk_text_buffer_apply_tag_by_name(d->buf, "msg_out", &ls_it, &end);
-
     char cur_name[MAX_NAME];
     pthread_mutex_lock(&app->mtx);
     snprintf(cur_name, sizeof(cur_name), "%.*s", MAX_NAME - 1, app->my_name);
     pthread_mutex_unlock(&app->mtx);
 
-    ui_record_msg_slot(d, msg_id, 1, is_file, cur_name, body, ls, bs, be, le, anc);
-    ui_scroll_if_active(app, d->buf);
+    ui_append_dialog_msg_ts(app, d, msg_id, 0, 1, 0, 0, "outgoing", cur_name, "you: ", body);
 }
 
 void record_unacked_id(struct dialog_entry *d, long msg_id) {
     if (d == NULL || msg_id <= 0) {
         return;
     }
-    if (d->unacked_count >= MAX_PENDING_ACKS) {
-        memmove(&d->unacked_ids[0], &d->unacked_ids[1], sizeof(long) * (MAX_PENDING_ACKS - 1));
-        d->unacked_count = MAX_PENDING_ACKS - 1;
+    if (d->unacked_count >= d->unacked_cap) {
+        long *nb = ds_grow_array(d->unacked_ids, &d->unacked_cap,
+                                 d->unacked_count + 1, 32, sizeof(*d->unacked_ids));
+        if (nb == NULL) {
+            return;
+        }
+        d->unacked_ids = nb;
     }
     d->unacked_ids[d->unacked_count++] = msg_id;
 }
@@ -602,27 +632,28 @@ void ui_mark_delivered(DsGuiApp *app, long msg_id) {
     snprintf(m_start, sizeof(m_start), "ms_%ld", msg_id);
     snprintf(m_end, sizeof(m_end), "me_%ld", msg_id);
 
-    for (int i = 0; i < MAX_DIALOGS; i++) {
-        if (!app->dialogs[i].used || app->dialogs[i].buf == NULL) {
+    for (int i = 0; i < app->dialog_count; i++) {
+        struct dialog_entry *d = app->dialogs[i];
+        if (d == NULL || d->buf == NULL) {
             continue;
         }
-        GtkTextMark *ms = gtk_text_buffer_get_mark(app->dialogs[i].buf, m_start);
-        GtkTextMark *me = gtk_text_buffer_get_mark(app->dialogs[i].buf, m_end);
+        GtkTextMark *ms = gtk_text_buffer_get_mark(d->buf, m_start);
+        GtkTextMark *me = gtk_text_buffer_get_mark(d->buf, m_end);
         if (ms != NULL && me != NULL) {
             GtkTextIter s;
             GtkTextIter e;
-            gtk_text_buffer_get_iter_at_mark(app->dialogs[i].buf, &s, ms);
-            gtk_text_buffer_get_iter_at_mark(app->dialogs[i].buf, &e, me);
-            gtk_text_buffer_delete(app->dialogs[i].buf, &s, &e);
-            gtk_text_buffer_insert_with_tags_by_name(app->dialogs[i].buf, &s, " ✓✓", -1, "ack", NULL);
-            gtk_text_buffer_delete_mark(app->dialogs[i].buf, ms);
-            gtk_text_buffer_delete_mark(app->dialogs[i].buf, me);
-            for (int j = 0; j < app->dialogs[i].unacked_count; j++) {
-                if (app->dialogs[i].unacked_ids[j] == msg_id) {
-                    for (int k = j; k < app->dialogs[i].unacked_count - 1; k++) {
-                        app->dialogs[i].unacked_ids[k] = app->dialogs[i].unacked_ids[k + 1];
+            gtk_text_buffer_get_iter_at_mark(d->buf, &s, ms);
+            gtk_text_buffer_get_iter_at_mark(d->buf, &e, me);
+            gtk_text_buffer_delete(d->buf, &s, &e);
+            gtk_text_buffer_insert_with_tags_by_name(d->buf, &s, " ✓✓", -1, "ack", NULL);
+            gtk_text_buffer_delete_mark(d->buf, ms);
+            gtk_text_buffer_delete_mark(d->buf, me);
+            for (int j = 0; j < d->unacked_count; j++) {
+                if (d->unacked_ids[j] == msg_id) {
+                    for (int k = j; k < d->unacked_count - 1; k++) {
+                        d->unacked_ids[k] = d->unacked_ids[k + 1];
                     }
-                    app->dialogs[i].unacked_count--;
+                    d->unacked_count--;
                     break;
                 }
             }
@@ -741,12 +772,13 @@ gboolean ui_typing_tick(gpointer data) {
     }
     time_t now = time(NULL);
     int need_header = 0;
-    for (int i = 0; i < MAX_DIALOGS; i++) {
-        if (app->dialogs[i].used && app->dialogs[i].typing_until > 0 && now >= app->dialogs[i].typing_until) {
-            app->dialogs[i].typing_until = 0;
-            app->dialogs[i].typing_user[0] = '\0';
-            if (app->active_is_room == app->dialogs[i].is_room &&
-                strcmp(app->active_peer, app->dialogs[i].peer) == 0) {
+    for (int i = 0; i < app->dialog_count; i++) {
+        struct dialog_entry *d = app->dialogs[i];
+        if (d != NULL && d->typing_until > 0 && now >= d->typing_until) {
+            d->typing_until = 0;
+            d->typing_user[0] = '\0';
+            if (app->active_is_room == d->is_room &&
+                strcmp(app->active_peer, d->peer) == 0) {
                 need_header = 1;
             }
         }
@@ -949,33 +981,7 @@ void on_msg_reply_activate(GtkMenuItem *item, gpointer data) {
     ui_cancel_compose(app);
 
     snprintf(app->reply_author, sizeof(app->reply_author), "%.*s", MAX_NAME - 1, app->ctx_msg_sender);
-
-    char rauthor[MAX_NAME];
-    char rsnip[64];
-    const char *src_body = app->ctx_msg_raw;
-    if (parse_reply_prefix(src_body, rauthor, sizeof(rauthor), rsnip, sizeof(rsnip), &src_body)) {
-        /* use body without nested quote */
-    }
-    char fstored[96];
-    char forig[96];
-    char clean_src[112];
-    if (parse_file_marker(src_body, fstored, sizeof(fstored), NULL, forig, sizeof(forig))) {
-        snprintf(clean_src, sizeof(clean_src), "[File: %s]", forig);
-    } else {
-        copy_utf8_safe(clean_src, sizeof(clean_src), src_body);
-    }
-
-    size_t pos = 0;
-    for (size_t i = 0; clean_src[i] != '\0' && pos + 1 < sizeof(app->reply_snippet) && pos < 44; i++) {
-        unsigned char c = (unsigned char)clean_src[i];
-        if (c == '|' || c == '[' || c == ']' || c == '\n' || c == '\r') {
-            app->reply_snippet[pos++] = ' ';
-        } else {
-            app->reply_snippet[pos++] = (char)c;
-        }
-    }
-    app->reply_snippet[pos] = '\0';
-    copy_utf8_safe(app->reply_snippet, sizeof(app->reply_snippet), app->reply_snippet);
+    ds_format_reply_snippet(app->ctx_msg_raw, app->reply_snippet, sizeof(app->reply_snippet));
 
     if (app->w.compose_lbl != NULL && app->w.compose_bar != NULL) {
         char lbl[MAX_NAME + 96];
@@ -1045,26 +1051,30 @@ void on_msg_delete_activate(GtkMenuItem *item, gpointer data) {
     char peer[MAX_NAME];
     snprintf(peer, sizeof(peer), "%.*s", MAX_NAME - 1, app->active_peer);
 
-    drain_type(app->msqid, app->reply_type);
-
     struct qmsg req;
     memset(&req, 0, sizeof(req));
-    req.mtype = ARBITER_TYPE;
     req.cmd = CMD_MSG_DELETE;
     req.sender_id = cur_id;
     req.session_token = cur_tok;
-    req.reply_type = app->reply_type;
     req.target_id = is_room ? 1 : 0;
     req.msg_id = del_id;
     snprintf(req.name, sizeof(req.name), "%.*s", MAX_NAME - 1, peer);
 
-    if (msgsnd(app->msqid, &req, MSG_SIZE, IPC_NOWAIT) < 0) {
-        ui_append_error(app, "Failed to send delete request.");
-        return;
+    const char *del_src = app->ctx_msg_raw;
+    char rauthor[MAX_NAME];
+    char rsnip[64];
+    if (parse_reply_prefix(del_src, rauthor, sizeof(rauthor), rsnip, sizeof(rsnip), &del_src)) {
+        /* strip reply prefix before checking attachment marker */
+    }
+    char del_stored[96];
+    char del_orig[96];
+    if (parse_file_marker(del_src, del_stored, sizeof(del_stored), NULL, del_orig, sizeof(del_orig)) &&
+        is_safe_stored_name(del_stored)) {
+        snprintf(req.text, sizeof(req.text), "%.*s", MAX_TEXT - 1, del_stored);
     }
 
     struct qmsg rep;
-    if (ipc_wait_reply(app->msqid, app->reply_type, &rep, 200) < 0) {
+    if (ds_conn_request(app->conn, &req, NULL, &rep, NULL, 2000) < 0) {
         ui_append_error(app, "No response from arbiter.");
         return;
     }
@@ -1094,25 +1104,18 @@ static void send_room_pin_text(DsGuiApp *app, const char *room, const char *pin_
         return;
     }
 
-    drain_type(app->msqid, app->reply_type);
     struct qmsg req;
     memset(&req, 0, sizeof(req));
-    req.mtype = ARBITER_TYPE;
     req.cmd = CMD_ROOM_PIN;
     req.sender_id = cur_id;
     req.session_token = cur_tok;
-    req.reply_type = app->reply_type;
     snprintf(req.name, sizeof(req.name), "%.*s", MAX_NAME - 1, room);
     if (pin_text != NULL && pin_text[0] != '\0') {
         copy_utf8_safe(req.text, sizeof(req.text), pin_text);
     }
 
-    if (msgsnd(app->msqid, &req, MSG_SIZE, IPC_NOWAIT) < 0) {
-        ui_append_error(app, "Failed to send pin request.");
-        return;
-    }
     struct qmsg rep;
-    if (ipc_wait_reply(app->msqid, app->reply_type, &rep, 200) < 0) {
+    if (ds_conn_request(app->conn, &req, NULL, &rep, NULL, 2000) < 0) {
         ui_append_error(app, "No response from arbiter.");
         return;
     }
@@ -1486,14 +1489,11 @@ void on_send_clicked(GtkWidget *widget, gpointer data) {
             copy_utf8_safe(final_text, sizeof(final_text), text);
         }
 
-        drain_type(app->msqid, app->reply_type);
         struct qmsg req;
         memset(&req, 0, sizeof(req));
-        req.mtype = ARBITER_TYPE;
         req.cmd = CMD_MSG_EDIT;
         req.sender_id = cur_id;
         req.session_token = cur_tok;
-        req.reply_type = app->reply_type;
         req.target_id = app->active_is_room ? 1 : 0;
         req.msg_id = app->edit_msg_id;
         snprintf(req.name, sizeof(req.name), "%.*s", MAX_NAME - 1, app->active_peer);
@@ -1507,12 +1507,8 @@ void on_send_clicked(GtkWidget *widget, gpointer data) {
             copy_utf8_safe(req.text, sizeof(req.text), final_text);
         }
 
-        if (msgsnd(app->msqid, &req, MSG_SIZE, IPC_NOWAIT) < 0) {
-            ui_append_error(app, "Failed to send edit.");
-            return;
-        }
         struct qmsg rep;
-        if (ipc_wait_reply(app->msqid, app->reply_type, &rep, 200) < 0) {
+        if (ds_conn_request(app->conn, &req, NULL, &rep, NULL, 2000) < 0) {
             ui_append_error(app, "No response from arbiter.");
             return;
         }
@@ -1545,27 +1541,17 @@ void on_send_clicked(GtkWidget *widget, gpointer data) {
         const char *rname = app->active_peer;
         long msg_id = app->next_msg_id++;
 
-        drain_type(app->msqid, app->reply_type);
         struct qmsg req;
         memset(&req, 0, sizeof(req));
-        req.mtype = ARBITER_TYPE;
         req.cmd = CMD_ROOM_MSG;
         req.sender_id = cur_id;
         req.msg_id = msg_id;
         req.session_token = cur_tok;
-        req.reply_type = app->reply_type;
         snprintf(req.name, sizeof(req.name), "%.*s", MAX_NAME - 2, rname);
         copy_utf8_safe(req.text, sizeof(req.text), payload);
 
-        if (msgsnd(app->msqid, &req, MSG_SIZE, IPC_NOWAIT) < 0) {
-            ui_append_error(app, errno == EAGAIN
-                ? "Message queue is full, try again."
-                : "Failed to send room message.");
-            return;
-        }
-
         struct qmsg rep;
-        if (ipc_wait_reply(app->msqid, app->reply_type, &rep, 200) < 0) {
+        if (ds_conn_request(app->conn, &req, NULL, &rep, NULL, 2000) < 0) {
             ui_append_error(app, "No response from arbiter.");
             return;
         }
@@ -1609,12 +1595,10 @@ void on_send_clicked(GtkWidget *widget, gpointer data) {
 
     struct qmsg chat;
     memset(&chat, 0, sizeof(chat));
-    chat.mtype = ARBITER_TYPE;
     chat.cmd = CMD_CHAT;
     chat.sender_id = cur_id;
     chat.msg_id = msg_id;
     chat.session_token = cur_tok;
-    chat.reply_type = app->reply_type;
     snprintf(chat.name, sizeof(chat.name), "%.*s", MAX_NAME - 1, target);
     snprintf(chat.sender_name, sizeof(chat.sender_name), "%.*s", MAX_NAME - 1, cur_name);
 
@@ -1627,16 +1611,8 @@ void on_send_clicked(GtkWidget *widget, gpointer data) {
         return;
     }
 
-    drain_type(app->msqid, app->reply_type);
-    if (msgsnd(app->msqid, &chat, MSG_SIZE, IPC_NOWAIT) < 0) {
-        ui_append_error(app, errno == EAGAIN
-            ? "Message queue is full, try again."
-            : "Failed to send message.");
-        return;
-    }
-
     struct qmsg rep;
-    if (ipc_wait_reply(app->msqid, app->reply_type, &rep, 200) < 0) {
+    if (ds_conn_request(app->conn, &chat, NULL, &rep, NULL, 2000) < 0) {
         ui_append_error(app, "No response from arbiter.");
         return;
     }
@@ -1725,10 +1701,10 @@ static void do_send_attachment(DsGuiApp *app, int images_only) {
         return;
     }
 
+    uint8_t *file_buf = NULL;
     long fsize = 0;
     char err[64] = "";
-    int shmid = shm_alloc_from_file(fpath, app->srv_cfg.ipc_mode, &fsize, err, sizeof(err));
-    if (shmid < 0) {
+    if (ds_read_file_bytes_limited(fpath, MAX_FILE_SIZE, &file_buf, &fsize, err, sizeof(err)) != 0) {
         char msg[128];
         snprintf(msg, sizeof(msg), "File error: %s", err);
         ui_append_error(app, msg);
@@ -1740,54 +1716,131 @@ static void do_send_attachment(DsGuiApp *app, int images_only) {
     sanitize_filename(fpath, fname, sizeof(fname));
     g_free(fpath);
 
-    long msg_id = app->next_msg_id++;
-    drain_type(app->msqid, app->reply_type);
+    pthread_mutex_lock(&app->mtx);
+    int e2e_ok = app->e2e_ready;
+    unsigned char my_sk[E2E_SK_BYTES];
+    if (e2e_ok) {
+        memcpy(my_sk, app->my_sk, E2E_SK_BYTES);
+    }
+    pthread_mutex_unlock(&app->mtx);
 
-    struct qmsg req;
-    memset(&req, 0, sizeof(req));
-    req.mtype = ARBITER_TYPE;
-    req.cmd = CMD_FILE_SEND;
-    req.sender_id = cur_id;
-    req.msg_id = msg_id;
-    req.session_token = cur_tok;
-    req.reply_type = app->reply_type;
-    req.target_id = shmid;
-    req.timestamp = fsize;
-    snprintf(req.name, sizeof(req.name), "%.*s", MAX_NAME - 1, target);
-    snprintf(req.sender_name, sizeof(req.sender_name), "%.*s", MAX_NAME - 1, cur_name);
-    snprintf(req.text, sizeof(req.text), "%.*s", MAX_TEXT - 1, fname);
-
-    if (msgsnd(app->msqid, &req, MSG_SIZE, IPC_NOWAIT) < 0) {
-        shmctl(shmid, IPC_RMID, NULL);
-        ui_append_error(app, errno == EAGAIN
-            ? "Message queue is full, try again."
-            : "Failed to send file.");
+    int use_e2e = (!is_room && !is_debug_username(cur_name) && !is_debug_username(peer));
+    struct dialog_entry *d = get_or_create_dialog(app, peer, is_room);
+    if (d == NULL) {
+        e2e_zero(file_buf, (size_t)fsize);
+        free(file_buf);
+        e2e_zero(my_sk, sizeof(my_sk));
         return;
     }
 
+    uint8_t *upload_buf = file_buf;
+    size_t upload_len = (size_t)fsize;
+    if (use_e2e) {
+        if (!e2e_ok || !ensure_dialog_peer_pk(app, d, 0) || d->pk_mismatch) {
+            e2e_zero(file_buf, (size_t)fsize);
+            free(file_buf);
+            e2e_zero(my_sk, sizeof(my_sk));
+            if (d->pk_mismatch) {
+                ui_append_error(app, "Key mismatch (TOFU)! File NOT sent. Trust the new key via header info first.");
+            } else {
+                ui_append_error(app, "Recipient public key unavailable; file not sent in plaintext.");
+            }
+            return;
+        }
+        uint8_t *enc_buf = NULL;
+        size_t enc_len = 0;
+        if (e2e_encrypt_blob(file_buf, (size_t)fsize, d->peer_pk, my_sk, &enc_buf, &enc_len) != 0) {
+            e2e_zero(file_buf, (size_t)fsize);
+            free(file_buf);
+            e2e_zero(my_sk, sizeof(my_sk));
+            ui_append_error(app, "Failed to encrypt attachment.");
+            return;
+        }
+        e2e_zero(file_buf, (size_t)fsize);
+        free(file_buf);
+        upload_buf = enc_buf;
+        upload_len = enc_len;
+    }
+
+    long msg_id = app->next_msg_id++;
+
+    struct qmsg req;
+    memset(&req, 0, sizeof(req));
+    req.cmd = CMD_FILE_SEND;
+    req.sender_id = cur_id;
+    req.target_id = use_e2e ? 1 : 0;
+    req.msg_id = msg_id;
+    req.session_token = cur_tok;
+    req.timestamp = (long)upload_len;
+    req.payload_len = (uint32_t)upload_len;
+    snprintf(req.name, sizeof(req.name), "%.*s", MAX_NAME - 1, target);
+    snprintf(req.sender_name, sizeof(req.sender_name), "%.*s", MAX_NAME - 1, cur_name);
+    snprintf(req.text, sizeof(req.text), "%.*s", MAX_TEXT - 1, use_e2e ? "encrypted.bin" : fname);
+
     struct qmsg rep;
-    if (ipc_wait_reply(app->msqid, app->reply_type, &rep, 200) < 0) {
-        shmctl(shmid, IPC_RMID, NULL);
+    int rrc = ds_conn_request(app->conn, &req, upload_buf, &rep, NULL, 5000);
+    e2e_zero(upload_buf, upload_len);
+    free(upload_buf);
+    if (rrc < 0) {
+        e2e_zero(my_sk, sizeof(my_sk));
         ui_append_error(app, "No response from arbiter.");
         return;
     }
     rep.text[MAX_TEXT - 1] = '\0';
 
     if (rep.target_id < 0) {
+        e2e_zero(my_sk, sizeof(my_sk));
         char emsg[MAX_TEXT + 32];
         snprintf(emsg, sizeof(emsg), "File send failed: %s", rep.text);
         ui_append_error(app, emsg);
         return;
     }
 
-    struct dialog_entry *d = get_or_create_dialog(app, peer, is_room);
-    if (d == NULL) {
-        return;
+    char display_marker[MAX_TEXT];
+    long eff_id = (rep.msg_id > 0) ? rep.msg_id : msg_id;
+    int online = (rep.target_id > 0);
+
+    if (use_e2e) {
+        format_file_marker(display_marker, sizeof(display_marker), 1, rep.text, fsize, fname);
+
+        struct qmsg chat_req;
+        memset(&chat_req, 0, sizeof(chat_req));
+        chat_req.cmd = CMD_CHAT;
+        chat_req.sender_id = cur_id;
+        chat_req.msg_id = msg_id;
+        chat_req.session_token = cur_tok;
+        snprintf(chat_req.name, sizeof(chat_req.name), "%.*s", MAX_NAME - 1, peer);
+        snprintf(chat_req.sender_name, sizeof(chat_req.sender_name), "%.*s", MAX_NAME - 1, cur_name);
+        if (e2e_encrypt_dm(display_marker, d->peer_pk, my_sk, chat_req.text, sizeof(chat_req.text)) != 0) {
+            e2e_zero(my_sk, sizeof(my_sk));
+            ui_append_error(app, "Failed to encrypt attachment marker.");
+            return;
+        }
+        e2e_zero(my_sk, sizeof(my_sk));
+
+        struct qmsg chat_rep;
+        if (ds_conn_request(app->conn, &chat_req, NULL, &chat_rep, NULL, 3000) < 0) {
+            ui_append_error(app, "No response from arbiter sending file message.");
+            return;
+        }
+        chat_rep.text[MAX_TEXT - 1] = '\0';
+        if (chat_rep.target_id < 0) {
+            char emsg[MAX_TEXT + 32];
+            snprintf(emsg, sizeof(emsg), "File send failed: %s", chat_rep.text);
+            ui_append_error(app, emsg);
+            return;
+        }
+        eff_id = (chat_rep.msg_id > 0) ? chat_rep.msg_id : msg_id;
+        online = (chat_rep.target_id > 0);
+    } else {
+        e2e_zero(my_sk, sizeof(my_sk));
+        copy_utf8_safe(display_marker, sizeof(display_marker), rep.text);
     }
+
     if (is_room) {
         d->joined = 1;
     } else {
-        d->online = (rep.target_id > 0);
+        d->online = online;
     }
 
     if (app->active_is_room != is_room || strcmp(app->active_peer, d->peer) != 0) {
@@ -1796,8 +1849,7 @@ static void do_send_attachment(DsGuiApp *app, int images_only) {
         ui_update_chat_header(app);
     }
 
-    long eff_id = (rep.msg_id > 0) ? rep.msg_id : msg_id;
-    ui_append_outgoing_to(app, d, eff_id, rep.text);
+    ui_append_outgoing_to(app, d, eff_id, display_marker);
     if (!is_room) {
         record_unacked_id(d, eff_id);
     }

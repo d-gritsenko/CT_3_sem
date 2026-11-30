@@ -1,5 +1,4 @@
-queue_key_path = /run/deepspeak
-queue_key_proj = Q
+socket_path = /run/deepspeak/arbiter.sock
 ipc_mode = 0660
 
 db_path = /var/lib/deepspeak/users.db

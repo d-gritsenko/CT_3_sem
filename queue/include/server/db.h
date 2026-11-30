@@ -37,6 +37,12 @@ int ds_db_verify_user(DsDatabase *db, const char *username, const char *password
 
 int ds_db_user_exists(DsDatabase *db, const char *username);
 int ds_db_set_theme(DsDatabase *db, const char *username, int theme_id);
+int ds_db_set_geometry(DsDatabase *db, const char *username,
+                       double x_rel, double y_rel, double w_rel, double h_rel,
+                       int font_size);
+int ds_db_get_geometry(DsDatabase *db, const char *username,
+                       int *out_has_geom, double *out_x_rel, double *out_y_rel,
+                       double *out_w_rel, double *out_h_rel, int *out_font_size);
 
 int ds_db_set_pubkey(DsDatabase *db, const char *username, const char *pubkey_hex);
 int ds_db_get_pubkey(DsDatabase *db, const char *username, char *out_hex, size_t out_size);
@@ -45,18 +51,25 @@ long ds_db_save_dm(DsDatabase *db, const char *sender, const char *receiver,
                    const char *text, time_t ts);
 int ds_db_load_dm_history(DsDatabase *db, const char *username, const char *peer_filter,
                           struct db_msg_record *out, int max_count);
+int ds_db_load_dm_history_dyn(DsDatabase *db, const char *username, const char *peer_filter,
+                              int max_count, struct db_msg_record **out, int *out_count);
 int ds_db_delete_dm_for_user(DsDatabase *db, const char *username, const char *peer);
 int ds_db_mark_dm_read(DsDatabase *db, const char *username, const char *peer);
+int ds_db_mark_dm_msg_read(DsDatabase *db, const char *receiver, const char *sender, long msg_id);
 
 int ds_db_room_add_member(DsDatabase *db, const char *room, const char *username);
 int ds_db_room_remove_member(DsDatabase *db, const char *room, const char *username);
 int ds_db_load_user_rooms(DsDatabase *db, const char *username,
                           char rooms_out[][MAX_NAME], int max_rooms);
+int ds_db_load_user_rooms_dyn(DsDatabase *db, const char *username,
+                              char (**rooms_out)[MAX_NAME], int *out_count);
 
 long ds_db_save_room_msg(DsDatabase *db, const char *room, const char *sender,
                          const char *text, time_t ts);
 int ds_db_load_room_history(DsDatabase *db, const char *room, const char *username,
                             struct db_msg_record *out, int max_count);
+int ds_db_load_room_history_dyn(DsDatabase *db, const char *room, const char *username,
+                                int max_count, struct db_msg_record **out, int *out_count);
 int ds_db_delete_room_for_user(DsDatabase *db, const char *username, const char *room,
                                int remaining_active_members);
 int ds_db_mark_room_read(DsDatabase *db, const char *username, const char *room);
@@ -74,6 +87,8 @@ int ds_db_room_set_topic(DsDatabase *db, const char *room, const char *topic);
 int ds_db_room_set_pin(DsDatabase *db, const char *room, const char *pinned_text);
 int ds_db_room_load_members(DsDatabase *db, const char *room,
                             char members_out[][MAX_NAME], int max_members);
+int ds_db_room_load_members_dyn(DsDatabase *db, const char *room,
+                                char (**members_out)[MAX_NAME], int *out_count);
 
 int ds_db_register_file(DsDatabase *db, const char *stored_name, int is_room,
                         const char *owner, const char *target, time_t ts);

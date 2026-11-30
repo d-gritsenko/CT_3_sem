@@ -7,13 +7,10 @@
 #include <stdint.h>
 #include <time.h>
 
+#include "common/client_ipc.h"
 #include "common/config.h"
 #include "common/crypto.h"
 #include "common/protocol.h"
-
-#define MAX_DIALOGS (MAX_CLIENTS + MAX_ROOMS + 8)
-#define MAX_PENDING_ACKS 128
-#define MAX_TRACKED_MSGS 256
 
 typedef struct DsGuiApp DsGuiApp;
 
@@ -44,6 +41,7 @@ struct ui_event {
     char room[MAX_NAME];
     char sender[MAX_NAME];
     char text[MAX_TEXT];
+    char *dyn_text;
 };
 
 struct pending_ack {
@@ -65,7 +63,6 @@ struct msg_slot {
 };
 
 struct dialog_entry {
-    int used;
     int is_room;
     int online;
     int joined;
@@ -73,14 +70,17 @@ struct dialog_entry {
     int unread;
     char peer[MAX_NAME];
     GtkTextBuffer *buf;
-    struct pending_ack pending_acks[MAX_PENDING_ACKS];
+    struct pending_ack *pending_acks;
     int pending_ack_count;
-    long unacked_ids[MAX_PENDING_ACKS];
+    int pending_ack_cap;
+    long *unacked_ids;
     int unacked_count;
+    int unacked_cap;
     char typing_user[MAX_NAME];
     time_t typing_until;
-    struct msg_slot msgs[MAX_TRACKED_MSGS];
+    struct msg_slot *msgs;
     int msg_count;
+    int msg_cap;
     char owner[MAX_NAME];
     char topic[MAX_TEXT];
     char pinned[MAX_TEXT];
@@ -193,14 +193,19 @@ struct DsGuiApp {
     struct client_config cli_cfg;
     int in_chat_mode;
     gint64 geom_lock_until;
+    guint geom_restore_id;
+    guint geom_restore_timer_id;
+    guint geom_save_timer_id;
+    int target_x;
+    int target_y;
+    int target_w;
+    int target_h;
     int suppress_scale_save;
 
-    int msqid;
+    DsClientConn *conn;
     long my_id;
     uint64_t session_token;
     int is_debug;
-    long reply_type;
-    long who_reply_type;
     long next_msg_id;
     char my_name[MAX_NAME];
 
@@ -236,14 +241,18 @@ struct DsGuiApp {
     int search_cur;
 
     GtkTextBuffer *sys_buf;
-    struct dialog_entry dialogs[MAX_DIALOGS];
+    struct dialog_entry **dialogs;
+    int dialog_count;
+    int dialog_cap;
     char active_peer[MAX_NAME];
     int active_is_room;
 
-    char online_users[MAX_CLIENTS][MAX_NAME];
+    char (*online_users)[MAX_NAME];
     int online_count;
-    struct room_list_item rooms_cache[MAX_ROOMS];
+    int online_cap;
+    struct room_list_item *rooms_cache;
     int rooms_cache_count;
+    int rooms_cache_cap;
 
     struct DsGuiWidgets w;
 };
@@ -268,6 +277,10 @@ int compute_auto_font_size(int width, int height);
 void on_scale_changed(GtkComboBox *combo, gpointer data);
 void capture_chat_geometry_from_window(DsGuiApp *app);
 void save_current_client_config(DsGuiApp *app);
+void schedule_client_config_save(DsGuiApp *app);
+void cancel_pending_geom_save(DsGuiApp *app);
+void cancel_pending_geom_restore(DsGuiApp *app);
+void load_user_client_config(DsGuiApp *app, const char *name, int is_debug, struct client_config *cfg);
 void apply_auth_window_geometry(DsGuiApp *app);
 void apply_chat_window_geometry(DsGuiApp *app, const struct client_config *cfg);
 void update_chat_column_margins(DsGuiApp *app, int win_w);
@@ -317,7 +330,7 @@ void ui_append_line_to(DsGuiApp *app, GtkTextBuffer *buf,
 void ui_append_sys(DsGuiApp *app, const char *tag_name, const char *text);
 void ui_append_error(DsGuiApp *app, const char *text);
 void ui_append_dialog_msg_ts(DsGuiApp *app, struct dialog_entry *d, long msg_id, time_t ts_val,
-                             int is_outgoing, int is_edited,
+                             int is_outgoing, int is_edited, int read_state,
                              const char *tag_name, const char *sender_name,
                              const char *prefix, const char *body);
 void ui_append_outgoing_to(DsGuiApp *app, struct dialog_entry *d, long msg_id, const char *body);

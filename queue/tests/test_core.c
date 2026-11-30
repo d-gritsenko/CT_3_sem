@@ -92,11 +92,19 @@ static void test_protocol_helpers(void) {
     char stored[64];
     char orig[64];
     long fsize = 0;
-    ASSERT_EQ_INT(parse_file_marker("[[FILE:s1.bin|4096|report.pdf]]",
-                                    stored, sizeof(stored), &fsize, orig, sizeof(orig)), 1);
+    int is_e2e_file = -1;
+    ASSERT_EQ_INT(parse_file_marker_ex("[[FILE:s1.bin|4096|report.pdf]]",
+                                       stored, sizeof(stored), &fsize, orig, sizeof(orig), &is_e2e_file), 1);
     ASSERT_STREQ(stored, "s1.bin");
     ASSERT_EQ_INT(fsize, 4096);
     ASSERT_STREQ(orig, "report.pdf");
+    ASSERT_EQ_INT(is_e2e_file, 0);
+    ASSERT_EQ_INT(parse_file_marker_ex("[[E2EF:s2.bin|2048|secret.png]]",
+                                       stored, sizeof(stored), &fsize, orig, sizeof(orig), &is_e2e_file), 1);
+    ASSERT_STREQ(stored, "s2.bin");
+    ASSERT_EQ_INT(fsize, 2048);
+    ASSERT_STREQ(orig, "secret.png");
+    ASSERT_EQ_INT(is_e2e_file, 1);
     ASSERT_EQ_INT(parse_file_marker("hello world", stored, sizeof(stored), &fsize, orig, sizeof(orig)), 0);
 
     char rauthor[MAX_NAME];
@@ -107,6 +115,29 @@ static void test_protocol_helpers(void) {
     ASSERT_STREQ(rauthor, "bob");
     ASSERT_STREQ(rsnip, "hi there");
     ASSERT_STREQ(rest, "sure!");
+
+    char snip[64];
+    ds_format_reply_snippet("[[REPLY:bob|old]]hello|world[1]", snip, sizeof(snip));
+    ASSERT_STREQ(snip, "hello world 1 ");
+    ds_format_reply_snippet("[[E2EF:9_f.png|123|pic.png]]", snip, sizeof(snip));
+    ASSERT_STREQ(snip, " File: pic.png ");
+
+    int *dyn = NULL;
+    int dyn_cap = 0;
+    for (int i = 0; i < 300; i++) {
+        int *nb = ds_grow_array(dyn, &dyn_cap, i + 1, 8, sizeof(*dyn));
+        ASSERT_TRUE(nb != NULL);
+        dyn = nb;
+        dyn[i] = i * 3;
+    }
+    ASSERT_TRUE(dyn_cap >= 300);
+    ASSERT_EQ_INT(dyn[299], 299 * 3);
+    free(dyn);
+
+    ASSERT_EQ_INT(ds_theme_find_by_name("0"), 0);
+    ASSERT_EQ_INT(ds_theme_find_by_name("nord"), 1);
+    ASSERT_EQ_INT(ds_theme_find_by_name("Tokyo Night"), 3);
+    ASSERT_EQ_INT(ds_theme_find_by_name("nonexistent"), -1);
 }
 
 static void test_config_and_crypto(void) {
@@ -117,8 +148,35 @@ static void test_config_and_crypto(void) {
 
     struct server_config scfg;
     server_config_defaults(&scfg);
+    ASSERT_STREQ(scfg.socket_path, "/tmp/deepspeak_arbiter.sock");
     ASSERT_EQ_INT(scfg.ipc_mode, 0600);
     ASSERT_TRUE(scfg.heartbeat_interval > 0);
+
+    /* server_config_load & file byte roundtrip */
+    char conf_path[256];
+    char bin_in[256];
+    char bin_out[256];
+    snprintf(conf_path, sizeof(conf_path), "%s/srv.conf", tmp_home);
+    snprintf(bin_in, sizeof(bin_in), "%s/sample.bin", tmp_home);
+    snprintf(bin_out, sizeof(bin_out), "%s/out.bin", tmp_home);
+
+    FILE *cfp = fopen(conf_path, "w");
+    ASSERT_TRUE(cfp != NULL);
+    fprintf(cfp, "socket_path = %s/arb.sock\nipc_mode = 0660\n", tmp_home);
+    fclose(cfp);
+    ASSERT_EQ_INT(server_config_load(conf_path, &scfg), 0);
+    ASSERT_EQ_INT(scfg.ipc_mode, 0660);
+
+    const uint8_t sample_bytes[] = { 0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x42 };
+    ASSERT_EQ_INT(ds_write_file_bytes(bin_in, sample_bytes, sizeof(sample_bytes), 0600), 0);
+    uint8_t *read_buf = NULL;
+    long read_sz = 0;
+    char ferr[64] = "";
+    ASSERT_EQ_INT(ds_read_file_bytes(bin_in, &read_buf, &read_sz, ferr, sizeof(ferr)), 0);
+    ASSERT_EQ_INT(read_sz, (long)sizeof(sample_bytes));
+    ASSERT_EQ_INT(memcmp(read_buf, sample_bytes, sizeof(sample_bytes)), 0);
+    ASSERT_EQ_INT(ds_write_file_bytes(bin_out, read_buf, read_sz, 0600), 0);
+    free(read_buf);
 
     struct client_config ccfg;
     client_config_defaults(&ccfg);
@@ -133,6 +191,16 @@ static void test_config_and_crypto(void) {
     ASSERT_EQ_INT(client_config_load("alice", &loaded), 0);
     ASSERT_EQ_INT(loaded.has_geometry, 1);
     ASSERT_EQ_INT(loaded.manual_font_size, 14);
+
+    char packed_geom[128] = "";
+    ASSERT_EQ_INT(client_config_pack_geom(&loaded, packed_geom, sizeof(packed_geom)), 0);
+    struct client_config unpacked;
+    client_config_defaults(&unpacked);
+    ASSERT_EQ_INT(client_config_unpack_geom(packed_geom, &unpacked), 0);
+    ASSERT_EQ_INT(unpacked.has_geometry, 1);
+    ASSERT_EQ_INT(unpacked.manual_font_size, 14);
+    ASSERT_TRUE(unpacked.x_rel > 0.24 && unpacked.x_rel < 0.26);
+    ASSERT_TRUE(unpacked.w_rel > 0.49 && unpacked.w_rel < 0.51);
 
     ASSERT_EQ_INT(e2e_init(), 0);
 
@@ -170,6 +238,44 @@ static void test_config_and_crypto(void) {
     size_t wlen = strlen(wire);
     wire[wlen - 3] ^= 0x01;
     ASSERT_TRUE(e2e_decrypt_dm(wire, pk_a, sk_b, plain, sizeof(plain)) != 0);
+
+    /* E2EE binary blob encryption & decryption (both recipient and sender) */
+    const uint8_t raw_blob[] = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0xFF, 0x42, 0x19 };
+    uint8_t *enc_blob = NULL;
+    size_t enc_len = 0;
+    ASSERT_EQ_INT(e2e_encrypt_blob(raw_blob, sizeof(raw_blob), pk_b, sk_a, &enc_blob, &enc_len), 0);
+    ASSERT_TRUE(enc_blob != NULL);
+    ASSERT_EQ_INT((long)enc_len, (long)(sizeof(raw_blob) + E2E_FILE_OVERHEAD));
+    ASSERT_EQ_INT(e2e_is_encrypted_blob(enc_blob, enc_len), 1);
+    ASSERT_EQ_INT(e2e_is_encrypted_blob(raw_blob, sizeof(raw_blob)), 0);
+
+    uint8_t *dec_bob = NULL;
+    size_t dec_bob_len = 0;
+    ASSERT_EQ_INT(e2e_decrypt_blob(enc_blob, enc_len, pk_a, sk_b, &dec_bob, &dec_bob_len), 0);
+    ASSERT_EQ_INT((long)dec_bob_len, (long)sizeof(raw_blob));
+    ASSERT_EQ_INT(memcmp(dec_bob, raw_blob, sizeof(raw_blob)), 0);
+    free(dec_bob);
+
+    uint8_t *dec_alice = NULL;
+    size_t dec_alice_len = 0;
+    ASSERT_EQ_INT(e2e_decrypt_blob(enc_blob, enc_len, pk_b, sk_a, &dec_alice, &dec_alice_len), 0);
+    ASSERT_EQ_INT((long)dec_alice_len, (long)sizeof(raw_blob));
+    ASSERT_EQ_INT(memcmp(dec_alice, raw_blob, sizeof(raw_blob)), 0);
+    free(dec_alice);
+
+    /* Tampered blob & wrong key must fail authentication */
+    enc_blob[enc_len - 1] ^= 0x80;
+    uint8_t *dec_bad = NULL;
+    size_t dec_bad_len = 0;
+    ASSERT_TRUE(e2e_decrypt_blob(enc_blob, enc_len, pk_a, sk_b, &dec_bad, &dec_bad_len) != 0);
+    ASSERT_TRUE(dec_bad == NULL);
+    enc_blob[enc_len - 1] ^= 0x80;
+
+    unsigned char wrong_sk[E2E_SK_BYTES];
+    memset(wrong_sk, 0x33, sizeof(wrong_sk));
+    ASSERT_TRUE(e2e_decrypt_blob(enc_blob, enc_len, pk_a, wrong_sk, &dec_bad, &dec_bad_len) != 0);
+    ASSERT_TRUE(dec_bad == NULL);
+    free(enc_blob);
 
     /* Symmetric fingerprint */
     char fp1[64], fp2[64];
@@ -211,6 +317,19 @@ static void test_database_oop(void) {
     ASSERT_EQ_INT(ds_db_verify_user(db, "alice", "pass1234", &theme_id, err, sizeof(err)), 0);
     ASSERT_EQ_INT(theme_id, 3);
 
+    int db_has_g = -1, db_fs = -1;
+    double db_xr = 0.0, db_yr = 0.0, db_wr = 0.0, db_hr = 0.0;
+    ASSERT_EQ_INT(ds_db_get_geometry(db, "alice", &db_has_g, &db_xr, &db_yr, &db_wr, &db_hr, &db_fs), 0);
+    ASSERT_EQ_INT(db_has_g, 0);
+    ASSERT_EQ_INT(ds_db_set_geometry(db, "alice", 0.625, 0.125, 0.35, 0.75, 12), 0);
+    ASSERT_EQ_INT(ds_db_get_geometry(db, "alice", &db_has_g, &db_xr, &db_yr, &db_wr, &db_hr, &db_fs), 0);
+    ASSERT_EQ_INT(db_has_g, 1);
+    ASSERT_EQ_INT(db_fs, 12);
+    ASSERT_TRUE(db_xr > 0.62 && db_xr < 0.63);
+    ASSERT_TRUE(db_yr > 0.12 && db_yr < 0.13);
+    ASSERT_TRUE(db_wr > 0.34 && db_wr < 0.36);
+    ASSERT_TRUE(db_hr > 0.74 && db_hr < 0.76);
+
     ASSERT_EQ_INT(ds_db_set_pubkey(db, "alice", "0123456789abcdef"), 0);
     char pk_out[E2E_PK_HEX_SIZE];
     ASSERT_EQ_INT(ds_db_get_pubkey(db, "alice", pk_out, sizeof(pk_out)), 0);
@@ -221,14 +340,22 @@ static void test_database_oop(void) {
     ASSERT_TRUE(dm_id > 0);
 
     struct db_msg_record recs[8];
-    int n = ds_db_load_dm_history(db, "bob", "alice", recs, 8);
+    int n = ds_db_load_dm_history(db, "alice", "bob", recs, 8);
+    ASSERT_EQ_INT(n, 1);
+    ASSERT_EQ_INT(recs[0].is_unread, 1);
+
+    n = ds_db_load_dm_history(db, "bob", "alice", recs, 8);
     ASSERT_EQ_INT(n, 1);
     ASSERT_EQ_INT(recs[0].id, dm_id);
     ASSERT_EQ_INT(recs[0].is_unread, 1);
     ASSERT_STREQ(recs[0].text, "hello bob");
 
-    ASSERT_EQ_INT(ds_db_mark_dm_read(db, "bob", "alice"), 1);
+    ASSERT_EQ_INT(ds_db_mark_dm_msg_read(db, "bob", "alice", dm_id), 1);
     n = ds_db_load_dm_history(db, "bob", "alice", recs, 8);
+    ASSERT_EQ_INT(n, 1);
+    ASSERT_EQ_INT(recs[0].is_unread, 0);
+
+    n = ds_db_load_dm_history(db, "alice", "bob", recs, 8);
     ASSERT_EQ_INT(n, 1);
     ASSERT_EQ_INT(recs[0].is_unread, 0);
 
@@ -267,6 +394,42 @@ static void test_database_oop(void) {
     ASSERT_TRUE(ds_db_get_file_acl(db, "1_2_test.txt", &f_is_room,
                                    f_owner, sizeof(f_owner),
                                    f_target, sizeof(f_target)) < 0);
+
+    /* Dynamic DB loaders beyond old 16/32/64 static limits */
+    for (int i = 0; i < 80; i++) {
+        char mtxt[64];
+        snprintf(mtxt, sizeof(mtxt), "dyn dm %d", i);
+        ASSERT_TRUE(ds_db_save_dm(db, "alice", "bob", mtxt, 2000 + i) > 0);
+    }
+    struct db_msg_record *dyn_dms = NULL;
+    int dyn_dm_cnt = 0;
+    ASSERT_EQ_INT(ds_db_load_dm_history_dyn(db, "alice", "bob", 0, &dyn_dms, &dyn_dm_cnt), 0);
+    ASSERT_EQ_INT(dyn_dm_cnt, 80);
+    ASSERT_STREQ(dyn_dms[79].text, "dyn dm 79");
+    free(dyn_dms);
+
+    for (int r = 0; r < 24; r++) {
+        char rname[MAX_NAME];
+        snprintf(rname, sizeof(rname), "room_%02d", r);
+        ASSERT_EQ_INT(ds_db_room_add_member(db, rname, "alice"), 0);
+    }
+    char (*dyn_rooms)[MAX_NAME] = NULL;
+    int dyn_room_cnt = 0;
+    ASSERT_EQ_INT(ds_db_load_user_rooms_dyn(db, "alice", &dyn_rooms, &dyn_room_cnt), 0);
+    ASSERT_EQ_INT(dyn_room_cnt, 25); /* "general" + 24 rooms */
+    free(dyn_rooms);
+
+    for (int i = 0; i < 45; i++) {
+        char rtxt[64];
+        snprintf(rtxt, sizeof(rtxt), "room msg %d", i);
+        ASSERT_TRUE(ds_db_save_room_msg(db, "general", "alice", rtxt, 3000 + i) > 0);
+    }
+    struct db_msg_record *dyn_rms = NULL;
+    int dyn_rm_cnt = 0;
+    ASSERT_EQ_INT(ds_db_load_room_history_dyn(db, "general", "alice", 0, &dyn_rms, &dyn_rm_cnt), 0);
+    ASSERT_EQ_INT(dyn_rm_cnt, 45);
+    ASSERT_STREQ(dyn_rms[44].text, "room msg 44");
+    free(dyn_rms);
 
     ds_db_close(db);
 }

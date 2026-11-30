@@ -8,8 +8,42 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+const char * const ds_theme_names[] = {
+    "Catppuccin Mocha",
+    "Nord Dark",
+    "Gruvbox Dark",
+    "Tokyo Night",
+    "Cyber Dark"
+};
+
+const int ds_theme_name_count = (int)(sizeof(ds_theme_names) / sizeof(ds_theme_names[0]));
+
+int ds_theme_find_by_name(const char *name_or_idx) {
+    if (name_or_idx == NULL || name_or_idx[0] == '\0') {
+        return -1;
+    }
+    char *end = NULL;
+    long idx = strtol(name_or_idx, &end, 10);
+    if (end != name_or_idx && *end == '\0') {
+        return (idx >= 0 && idx < ds_theme_name_count) ? (int)idx : -1;
+    }
+    for (int i = 0; i < ds_theme_name_count; i++) {
+        if (strcasecmp(name_or_idx, ds_theme_names[i]) == 0) {
+            return i;
+        }
+    }
+    size_t qlen = strlen(name_or_idx);
+    for (int i = 0; i < ds_theme_name_count; i++) {
+        if (strncasecmp(ds_theme_names[i], name_or_idx, qlen) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
 
 static char *trim_ws(char *s) {
     while (*s != '\0' && isspace((unsigned char)*s)) {
@@ -123,8 +157,7 @@ void server_config_defaults(struct server_config *cfg) {
         return;
     }
     memset(cfg, 0, sizeof(*cfg));
-    snprintf(cfg->queue_key_path, sizeof(cfg->queue_key_path), "/tmp");
-    cfg->queue_key_proj = 'Q';
+    snprintf(cfg->socket_path, sizeof(cfg->socket_path), "/tmp/deepspeak_arbiter.sock");
     cfg->ipc_mode = 0600;
     snprintf(cfg->db_path, sizeof(cfg->db_path), "users.db");
     snprintf(cfg->uploads_dir, sizeof(cfg->uploads_dir), "uploads");
@@ -139,8 +172,6 @@ void server_config_defaults(struct server_config *cfg) {
     cfg->flood_mute_sec = 10;
     cfg->auth_max_fails = 5;
     cfg->auth_lock_sec = 30;
-    snprintf(cfg->file_transport, sizeof(cfg->file_transport), "shm");
-    snprintf(cfg->data_socket_path, sizeof(cfg->data_socket_path), "/run/deepspeak/data.sock");
 
     cfg->allow_debug_users = 0;
     cfg->seed_demo_users = 0;
@@ -172,10 +203,8 @@ int server_config_load(const char *path, struct server_config *cfg) {
             continue;
         }
 
-        if (strcmp(key, "queue_key_path") == 0) {
-            snprintf(cfg->queue_key_path, sizeof(cfg->queue_key_path), "%.*s", CFG_PATH_MAX - 1, val);
-        } else if (strcmp(key, "queue_key_proj") == 0) {
-            cfg->queue_key_proj = (unsigned char)val[0];
+        if (strcmp(key, "socket_path") == 0) {
+            snprintf(cfg->socket_path, sizeof(cfg->socket_path), "%.*s", CFG_PATH_MAX - 1, val);
         } else if (strcmp(key, "ipc_mode") == 0) {
             parse_octal_mode(val, &cfg->ipc_mode);
         } else if (strcmp(key, "db_path") == 0) {
@@ -204,12 +233,6 @@ int server_config_load(const char *path, struct server_config *cfg) {
             parse_int_clamped(val, 1, 50, &cfg->auth_max_fails);
         } else if (strcmp(key, "auth_lock_sec") == 0) {
             parse_int_clamped(val, 5, 3600, &cfg->auth_lock_sec);
-        } else if (strcmp(key, "file_transport") == 0) {
-            if (strcmp(val, "shm") == 0 || strcmp(val, "socket") == 0) {
-                snprintf(cfg->file_transport, sizeof(cfg->file_transport), "%s", val);
-            }
-        } else if (strcmp(key, "data_socket_path") == 0) {
-            snprintf(cfg->data_socket_path, sizeof(cfg->data_socket_path), "%.*s", CFG_PATH_MAX - 1, val);
         } else if (strcmp(key, "allow_debug_users") == 0) {
             parse_int_clamped(val, 0, 1, &cfg->allow_debug_users);
         } else if (strcmp(key, "seed_demo_users") == 0) {
@@ -311,10 +334,10 @@ int client_config_load(const char *username, struct client_config *cfg) {
 
         double dv = 0.0;
         if (strcmp(key, "x_rel") == 0 && parse_rel_coord(val, &dv) == 0) {
-            cfg->x_rel = clamp_double(dv, 0.0, 0.95);
+            cfg->x_rel = clamp_double(dv, 0.0, 0.99);
             got_x = 1;
         } else if (strcmp(key, "y_rel") == 0 && parse_rel_coord(val, &dv) == 0) {
-            cfg->y_rel = clamp_double(dv, 0.0, 0.95);
+            cfg->y_rel = clamp_double(dv, 0.0, 0.99);
             got_y = 1;
         } else if (strcmp(key, "w_rel") == 0 && parse_rel_coord(val, &dv) == 0) {
             cfg->w_rel = clamp_double(dv, 0.15, 1.0);
@@ -392,5 +415,73 @@ int client_config_save(const char *username, const struct client_config *cfg) {
         unlink(tmp_path);
         return -1;
     }
+    return 0;
+}
+
+int client_config_pack_geom(const struct client_config *cfg, char *buf, size_t sz) {
+    if (cfg == NULL || buf == NULL || sz == 0 || !cfg->has_geometry) {
+        if (buf != NULL && sz > 0) {
+            buf[0] = '\0';
+        }
+        return -1;
+    }
+    char sx[32], sy[32], sw[32], sh[32];
+    format_rel_coord(clamp_double(cfg->x_rel, 0.0, 0.99), sx, sizeof(sx));
+    format_rel_coord(clamp_double(cfg->y_rel, 0.0, 0.99), sy, sizeof(sy));
+    format_rel_coord(clamp_double(cfg->w_rel, 0.15, 1.0), sw, sizeof(sw));
+    format_rel_coord(clamp_double(cfg->h_rel, 0.15, 1.0), sh, sizeof(sh));
+    int fs = cfg->manual_font_size;
+    if (fs != 0 && (fs < 10 || fs > 18)) {
+        fs = 0;
+    }
+    int n = snprintf(buf, sz, "%s %s %s %s %d", sx, sy, sw, sh, fs);
+    return (n > 0 && (size_t)n < sz) ? 0 : -1;
+}
+
+int client_config_unpack_geom(const char *buf, struct client_config *cfg) {
+    if (buf == NULL || buf[0] == '\0' || cfg == NULL) {
+        return -1;
+    }
+    char copy[192];
+    snprintf(copy, sizeof(copy), "%.*s", (int)(sizeof(copy) - 1), buf);
+
+    char *toks[5];
+    int count = 0;
+    char *p = copy;
+    while (count < 5) {
+        while (*p != '\0' && isspace((unsigned char)*p)) {
+            p++;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        toks[count++] = p;
+        while (*p != '\0' && !isspace((unsigned char)*p)) {
+            p++;
+        }
+        if (*p != '\0') {
+            *p++ = '\0';
+        }
+    }
+    if (count < 4) {
+        return -1;
+    }
+    double xr = 0.0, yr = 0.0, wr = 0.0, hr = 0.0;
+    if (parse_rel_coord(toks[0], &xr) != 0 || parse_rel_coord(toks[1], &yr) != 0 ||
+        parse_rel_coord(toks[2], &wr) != 0 || parse_rel_coord(toks[3], &hr) != 0) {
+        return -1;
+    }
+    int fs = 0;
+    if (count == 5 && parse_int_clamped(toks[4], 0, 18, &fs) == 0) {
+        if (fs != 0 && (fs < 10 || fs > 18)) {
+            fs = 0;
+        }
+    }
+    cfg->x_rel = clamp_double(xr, 0.0, 0.99);
+    cfg->y_rel = clamp_double(yr, 0.0, 0.99);
+    cfg->w_rel = clamp_double(wr, 0.15, 1.0);
+    cfg->h_rel = clamp_double(hr, 0.15, 1.0);
+    cfg->manual_font_size = fs;
+    cfg->has_geometry = 1;
     return 0;
 }

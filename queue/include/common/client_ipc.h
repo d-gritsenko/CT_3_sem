@@ -6,21 +6,38 @@
 #include "common/crypto.h"
 #include "common/protocol.h"
 
-int ipc_wait_reply(int msqid, long reply_type, struct qmsg *rep, int max_tries);
-int ipc_send_retry(int msqid, const struct qmsg *msg);
+typedef struct DsClientConn DsClientConn;
 
-int client_ipc_fetch_pubkey(int msqid, long sender_id, uint64_t session_token,
-                            long reply_type, const char *peer,
-                            unsigned char out_pk[E2E_PK_BYTES], int *out_not_found);
+DsClientConn *ds_conn_connect(const char *sock_path);
+void ds_conn_close(DsClientConn *conn);
+void ds_conn_destroy(DsClientConn *conn);
+int ds_conn_is_closed(DsClientConn *conn);
 
-int client_ipc_send_pubkey_set(int msqid, long sender_id, uint64_t session_token,
+int ds_conn_send(DsClientConn *conn, const struct qmsg *msg, const void *payload);
+int ds_conn_request(DsClientConn *conn, struct qmsg *req, const void *send_payload,
+                    struct qmsg *rep, uint8_t **rep_payload, int timeout_ms);
+int ds_conn_recv_event(DsClientConn *conn, struct qmsg *out_msg,
+                       uint8_t **out_payload, int timeout_ms);
+
+int client_ipc_fetch_pubkey(DsClientConn *conn, long sender_id, uint64_t session_token,
+                            const char *peer, unsigned char out_pk[E2E_PK_BYTES],
+                            int *out_not_found);
+
+int client_ipc_send_pubkey_set(DsClientConn *conn, long sender_id, uint64_t session_token,
                                const unsigned char pk[E2E_PK_BYTES]);
 
-void client_ipc_send_logout(int msqid, long sender_id, uint64_t session_token, long reply_type);
+void client_ipc_send_logout(DsClientConn *conn, long sender_id, uint64_t session_token);
 
-int client_ipc_send_heartbeat(int msqid, long sender_id, uint64_t session_token, int nowait);
+int client_ipc_send_heartbeat(DsClientConn *conn, long sender_id, uint64_t session_token);
 
-void client_ipc_send_ack(int msqid, long sender_id, uint64_t session_token,
+void client_ipc_send_ack(DsClientConn *conn, long sender_id, uint64_t session_token,
                          long msg_id, const char *target_name, const char *sender_name);
+
+static inline const char *ds_reply_text(const struct qmsg *rep, const uint8_t *payload) {
+    if (payload != NULL && rep != NULL && rep->payload_len > 0) {
+        return (const char *)payload;
+    }
+    return (rep != NULL) ? rep->text : "";
+}
 
 #endif

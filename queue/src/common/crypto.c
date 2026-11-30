@@ -290,6 +290,96 @@ int e2e_decrypt_dm(const char *encoded,
     return (rc == 0) ? 0 : -1;
 }
 
+int e2e_is_encrypted_blob(const uint8_t *data, size_t len) {
+    if (data == NULL || len < E2E_FILE_OVERHEAD) {
+        return 0;
+    }
+    return memcmp(data, E2E_FILE_MAGIC, E2E_FILE_MAGIC_LEN) == 0;
+}
+
+int e2e_encrypt_blob(const uint8_t *plain, size_t plain_len,
+                     const unsigned char peer_pk[E2E_PK_BYTES],
+                     const unsigned char my_sk[E2E_SK_BYTES],
+                     uint8_t **out_buf, size_t *out_len) {
+    if (out_buf != NULL) {
+        *out_buf = NULL;
+    }
+    if (out_len != NULL) {
+        *out_len = 0;
+    }
+    if (plain == NULL || plain_len == 0 || peer_pk == NULL || my_sk == NULL ||
+        out_buf == NULL || out_len == NULL) {
+        return -1;
+    }
+    if (plain_len > SIZE_MAX - E2E_FILE_OVERHEAD) {
+        return -1;
+    }
+
+    size_t total = plain_len + E2E_FILE_OVERHEAD;
+    uint8_t *buf = malloc(total);
+    if (buf == NULL) {
+        return -1;
+    }
+
+    memcpy(buf, E2E_FILE_MAGIC, E2E_FILE_MAGIC_LEN);
+    uint8_t *nonce = buf + E2E_FILE_MAGIC_LEN;
+    uint8_t *cipher = nonce + crypto_box_NONCEBYTES;
+    randombytes_buf(nonce, crypto_box_NONCEBYTES);
+
+    int rc = crypto_box_easy(cipher, plain, (unsigned long long)plain_len,
+                             nonce, peer_pk, my_sk);
+    if (rc != 0) {
+        sodium_memzero(buf, total);
+        free(buf);
+        return -1;
+    }
+
+    *out_buf = buf;
+    *out_len = total;
+    return 0;
+}
+
+int e2e_decrypt_blob(const uint8_t *enc, size_t enc_len,
+                     const unsigned char peer_pk[E2E_PK_BYTES],
+                     const unsigned char my_sk[E2E_SK_BYTES],
+                     uint8_t **out_plain, size_t *out_plain_len) {
+    if (out_plain != NULL) {
+        *out_plain = NULL;
+    }
+    if (out_plain_len != NULL) {
+        *out_plain_len = 0;
+    }
+    if (!e2e_is_encrypted_blob(enc, enc_len) || peer_pk == NULL || my_sk == NULL ||
+        out_plain == NULL || out_plain_len == NULL) {
+        return -1;
+    }
+
+    size_t plain_len = enc_len - E2E_FILE_OVERHEAD;
+    if (plain_len == 0) {
+        return -1;
+    }
+    uint8_t *plain = malloc(plain_len);
+    if (plain == NULL) {
+        return -1;
+    }
+
+    const uint8_t *nonce = enc + E2E_FILE_MAGIC_LEN;
+    const uint8_t *cipher = nonce + crypto_box_NONCEBYTES;
+    size_t cipher_len = enc_len - E2E_FILE_MAGIC_LEN - crypto_box_NONCEBYTES;
+
+    int rc = crypto_box_open_easy(plain, cipher, (unsigned long long)cipher_len,
+                                  nonce, peer_pk, my_sk);
+    if (rc != 0) {
+        sodium_memzero(plain, plain_len);
+        free(plain);
+        return -1;
+    }
+
+    *out_plain = plain;
+    *out_plain_len = plain_len;
+    return 0;
+}
+
 void e2e_fingerprint(const unsigned char pk_a[E2E_PK_BYTES],
                      const unsigned char pk_b[E2E_PK_BYTES],
                      char *out, size_t out_size) {

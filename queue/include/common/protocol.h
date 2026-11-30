@@ -2,37 +2,28 @@
 #define PROTOCOL_H
 
 #include <ctype.h>
-#include <grp.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <stdint.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/ipc.h>
-#include <sys/msg.h>
-#include <sys/shm.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <time.h>
 
-#define QUEUE_KEY_PATH "/tmp"
+#define ARBITER_SOCK_DEFAULT "/tmp/deepspeak_arbiter.sock"
 #define ARBITER_LOCK_PATH "/tmp/queue_arbiter.lock"
-#define QUEUE_KEY_PROJ 'Q'
 #define USERS_DB_PATH "users.db"
 #define DEBUG_PASS_DEFAULT "debug123"
 #define UPLOADS_DIR "uploads"
 #define DOWNLOADS_DIR "downloads"
 #define MAX_FILE_SIZE (8 * 1024 * 1024)
+#define MAX_WIRE_PAYLOAD (MAX_FILE_SIZE + 64)
 
 #define MAX_NAME 32
 #define MAX_PASS 64
-#define MAX_CLIENTS 64
-#define MAX_PENDING 128
-#define MAX_ROOMS 16
 #define MAX_TEXT 1024
-
-#define ARBITER_TYPE 1L
-#define REPLY_BASE 100000L
 
 #define HEARTBEAT_TIMEOUT 10
 #define HEARTBEAT_INTERVAL 4
@@ -70,15 +61,23 @@ enum msg_cmd {
     CMD_ROOM_PIN = 29,
     CMD_ROOM_TOPIC = 30,
     CMD_PUBKEY_SET = 31,
-    CMD_PUBKEY_GET = 32
+    CMD_PUBKEY_GET = 32,
+    CMD_SET_GEOM = 33,
+    CMD_GET_GEOM = 34
 };
 
+/*
+ * Framed packet header transferred over AF_UNIX SOCK_STREAM.
+ * When payload_len > 0, exactly payload_len raw bytes follow immediately.
+ * req_id > 0 correlates synchronous RPC requests to CMD_REPLY responses;
+ * req_id == 0 denotes one-way notifications and server-initiated events.
+ */
 struct qmsg {
-    long mtype;
-    int cmd;
+    int32_t cmd;
+    uint32_t payload_len;
+    uint64_t req_id;
     long sender_id;
     uint64_t session_token;
-    long reply_type;
     long target_id;
     long msg_id;
     long timestamp;
@@ -87,7 +86,7 @@ struct qmsg {
     char text[MAX_TEXT];
 };
 
-#define MSG_SIZE (sizeof(struct qmsg) - sizeof(long))
+#define MSG_SIZE (sizeof(struct qmsg))
 
 static inline void copy_utf8_safe(char *dst, size_t dst_size, const char *src) {
     if (dst == NULL || dst_size == 0) {
@@ -135,12 +134,6 @@ static inline void format_timestamp_from(time_t ts, char *buf, size_t size) {
         strftime(buf, size, "%H:%M:%S", &tm_ts);
     } else {
         strftime(buf, size, "%d.%m %H:%M", &tm_ts);
-    }
-}
-
-static inline void drain_type(int msqid, long mtype) {
-    struct qmsg tmp;
-    while (msgrcv(msqid, &tmp, MSG_SIZE, mtype, IPC_NOWAIT) >= 0) {
     }
 }
 
@@ -237,9 +230,19 @@ static inline int is_safe_stored_name(const char *s) {
     return 1;
 }
 
-static inline int parse_file_marker(const char *text, char *stored_out, size_t stored_sz,
-                                    long *size_out, char *orig_out, size_t orig_sz) {
-    if (text == NULL || strncmp(text, "[[FILE:", 7) != 0) {
+static inline int parse_file_marker_ex(const char *text, char *stored_out, size_t stored_sz,
+                                       long *size_out, char *orig_out, size_t orig_sz,
+                                       int *is_e2e_out) {
+    if (is_e2e_out != NULL) {
+        *is_e2e_out = 0;
+    }
+    if (text == NULL) {
+        return 0;
+    }
+    int is_e2e = 0;
+    if (strncmp(text, "[[E2EF:", 7) == 0) {
+        is_e2e = 1;
+    } else if (strncmp(text, "[[FILE:", 7) != 0) {
         return 0;
     }
     size_t tlen = strlen(text);
@@ -276,120 +279,100 @@ static inline int parse_file_marker(const char *text, char *stored_out, size_t s
     }
     memcpy(orig_out, p3, olen);
     orig_out[olen] = '\0';
+    if (is_e2e_out != NULL) {
+        *is_e2e_out = is_e2e;
+    }
     return 1;
 }
 
+static inline int parse_file_marker(const char *text, char *stored_out, size_t stored_sz,
+                                    long *size_out, char *orig_out, size_t orig_sz) {
+    return parse_file_marker_ex(text, stored_out, stored_sz, size_out, orig_out, orig_sz, NULL);
+}
 
-static inline int shm_alloc_from_file(const char *filepath, int ipc_mode, long *out_size, char *err_buf, size_t err_size) {
-    if (filepath == NULL || filepath[0] == '\0') {
-        snprintf(err_buf, err_size, "empty path");
+static inline int format_file_marker(char *out, size_t out_sz, int is_e2e,
+                                     const char *stored, long fsize, const char *orig) {
+    if (out == NULL || out_sz == 0 || stored == NULL || orig == NULL) {
+        return -1;
+    }
+    int n = snprintf(out, out_sz, "%s%.95s|%ld|%.95s]]",
+                     is_e2e ? "[[E2EF:" : "[[FILE:", stored, fsize, orig);
+    return (n > 0 && (size_t)n < out_sz) ? 0 : -1;
+}
+
+static inline int ds_read_file_bytes_limited(const char *filepath, long max_bytes,
+                                             uint8_t **out_buf, long *out_size,
+                                             char *err_buf, size_t err_size) {
+    if (out_buf != NULL) {
+        *out_buf = NULL;
+    }
+    if (filepath == NULL || filepath[0] == '\0' || out_buf == NULL || max_bytes <= 0) {
+        if (err_buf != NULL && err_size > 0) snprintf(err_buf, err_size, "empty path");
         return -1;
     }
     struct stat st;
     if (stat(filepath, &st) != 0 || !S_ISREG(st.st_mode)) {
-        snprintf(err_buf, err_size, "file not found");
+        if (err_buf != NULL && err_size > 0) snprintf(err_buf, err_size, "file not found");
         return -1;
     }
     if (st.st_size <= 0) {
-        snprintf(err_buf, err_size, "file is empty");
+        if (err_buf != NULL && err_size > 0) snprintf(err_buf, err_size, "file is empty");
         return -1;
     }
-    if (st.st_size > MAX_FILE_SIZE) {
-        snprintf(err_buf, err_size, "file too large (max %d MB)", MAX_FILE_SIZE / (1024 * 1024));
+    if (st.st_size > max_bytes) {
+        if (err_buf != NULL && err_size > 0) {
+            snprintf(err_buf, err_size, "file too large (max %d MB)", MAX_FILE_SIZE / (1024 * 1024));
+        }
         return -1;
     }
     FILE *fp = fopen(filepath, "rb");
     if (fp == NULL) {
-        snprintf(err_buf, err_size, "cannot open file");
+        if (err_buf != NULL && err_size > 0) snprintf(err_buf, err_size, "cannot open file");
         return -1;
     }
-
-
-    int mode = (ipc_mode == 0660) ? 0660 : 0600;
-
-    int shmid = shmget(IPC_PRIVATE, (size_t)st.st_size, IPC_CREAT | mode);
-
-    if (shmid < 0) {
-
+    uint8_t *buf = malloc((size_t)st.st_size);
+    if (buf == NULL) {
         fclose(fp);
-
-        snprintf(err_buf, err_size, "shmget failed");
-
-        return -1;
-
-    }
-
-    if (mode == 0660) {
-
-        struct group *gr = getgrnam("deepspeak");
-
-        if (gr != NULL) {
-
-            struct shmid_ds ds;
-
-            if (shmctl(shmid, IPC_STAT, &ds) == 0) {
-
-                ds.shm_perm.gid = gr->gr_gid;
-
-                shmctl(shmid, IPC_SET, &ds);
-
-            }
-
-        }
-
-    }
-    void *ptr = shmat(shmid, NULL, 0);
-    if (ptr == (void *)-1) {
-        shmctl(shmid, IPC_RMID, NULL);
-        fclose(fp);
-        snprintf(err_buf, err_size, "shmat failed");
+        if (err_buf != NULL && err_size > 0) snprintf(err_buf, err_size, "out of memory");
         return -1;
     }
-    size_t nread = fread(ptr, 1, (size_t)st.st_size, fp);
+    size_t nread = fread(buf, 1, (size_t)st.st_size, fp);
     fclose(fp);
-    shmdt(ptr);
     if (nread != (size_t)st.st_size) {
-        shmctl(shmid, IPC_RMID, NULL);
-        snprintf(err_buf, err_size, "read error");
+        free(buf);
+        if (err_buf != NULL && err_size > 0) snprintf(err_buf, err_size, "read error");
         return -1;
     }
+    *out_buf = buf;
     if (out_size != NULL) {
         *out_size = (long)st.st_size;
     }
-    return shmid;
+    return 0;
 }
 
-static inline int shm_save_to_file(int shmid, long fsize, const char *dest_path) {
-    if (shmid < 0 || fsize <= 0 || fsize > MAX_FILE_SIZE || dest_path == NULL) {
-        if (shmid >= 0) {
-            shmctl(shmid, IPC_RMID, NULL);
-        }
-        return -1;
-    }
-    struct shmid_ds ds;
-    if (shmctl(shmid, IPC_STAT, &ds) < 0 || (size_t)fsize > ds.shm_segsz) {
-        shmctl(shmid, IPC_RMID, NULL);
-        return -1;
-    }
-    void *ptr = shmat(shmid, NULL, SHM_RDONLY);
-    if (ptr == (void *)-1) {
-        shmctl(shmid, IPC_RMID, NULL);
+static inline int ds_read_file_bytes(const char *filepath, uint8_t **out_buf, long *out_size,
+                                     char *err_buf, size_t err_size) {
+    return ds_read_file_bytes_limited(filepath, MAX_WIRE_PAYLOAD, out_buf, out_size, err_buf, err_size);
+}
+
+static inline int ds_write_file_bytes(const char *dest_path, const void *data,
+                                      long fsize, mode_t mode) {
+    if (dest_path == NULL || data == NULL || fsize <= 0 || fsize > MAX_WIRE_PAYLOAD) {
         return -1;
     }
     FILE *fp = fopen(dest_path, "wb");
-    int ok = 0;
-    if (fp != NULL) {
-        ok = (fwrite(ptr, 1, (size_t)fsize, fp) == (size_t)fsize);
-        if (fclose(fp) != 0) {
-            ok = 0;
-        }
-        if (ok) {
-            chmod(dest_path, 0600);
-        }
+    if (fp == NULL) {
+        return -1;
     }
-    shmdt(ptr);
-    shmctl(shmid, IPC_RMID, NULL);
-    return ok ? 0 : -1;
+    int ok = (fwrite(data, 1, (size_t)fsize, fp) == (size_t)fsize);
+    if (fclose(fp) != 0) {
+        ok = 0;
+    }
+    if (ok) {
+        chmod(dest_path, mode);
+        return 0;
+    }
+    return -1;
 }
 
 static inline int parse_reply_prefix(const char *text, char *author_out, size_t author_sz,
@@ -427,6 +410,67 @@ static inline int parse_reply_prefix(const char *text, char *author_out, size_t 
         *body_out = end + 2;
     }
     return 1;
+}
+
+static inline void ds_format_reply_snippet(const char *raw_body, char *snip_out, size_t snip_sz) {
+    if (snip_out == NULL || snip_sz == 0) {
+        return;
+    }
+    snip_out[0] = '\0';
+    if (raw_body == NULL) {
+        return;
+    }
+    const char *src_body = raw_body;
+    char dummy_author[MAX_NAME];
+    char dummy_snip[64];
+    if (parse_reply_prefix(src_body, dummy_author, sizeof(dummy_author),
+                           dummy_snip, sizeof(dummy_snip), &src_body)) {
+        /* use body without nested quote */
+    }
+    char fstored[96];
+    char forig[96];
+    char clean_src[112];
+    if (parse_file_marker(src_body, fstored, sizeof(fstored), NULL, forig, sizeof(forig))) {
+        snprintf(clean_src, sizeof(clean_src), "[File: %s]", forig);
+    } else {
+        copy_utf8_safe(clean_src, sizeof(clean_src), src_body);
+    }
+    size_t pos = 0;
+    for (size_t i = 0; clean_src[i] != '\0' && pos + 1 < snip_sz && pos < 44; i++) {
+        unsigned char c = (unsigned char)clean_src[i];
+        if (c == '|' || c == '[' || c == ']' || c == '\n' || c == '\r') {
+            snip_out[pos++] = ' ';
+        } else {
+            snip_out[pos++] = (char)c;
+        }
+    }
+    snip_out[pos] = '\0';
+    copy_utf8_safe(snip_out, snip_sz, snip_out);
+}
+
+static inline void *ds_grow_array(void *ptr, int *cap, int need, int init_cap, size_t elem_sz) {
+    if (cap == NULL || elem_sz == 0) {
+        return NULL;
+    }
+    if (*cap >= need) {
+        return ptr;
+    }
+    int ncap = (*cap > 0) ? *cap : (init_cap > 0 ? init_cap : 16);
+    while (ncap < need) {
+        if (ncap > 0x3FFFFFFF) {
+            return NULL;
+        }
+        ncap *= 2;
+    }
+    if ((size_t)ncap > SIZE_MAX / elem_sz) {
+        return NULL;
+    }
+    void *nb = realloc(ptr, (size_t)ncap * elem_sz);
+    if (nb == NULL) {
+        return NULL;
+    }
+    *cap = ncap;
+    return nb;
 }
 
 #endif

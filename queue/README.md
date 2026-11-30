@@ -1,20 +1,20 @@
-# DeepSpeak (System V IPC & systemd)
+# DeepSpeak (AF_UNIX, epoll & systemd)
 
-Локальный многопользовательский мессенджер на C для Linux поверх очереди сообщений System V (`sys/msg.h`), разделяемой памяти (`sys/shm.h`), SQLite3 и libsodium. Работает как изолированный системный сервис `systemd` (или в локальном режиме) и поддерживает два совместимых клиента: терминальный CLI и десктопный GUI на GTK 3.
+Локальный многопользовательский мессенджер на C для Linux поверх потоковых локальных сокетов (`AF_UNIX`), мультиплексора `epoll`, SQLite3 и libsodium. Работает как изолированный системный сервис `systemd` (или в локальном режиме) и поддерживает два совместимых клиента: терминальный CLI и десктопный GUI на GTK 3.
 
 ## Архитектура и структура проекта
 
-Проект разделён на независимые модули в объектно-ориентированном стиле на C (`DsDatabase`, `DsArbiter`, `DsCliClient`, `DsGuiApp`) без изменяемого глобального состояния:
+Проект разделён на независимые модули в объектно-ориентированном стиле на C (`DsDatabase`, `DsArbiter`, `DsClientConn`, `DsCliClient`, `DsGuiApp`) без изменяемого глобального состояния:
 
 - `include/common/` и `src/common/` — базовый переиспользуемый слой:
-  - `protocol.h` — бинарный протокол: `struct qmsg` (включая `session_token`), коды команд (`CMD_*`), лимиты (`MAX_CLIENTS 64`, `MAX_ROOMS 16`, `MAX_TEXT 1024`), хелперы `shm` (`IPC_STAT`, права `0660` для группы `deepspeak`), парсеры маркеров вложений/цитат и безопасная UTF-8 обрезка (`copy_utf8_safe`);
-  - `config.h` / `config.c` — загрузка конфигурации сервера с приоритетом `DEEPSPEAK_CONF` → `./deepspeak.conf` → `/etc/deepspeak/deepspeak.conf` и хранение пользовательских настроек GUI в `~/.deepspeak/<user>.conf` (`0600`);
+  - `protocol.h` — фреймовый бинарный протокол (`struct qmsg` с `req_id` и `payload_len` для потоковой передачи файлов до 8 МБ), коды команд (`CMD_*`), парсеры маркеров вложений/цитат и безопасная UTF-8 обрезка (`copy_utf8_safe`);
+  - `config.h` / `config.c` — загрузка конфигурации сервера с приоритетом `DEEPSPEAK_CONF` → `./deepspeak.conf` → `/etc/deepspeak/deepspeak.conf` (`socket_path`, права `ipc_mode`, лимиты) и хранение пользовательских настроек GUI в `~/.deepspeak/<user>.conf` (`0600`);
   - `crypto.h` / `crypto.c` — сквозное шифрование (E2EE) на базе libsodium (X25519 + XSalsa20-Poly1305): генерация и атомарное сохранение ключей (`0600`), TOFU-пиннинг (`~/.deepspeak/<user>.known_keys`), строгое шифрование DM (`[[E2E:<base64>]]`), затирание чувствительных буферов (`e2e_zero`) и отпечатки ключей;
-  - `client_ipc.h` / `client_ipc.c` — общие IPC-вызовы клиентов (`ipc_wait_reply`, `ipc_send_retry`, heartbeat, ack, pubkey);
+  - `client_ipc.h` / `client_ipc.c` (`DsClientConn`) — потокобезопасный клиентский транспорт поверх `AF_UNIX`: внутренний reader-поток (`poll`), RPC-сопоставление по `req_id` через `pthread_cond_timedwait` и очередь входящих событий;
   - `log_util.h` / `log_util.c` — потокобезопасное логирование (`ds_printf`) с автоматическим отключением ANSI-цветов при `!isatty(STDOUT_FILENO)`.
 - `include/server/` и `src/server/` — серверная часть:
   - `db.h` / `db.c` (`DsDatabase`) — слой хранения на SQLite3 (`users.db`, права `0600`, WAL): пароли **Argon2id** с авто-миграцией, история DM и комнат, статусы прочтения, флаги редактирования, транзакционное локальное удаление (`BEGIN IMMEDIATE`), метаданные комнат и ACL вложений;
-  - `arbiter.h` / `arbiter.c` (`DsArbiter`) — «слепой» процесс-арбитр с декомпозированными обработчиками команд, защитой от повторного запуска (`flock`), синхронизацией готовности через `pipe`, 64-битными токенами сессий, проверкой существования получателей и ACL, антифлудом и защитой от брутфорса;
+  - `arbiter.h` / `arbiter.c` (`DsArbiter`) — неблокирующий сервер-арбитр на `epoll` (`EPOLLIN`/`EPOLLOUT`), аутентификация `SO_PEERCRED` и привязка сессий к сокету, защита от повторного запуска (`flock`), синхронизация готовности демона через `pipe`, 64-битные токены сессий, проверка существования получателей и ACL, антифлуд и защита от брутфорса;
   - `main_extraq.c` — точка входа `bin/extraq` (`arbiter` / `daemon` / `stop` / `status` / `client`).
 - `include/cli/` и `src/cli/` — терминальный клиент:
   - `cli_client.h` / `cli_client.c` (`DsCliClient`) — многопоточный консольный клиент поверх IPC.
@@ -58,7 +58,7 @@ sudo systemctl enable --now deepspeak
 ```bash
 systemctl status deepspeak --no-pager
 journalctl -u deepspeak -n 20 --no-pager
-ipcs -q
+ls -l /run/deepspeak/arbiter.sock
 ```
 
 ### Раскладка файлов (FHS)
@@ -66,7 +66,7 @@ ipcs -q
 - `/usr/local/bin/extraq`, `/usr/local/bin/gui_client` — установленные бинарники (`0755`);
 - `/etc/deepspeak/deepspeak.conf` — системный конфиг (`0640 root:deepspeak`, каталог `0750`);
 - `/var/lib/deepspeak/` — база `users.db` (`0600`) и папка `uploads/` (`0700`, владелец `deepspeak:deepspeak`);
-- `/run/deepspeak/` — runtime-каталог и lock-файл арбитра (`0750 deepspeak:deepspeak`);
+- `/run/deepspeak/` — runtime-каталог, сокет `arbiter.sock` (`0660 deepspeak:deepspeak`) и lock-файл арбитра (`0750 deepspeak:deepspeak`);
 - `~/.deepspeak/` (`0700`) — клиентские файлы (`<user>.key`, `<user>.known_keys`, `<user>.conf` с правами `0600`).
 
 ### Локальный запуск (для отладки без `systemd`)

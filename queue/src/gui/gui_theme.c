@@ -4,8 +4,6 @@
 
 #include <stdio.h>
 #include <string.h>
-#include <sys/ipc.h>
-#include <sys/msg.h>
 
 const struct ui_theme g_themes[] = {
     {
@@ -260,9 +258,9 @@ void apply_theme(DsGuiApp *app, int idx) {
     apply_css(app);
 
     apply_buffer_theme(app, app->sys_buf);
-    for (int i = 0; i < MAX_DIALOGS; i++) {
-        if (app->dialogs[i].used && app->dialogs[i].buf != NULL) {
-            apply_buffer_theme(app, app->dialogs[i].buf);
+    for (int i = 0; i < app->dialog_count; i++) {
+        if (app->dialogs[i] != NULL && app->dialogs[i]->buf != NULL) {
+            apply_buffer_theme(app, app->dialogs[i]->buf);
         }
     }
 
@@ -288,15 +286,14 @@ void on_theme_changed(GtkComboBox *combo, gpointer data) {
     int is_dbg = app->is_debug;
     pthread_mutex_unlock(&app->mtx);
 
-    if (my_id > 0 && !is_dbg && app->msqid >= 0) {
+    if (my_id > 0 && !is_dbg && app->conn != NULL) {
         struct qmsg req;
         memset(&req, 0, sizeof(req));
-        req.mtype = ARBITER_TYPE;
         req.cmd = CMD_SET_THEME;
         req.sender_id = my_id;
         req.session_token = my_tok;
         req.msg_id = idx;
-        msgsnd(app->msqid, &req, MSG_SIZE, IPC_NOWAIT);
+        ds_conn_send(app->conn, &req, NULL);
     }
 }
 
@@ -398,7 +395,9 @@ void capture_chat_geometry_from_window(DsGuiApp *app) {
     if (!app->in_chat_mode || app->w.window == NULL) {
         return;
     }
-    if (gtk_widget_get_window(app->w.window) == NULL) {
+    if (gtk_widget_get_window(app->w.window) == NULL ||
+        !gtk_widget_get_visible(app->w.window) ||
+        !gtk_widget_get_mapped(app->w.window)) {
         return;
     }
     GdkRectangle wa;
@@ -420,9 +419,9 @@ void capture_chat_geometry_from_window(DsGuiApp *app) {
     double wr = (double)w / (double)wa.width;
     double hr = (double)h / (double)wa.height;
     if (xr < 0.0) xr = 0.0;
-    if (xr > 0.95) xr = 0.95;
+    if (xr > 0.99) xr = 0.99;
     if (yr < 0.0) yr = 0.0;
-    if (yr > 0.95) yr = 0.95;
+    if (yr > 0.99) yr = 0.99;
     if (wr < 0.15) wr = 0.15;
     if (wr > 1.0) wr = 1.0;
     if (hr < 0.15) hr = 0.15;
@@ -435,7 +434,48 @@ void capture_chat_geometry_from_window(DsGuiApp *app) {
     app->cli_cfg.has_geometry = 1;
 }
 
-void save_current_client_config(DsGuiApp *app) {
+static void send_geom_to_server(DsGuiApp *app, const struct client_config *cfg, int wait_reply) {
+    if (app == NULL || cfg == NULL || !cfg->has_geometry ||
+        app->conn == NULL || ds_conn_is_closed(app->conn)) {
+        return;
+    }
+    pthread_mutex_lock(&app->mtx);
+    long my_id = app->my_id;
+    uint64_t my_tok = app->session_token;
+    int is_dbg = app->is_debug;
+    pthread_mutex_unlock(&app->mtx);
+
+    if (my_id <= 0 || is_dbg) {
+        return;
+    }
+    struct qmsg req;
+    memset(&req, 0, sizeof(req));
+    req.cmd = CMD_SET_GEOM;
+    req.sender_id = my_id;
+    req.session_token = my_tok;
+    if (client_config_pack_geom(cfg, req.text, sizeof(req.text)) != 0) {
+        return;
+    }
+    if (wait_reply) {
+        struct qmsg rep;
+        ds_conn_request(app->conn, &req, NULL, &rep, NULL, 400);
+    } else {
+        ds_conn_send(app->conn, &req, NULL);
+    }
+}
+
+void cancel_pending_geom_save(DsGuiApp *app) {
+    if (app != NULL && app->geom_save_timer_id > 0) {
+        if (g_main_context_find_source_by_id(NULL, app->geom_save_timer_id) != NULL) {
+            g_source_remove(app->geom_save_timer_id);
+        }
+        app->geom_save_timer_id = 0;
+    }
+}
+
+static void save_client_config_internal(DsGuiApp *app, int wait_reply) {
+    cancel_pending_geom_save(app);
+
     char cur_name[MAX_NAME];
     long cur_id = 0;
     int is_dbg = 0;
@@ -454,12 +494,136 @@ void save_current_client_config(DsGuiApp *app) {
     app->cli_cfg.manual_font_size = app->manual_font_size;
     if (app->cli_cfg.has_geometry) {
         client_config_save(cur_name, &app->cli_cfg);
+        send_geom_to_server(app, &app->cli_cfg, wait_reply);
     }
 }
 
+void save_current_client_config(DsGuiApp *app) {
+    save_client_config_internal(app, 1);
+}
+
+static gboolean geom_save_debounce_cb(gpointer data) {
+    DsGuiApp *app = (DsGuiApp *)data;
+    if (app == NULL) {
+        return G_SOURCE_REMOVE;
+    }
+    app->geom_save_timer_id = 0;
+    if (app->running && app->in_chat_mode) {
+        save_client_config_internal(app, 0);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+void schedule_client_config_save(DsGuiApp *app) {
+    if (app == NULL || !app->running || !app->in_chat_mode || app->is_debug) {
+        return;
+    }
+    cancel_pending_geom_save(app);
+    app->geom_save_timer_id = g_timeout_add(300, geom_save_debounce_cb, app);
+}
+
+void load_user_client_config(DsGuiApp *app, const char *name, int is_debug, struct client_config *cfg) {
+    client_config_defaults(cfg);
+    if (is_debug || name == NULL || name[0] == '\0') {
+        return;
+    }
+    client_config_load(name, cfg);
+
+    if (app == NULL || app->conn == NULL || ds_conn_is_closed(app->conn)) {
+        return;
+    }
+    pthread_mutex_lock(&app->mtx);
+    long my_id = app->my_id;
+    uint64_t my_tok = app->session_token;
+    pthread_mutex_unlock(&app->mtx);
+    if (my_id <= 0) {
+        return;
+    }
+
+    struct qmsg req;
+    memset(&req, 0, sizeof(req));
+    req.cmd = CMD_GET_GEOM;
+    req.sender_id = my_id;
+    req.session_token = my_tok;
+
+    struct qmsg rep;
+    if (ds_conn_request(app->conn, &req, NULL, &rep, NULL, 1000) == 0) {
+        rep.text[MAX_TEXT - 1] = '\0';
+        if (rep.target_id == 1) {
+            struct client_config db_cfg;
+            client_config_defaults(&db_cfg);
+            if (client_config_unpack_geom(rep.text, &db_cfg) == 0) {
+                *cfg = db_cfg;
+                client_config_save(name, cfg);
+            }
+        } else if (rep.target_id == 0 && cfg->has_geometry) {
+            /* Migrate existing local file geometry into server DB on first login. */
+            send_geom_to_server(app, cfg, 0);
+        }
+    }
+}
+
+void cancel_pending_geom_restore(DsGuiApp *app) {
+    if (app == NULL) {
+        return;
+    }
+    if (app->geom_restore_id > 0) {
+        if (g_main_context_find_source_by_id(NULL, app->geom_restore_id) != NULL) {
+            g_source_remove(app->geom_restore_id);
+        }
+        app->geom_restore_id = 0;
+    }
+    if (app->geom_restore_timer_id > 0) {
+        if (g_main_context_find_source_by_id(NULL, app->geom_restore_timer_id) != NULL) {
+            g_source_remove(app->geom_restore_timer_id);
+        }
+        app->geom_restore_timer_id = 0;
+    }
+}
+
+static void reapply_target_geometry_if_needed(DsGuiApp *app) {
+    if (app == NULL || !app->running || !app->in_chat_mode || app->w.window == NULL) {
+        return;
+    }
+    int cur_x = 0, cur_y = 0, cur_w = 0, cur_h = 0;
+    gtk_window_get_position(GTK_WINDOW(app->w.window), &cur_x, &cur_y);
+    gtk_window_get_size(GTK_WINDOW(app->w.window), &cur_w, &cur_h);
+    int dx = cur_x - app->target_x; if (dx < 0) dx = -dx;
+    int dy = cur_y - app->target_y; if (dy < 0) dy = -dy;
+    int dw = cur_w - app->target_w; if (dw < 0) dw = -dw;
+    int dh = cur_h - app->target_h; if (dh < 0) dh = -dh;
+    if (dx > 2 || dy > 2 || dw > 2 || dh > 2) {
+        gtk_window_set_position(GTK_WINDOW(app->w.window), GTK_WIN_POS_NONE);
+        gtk_window_move(GTK_WINDOW(app->w.window), app->target_x, app->target_y);
+        gtk_window_resize(GTK_WINDOW(app->w.window), app->target_w, app->target_h);
+    }
+}
+
+static gboolean reapply_chat_geometry_idle(gpointer data) {
+    DsGuiApp *app = (DsGuiApp *)data;
+    if (app == NULL) {
+        return G_SOURCE_REMOVE;
+    }
+    app->geom_restore_id = 0;
+    reapply_target_geometry_if_needed(app);
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean reapply_chat_geometry_timer(gpointer data) {
+    DsGuiApp *app = (DsGuiApp *)data;
+    if (app == NULL) {
+        return G_SOURCE_REMOVE;
+    }
+    app->geom_restore_timer_id = 0;
+    reapply_target_geometry_if_needed(app);
+    return G_SOURCE_REMOVE;
+}
+
 void apply_auth_window_geometry(DsGuiApp *app) {
+    cancel_pending_geom_restore(app);
+    cancel_pending_geom_save(app);
     app->in_chat_mode = 0;
-    app->geom_lock_until = g_get_monotonic_time() + 300000;
+    app->geom_lock_until = g_get_monotonic_time() + 400000;
     if (app->w.window == NULL) {
         return;
     }
@@ -478,6 +642,7 @@ void apply_auth_window_geometry(DsGuiApp *app) {
     }
     int x = wa.x + (wa.width - w) / 2;
     int y = wa.y + (wa.height - h) / 2;
+    gtk_window_set_position(GTK_WINDOW(app->w.window), GTK_WIN_POS_NONE);
     gtk_window_resize(GTK_WINDOW(app->w.window), w, h);
     gtk_window_move(GTK_WINDOW(app->w.window), x, y);
 }
@@ -486,14 +651,16 @@ void apply_chat_window_geometry(DsGuiApp *app, const struct client_config *cfg) 
     if (app->w.window == NULL || cfg == NULL) {
         return;
     }
+    cancel_pending_geom_restore(app);
+    cancel_pending_geom_save(app);
     GdkRectangle wa;
     get_monitor_workarea(app->w.window, &wa);
 
     double wr = cfg->w_rel;
     double hr = cfg->h_rel;
-    if (wr < 0.25) wr = 0.25;
+    if (wr < 0.15) wr = 0.15;
     if (wr > 1.0) wr = 1.0;
-    if (hr < 0.25) hr = 0.25;
+    if (hr < 0.15) hr = 0.15;
     if (hr > 1.0) hr = 1.0;
 
     int w = (int)(wr * (double)wa.width + 0.5);
@@ -519,11 +686,12 @@ void apply_chat_window_geometry(DsGuiApp *app, const struct client_config *cfg) 
     if (x < wa.x) x = wa.x;
     if (y < wa.y) y = wa.y;
 
-    app->geom_lock_until = g_get_monotonic_time() + 300000;
+    app->geom_lock_until = g_get_monotonic_time() + 400000;
     app->in_chat_mode = 1;
-
-    gtk_window_resize(GTK_WINDOW(app->w.window), w, h);
-    gtk_window_move(GTK_WINDOW(app->w.window), x, y);
+    app->target_x = x;
+    app->target_y = y;
+    app->target_w = w;
+    app->target_h = h;
 
     app->manual_font_size = cfg->manual_font_size;
     if (app->w.scale_combo != NULL) {
@@ -537,6 +705,13 @@ void apply_chat_window_geometry(DsGuiApp *app, const struct client_config *cfg) 
         apply_font_size(app, compute_auto_font_size(w, h));
     }
     update_chat_column_margins(app, w);
+
+    /* Clear GTK_WIN_POS_CENTER before restoring position/size so GTK/WM does not re-center. */
+    gtk_window_set_position(GTK_WINDOW(app->w.window), GTK_WIN_POS_NONE);
+    gtk_window_move(GTK_WINDOW(app->w.window), x, y);
+    gtk_window_resize(GTK_WINDOW(app->w.window), w, h);
+    app->geom_restore_id = g_idle_add(reapply_chat_geometry_idle, app);
+    app->geom_restore_timer_id = g_timeout_add(120, reapply_chat_geometry_timer, app);
 
     app->cli_cfg.x_rel = (double)(x - wa.x) / (double)wa.width;
     app->cli_cfg.y_rel = (double)(y - wa.y) / (double)wa.height;
@@ -557,9 +732,9 @@ void update_chat_column_margins(DsGuiApp *app, int win_w) {
     }
     if (margin - app->chat_col_margin >= 12 || app->chat_col_margin - margin >= 12) {
         app->chat_col_margin = margin;
-        for (int i = 0; i < MAX_DIALOGS; i++) {
-            if (app->dialogs[i].used && app->dialogs[i].buf != NULL) {
-                apply_buffer_theme(app, app->dialogs[i].buf);
+        for (int i = 0; i < app->dialog_count; i++) {
+            if (app->dialogs[i] != NULL && app->dialogs[i]->buf != NULL) {
+                apply_buffer_theme(app, app->dialogs[i]->buf);
             }
         }
     }

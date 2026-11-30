@@ -4,11 +4,10 @@
 #include "gui/gui_app.h"
 
 #include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ipc.h>
-#include <sys/msg.h>
 #include <unistd.h>
 
 static void on_menu_btn_clicked(GtkWidget *widget, gpointer data) {
@@ -30,12 +29,10 @@ void ui_set_connected_state(DsGuiApp *app, int connected, const char *name, long
         gtk_window_set_title(GTK_WINDOW(app->w.window), title);
         gtk_label_set_text(GTK_LABEL(app->w.auth_err), "");
         gtk_entry_set_text(GTK_ENTRY(app->w.auth_pass), "");
-        gtk_stack_set_visible_child_name(GTK_STACK(app->w.main_stack), "chat");
+        gtk_stack_set_visible_child_full(GTK_STACK(app->w.main_stack), "chat",
+                                         GTK_STACK_TRANSITION_TYPE_NONE);
 
-        client_config_defaults(&app->cli_cfg);
-        if (!is_debug) {
-            client_config_load(name, &app->cli_cfg);
-        }
+        load_user_client_config(app, name, is_debug, &app->cli_cfg);
         apply_chat_window_geometry(app, &app->cli_cfg);
 
         if (app->w.acct_info_lbl != NULL) {
@@ -51,7 +48,8 @@ void ui_set_connected_state(DsGuiApp *app, int connected, const char *name, long
         clear_all_dialogs(app);
         ui_update_users_list(app, 0, "");
         ui_update_rooms_list(app, 0, "");
-        gtk_stack_set_visible_child_name(GTK_STACK(app->w.main_stack), "auth");
+        gtk_stack_set_visible_child_full(GTK_STACK(app->w.main_stack), "auth",
+                                         GTK_STACK_TRANSITION_TYPE_NONE);
 
         gtk_window_set_title(GTK_WINDOW(app->w.window), "DeepSpeak");
         apply_auth_window_geometry(app);
@@ -117,28 +115,20 @@ static void do_auth(DsGuiApp *app, int is_login) {
         return;
     }
 
-    drain_type(app->msqid, app->reply_type);
-
     struct qmsg req;
     memset(&req, 0, sizeof(req));
-    req.mtype = ARBITER_TYPE;
     req.cmd = is_login ? CMD_LOGIN : CMD_REGISTER;
-    req.reply_type = app->reply_type;
     snprintf(req.name, sizeof(req.name), "%.*s", MAX_NAME - 1, name);
     snprintf(req.text, sizeof(req.text), "%.*s", MAX_PASS - 1, pass);
 
-    int auth_rc = msgsnd(app->msqid, &req, MSG_SIZE, IPC_NOWAIT);
+    struct qmsg rep;
+    int auth_rc = ds_conn_request(app->conn, &req, NULL, &rep, NULL, 3000);
     e2e_zero(&req, sizeof(req));
     if (auth_rc < 0) {
-        gtk_label_set_text(GTK_LABEL(app->w.auth_err), errno == EAGAIN
-            ? "Message queue is full, try again."
-            : "Failed to send request to arbiter.");
-        return;
-    }
-
-    struct qmsg rep;
-    if (ipc_wait_reply(app->msqid, app->reply_type, &rep, 200) < 0) {
-        gtk_label_set_text(GTK_LABEL(app->w.auth_err), "No response from arbiter.");
+        gtk_label_set_text(GTK_LABEL(app->w.auth_err),
+            ds_conn_is_closed(app->conn)
+                ? "Connection lost (arbiter stopped)."
+                : "No response from arbiter.");
         return;
     }
     rep.text[MAX_TEXT - 1] = '\0';
@@ -183,19 +173,17 @@ static void do_auth(DsGuiApp *app, int is_login) {
                 app->e2e_ready = 1;
                 pthread_mutex_unlock(&app->mtx);
 
-                client_ipc_send_pubkey_set(app->msqid, rep.target_id, rep.session_token, pk);
+                client_ipc_send_pubkey_set(app->conn, rep.target_id, rep.session_token, pk);
             }
             e2e_zero(pk, sizeof(pk));
             e2e_zero(sk, sizeof(sk));
 
             struct qmsg hreq;
             memset(&hreq, 0, sizeof(hreq));
-            hreq.mtype = ARBITER_TYPE;
             hreq.cmd = CMD_HISTORY;
             hreq.session_token = rep.session_token;
             hreq.sender_id = rep.target_id;
-            hreq.reply_type = 0;
-            msgsnd(app->msqid, &hreq, MSG_SIZE, IPC_NOWAIT);
+            ds_conn_send(app->conn, &hreq, NULL);
         }
     } else {
         ui_stop_auth_lock_timer(app);
@@ -265,16 +253,15 @@ static gboolean on_window_configure(GtkWidget *widget, GdkEventConfigure *event,
         return FALSE;
     }
 
-    if (!app->in_chat_mode) {
+    if (!app->in_chat_mode || g_get_monotonic_time() < app->geom_lock_until) {
         return FALSE;
     }
     if (app->manual_font_size <= 0) {
         apply_font_size(app, compute_auto_font_size(w, h));
     }
     update_chat_column_margins(app, w);
-    if (g_get_monotonic_time() >= app->geom_lock_until) {
-        capture_chat_geometry_from_window(app);
-    }
+    capture_chat_geometry_from_window(app);
+    schedule_client_config_save(app);
     return FALSE;
 }
 
@@ -338,7 +325,8 @@ static void on_window_destroy(GtkWidget *widget, gpointer data) {
     }
 
     ui_stop_auth_lock_timer(app);
-    save_current_client_config(app);
+    cancel_pending_geom_restore(app);
+    cancel_pending_geom_save(app);
     send_logout(app);
 
     if (app->w.chat_menu != NULL) {
@@ -749,7 +737,7 @@ DsGuiApp *ds_gui_app_create(void) {
         return NULL;
     }
     app->running = 1;
-    app->msqid = -1;
+    app->conn = NULL;
     app->next_msg_id = 1;
     app->font_size = 11;
     app->chat_col_margin = 140;
@@ -763,6 +751,17 @@ int ds_gui_app_run(DsGuiApp *app, int argc, char *argv[]) {
         return 1;
     }
 
+    signal(SIGPIPE, SIG_IGN);
+    const char *gdk_env = getenv("GDK_BACKEND");
+    const char *disp_env = getenv("DISPLAY");
+    if ((gdk_env == NULL || gdk_env[0] == '\0') && disp_env != NULL && disp_env[0] != '\0') {
+        /*
+         * Wayland xdg-shell forbids reading/setting global window coordinates
+         * (gtk_window_get_position / gtk_window_move). Prefer X11/XWayland when
+         * available so each user's window position persists across restarts.
+         */
+        gdk_set_allowed_backends("x11,wayland");
+    }
     gtk_init(&argc, &argv);
 
     if (e2e_init() != 0) {
@@ -772,28 +771,20 @@ int ds_gui_app_run(DsGuiApp *app, int argc, char *argv[]) {
 
     server_config_load_auto(&app->srv_cfg);
 
-    key_t key = ftok(app->srv_cfg.queue_key_path, app->srv_cfg.queue_key_proj);
-    if (key == (key_t)-1) {
-        perror("ftok");
-        return 1;
-    }
-
-    app->msqid = msgget(key, app->srv_cfg.ipc_mode);
-    if (app->msqid < 0) {
+    app->conn = ds_conn_connect(app->srv_cfg.socket_path);
+    if (app->conn == NULL) {
         GtkWidget *dlg = gtk_message_dialog_new(
             NULL,
             GTK_DIALOG_MODAL,
             GTK_MESSAGE_ERROR,
             GTK_BUTTONS_OK,
-            "Arbiter is not running.\nStart './bin/extraq arbiter' in a terminal first."
+            "Arbiter is not running (%s).\nStart './bin/extraq arbiter' or './bin/extraq daemon' first.",
+            app->srv_cfg.socket_path
         );
         gtk_dialog_run(GTK_DIALOG(dlg));
         gtk_widget_destroy(dlg);
         return 1;
     }
-
-    app->reply_type = REPLY_BASE + (long)getpid() * 2L;
-    app->who_reply_type = app->reply_type + 1L;
 
     build_ui(app);
 
@@ -805,6 +796,7 @@ int ds_gui_app_run(DsGuiApp *app, int argc, char *argv[]) {
     }
     if (pthread_create(&t_hb, NULL, heartbeat_worker, app) != 0) {
         app->running = 0;
+        ds_conn_close(app->conn);
         pthread_join(t_recv, NULL);
         perror("pthread_create");
         return 1;
@@ -814,6 +806,7 @@ int ds_gui_app_run(DsGuiApp *app, int argc, char *argv[]) {
 
     send_logout(app);
     app->running = 0;
+    ds_conn_close(app->conn);
     pthread_join(t_recv, NULL);
     pthread_join(t_hb, NULL);
     return 0;
@@ -823,6 +816,18 @@ void ds_gui_app_destroy(DsGuiApp *app) {
     if (app == NULL) {
         return;
     }
+    ds_conn_destroy(app->conn);
+    app->conn = NULL;
+    clear_all_dialogs(app);
+    free(app->dialogs);
+    app->dialogs = NULL;
+    app->dialog_cap = 0;
+    free(app->online_users);
+    app->online_users = NULL;
+    app->online_cap = 0;
+    free(app->rooms_cache);
+    app->rooms_cache = NULL;
+    app->rooms_cache_cap = 0;
     e2e_zero(app->my_pk, sizeof(app->my_pk));
     e2e_zero(app->my_sk, sizeof(app->my_sk));
     if (app->css_provider != NULL) {

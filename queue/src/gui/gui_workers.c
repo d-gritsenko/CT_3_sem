@@ -7,8 +7,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ipc.h>
-#include <sys/msg.h>
 #include <unistd.h>
 
 static struct ui_event *ui_event_new(DsGuiApp *app, int kind) {
@@ -33,7 +31,7 @@ void send_logout(DsGuiApp *app) {
     e2e_zero(app->my_sk, sizeof(app->my_sk));
     pthread_mutex_unlock(&app->mtx);
 
-    client_ipc_send_logout(app->msqid, my_id, my_tok, app->reply_type);
+    client_ipc_send_logout(app->conn, my_id, my_tok);
 }
 
 void send_read_ack(DsGuiApp *app, long msg_id, const char *sender_name) {
@@ -44,11 +42,11 @@ void send_read_ack(DsGuiApp *app, long msg_id, const char *sender_name) {
     snprintf(cur_name, sizeof(cur_name), "%.*s", MAX_NAME - 1, app->my_name);
     pthread_mutex_unlock(&app->mtx);
 
-    client_ipc_send_ack(app->msqid, my_id, my_tok, msg_id, sender_name, cur_name);
+    client_ipc_send_ack(app->conn, my_id, my_tok, msg_id, sender_name, cur_name);
 }
 
 void send_mark_read(DsGuiApp *app, const char *peer, int is_room) {
-    if (peer == NULL || peer[0] == '\0' || app->msqid < 0) {
+    if (peer == NULL || peer[0] == '\0' || app->conn == NULL) {
         return;
     }
 
@@ -64,17 +62,16 @@ void send_mark_read(DsGuiApp *app, const char *peer, int is_room) {
 
     struct qmsg req;
     memset(&req, 0, sizeof(req));
-    req.mtype = ARBITER_TYPE;
     req.cmd = CMD_MARK_READ;
     req.sender_id = my_id;
     req.target_id = is_room ? 1 : 0;
     req.session_token = my_tok;
     snprintf(req.name, sizeof(req.name), "%.*s", MAX_NAME - 1, peer);
-    msgsnd(app->msqid, &req, MSG_SIZE, IPC_NOWAIT);
+    ds_conn_send(app->conn, &req, NULL);
 }
 
 void send_typing(DsGuiApp *app) {
-    if (app->active_peer[0] == '\0' || app->msqid < 0) {
+    if (app->active_peer[0] == '\0' || app->conn == NULL) {
         return;
     }
 
@@ -100,13 +97,12 @@ void send_typing(DsGuiApp *app) {
 
     struct qmsg req;
     memset(&req, 0, sizeof(req));
-    req.mtype = ARBITER_TYPE;
     req.cmd = CMD_TYPING;
     req.sender_id = my_id;
     req.target_id = app->active_is_room ? 1 : 0;
     req.session_token = my_tok;
     snprintf(req.name, sizeof(req.name), "%.*s", MAX_NAME - 1, app->active_peer);
-    msgsnd(app->msqid, &req, MSG_SIZE, IPC_NOWAIT);
+    ds_conn_send(app->conn, &req, NULL);
 }
 
 int ensure_dialog_peer_pk(DsGuiApp *app, struct dialog_entry *d, int force_refresh) {
@@ -137,7 +133,7 @@ int ensure_dialog_peer_pk(DsGuiApp *app, struct dialog_entry *d, int force_refre
     }
 
     unsigned char pk[E2E_PK_BYTES];
-    if (client_ipc_fetch_pubkey(app->msqid, cur_id, cur_tok, app->reply_type, d->peer, pk, NULL)) {
+    if (client_ipc_fetch_pubkey(app->conn, cur_id, cur_tok, d->peer, pk, NULL)) {
         memcpy(d->peer_pk, pk, E2E_PK_BYTES);
         d->has_peer_pk = 1;
         int tofu = e2e_tofu_verify(cur_name, d->peer, pk);
@@ -204,6 +200,9 @@ gboolean ui_handle_event(gpointer user_data) {
     DsGuiApp *app = (ev != NULL) ? ev->app : NULL;
 
     if (ev == NULL || app == NULL || !app->running || app->w.chat_view == NULL) {
+        if (ev != NULL) {
+            free(ev->dyn_text);
+        }
         free(ev);
         return G_SOURCE_REMOVE;
     }
@@ -216,7 +215,7 @@ gboolean ui_handle_event(gpointer user_data) {
 
             char plain[MAX_TEXT];
             decrypt_dm_for_dialog(app, d, ev->text, plain, sizeof(plain));
-            ui_append_dialog_msg_ts(app, d, ev->msg_id, (time_t)ev->timestamp, 0, 0,
+            ui_append_dialog_msg_ts(app, d, ev->msg_id, (time_t)ev->timestamp, 0, 0, -1,
                                     "incoming", ev->sender, prefix, plain);
 
             if (d->typing_until > 0 && strcmp(d->typing_user, ev->sender) == 0) {
@@ -252,12 +251,16 @@ gboolean ui_handle_event(gpointer user_data) {
                 copy_utf8_safe(plain, sizeof(plain), ev->text);
             }
             if (ev->is_outgoing) {
-                ui_append_dialog_msg_ts(app, d, ev->msg_id, (time_t)ev->timestamp, 1, ev->is_edited,
+                int rs = ev->is_room ? 0 : (ev->is_unread ? 0 : 1);
+                ui_append_dialog_msg_ts(app, d, ev->msg_id, (time_t)ev->timestamp, 1, ev->is_edited, rs,
                                         "outgoing", ev->sender, "you: ", plain);
+                if (!ev->is_room && rs == 0) {
+                    record_unacked_id(d, ev->msg_id);
+                }
             } else {
                 char prefix[MAX_NAME + 8];
                 snprintf(prefix, sizeof(prefix), "%s: ", ev->sender);
-                ui_append_dialog_msg_ts(app, d, ev->msg_id, (time_t)ev->timestamp, 0, ev->is_edited,
+                ui_append_dialog_msg_ts(app, d, ev->msg_id, (time_t)ev->timestamp, 0, ev->is_edited, -1,
                                         "incoming", ev->sender, prefix, plain);
 
                 if (ev->is_unread) {
@@ -282,7 +285,7 @@ gboolean ui_handle_event(gpointer user_data) {
             } else {
                 char prefix[MAX_NAME + 8];
                 snprintf(prefix, sizeof(prefix), "%s: ", ev->sender);
-                ui_append_dialog_msg_ts(app, d, ev->msg_id, (time_t)ev->timestamp, 0, 0,
+                ui_append_dialog_msg_ts(app, d, ev->msg_id, (time_t)ev->timestamp, 0, 0, -1,
                                         "incoming", ev->sender, prefix, ev->text);
 
                 if (d->typing_until > 0 && strcmp(d->typing_user, ev->sender) == 0) {
@@ -358,9 +361,9 @@ gboolean ui_handle_event(gpointer user_data) {
         ui_rebuild_rooms_list(app);
         ui_update_tab_labels(app);
     } else if (ev->kind == EV_WHO) {
-        ui_update_users_list(app, ev->msg_id, ev->text);
+        ui_update_users_list(app, ev->msg_id, ev->dyn_text != NULL ? ev->dyn_text : ev->text);
     } else if (ev->kind == EV_ROOMS) {
-        ui_update_rooms_list(app, ev->msg_id, ev->text);
+        ui_update_rooms_list(app, ev->msg_id, ev->dyn_text != NULL ? ev->dyn_text : ev->text);
     } else if (ev->kind == EV_LOST) {
         save_current_client_config(app);
         pthread_mutex_lock(&app->mtx);
@@ -380,6 +383,7 @@ gboolean ui_handle_event(gpointer user_data) {
         gtk_label_set_text(GTK_LABEL(app->w.auth_err), "Connection lost (arbiter stopped).");
     }
 
+    free(ev->dyn_text);
     free(ev);
     return G_SOURCE_REMOVE;
 }
@@ -389,140 +393,151 @@ void *recv_worker(void *arg) {
     struct qmsg msg;
 
     while (app->running) {
-        pthread_mutex_lock(&app->mtx);
-        long my_id = app->my_id;
-        pthread_mutex_unlock(&app->mtx);
-
-        if (my_id <= 0) {
-            usleep(50000);
+        int rrc = ds_conn_recv_event(app->conn, &msg, NULL, 100);
+        if (rrc == 0) {
             continue;
         }
-
-        ssize_t n = msgrcv(app->msqid, &msg, MSG_SIZE, my_id, IPC_NOWAIT);
-        if (n >= 0) {
-            if (msg.cmd == CMD_CHAT) {
-                msg.sender_name[MAX_NAME - 1] = '\0';
-                msg.text[MAX_TEXT - 1] = '\0';
-                struct ui_event *ev = ui_event_new(app, EV_CHAT);
-                if (ev != NULL) {
-                    ev->msg_id = msg.msg_id;
-                    ev->timestamp = msg.timestamp;
-                    copy_utf8_safe(ev->sender, sizeof(ev->sender), msg.sender_name);
-                    copy_utf8_safe(ev->text, sizeof(ev->text), msg.text);
-                    g_idle_add(ui_handle_event, ev);
-                }
-            } else if (msg.cmd == CMD_HISTORY_ITEM) {
-                msg.name[MAX_NAME - 1] = '\0';
-                msg.sender_name[MAX_NAME - 1] = '\0';
-                msg.text[MAX_TEXT - 1] = '\0';
-                struct ui_event *ev = ui_event_new(app, EV_HISTORY_ITEM);
-                if (ev != NULL) {
-                    ev->is_room = (msg.target_id != 0);
-                    ev->is_outgoing = (msg.sender_id & 1) != 0;
-                    ev->is_unread = (msg.sender_id & 2) != 0;
-                    ev->is_edited = (msg.sender_id & 4) != 0;
-                    ev->msg_id = msg.msg_id;
-                    ev->timestamp = msg.timestamp;
-                    copy_utf8_safe(ev->room, sizeof(ev->room), msg.name);
-                    copy_utf8_safe(ev->sender, sizeof(ev->sender), msg.sender_name);
-                    copy_utf8_safe(ev->text, sizeof(ev->text), msg.text);
-                    g_idle_add(ui_handle_event, ev);
-                }
-            } else if (msg.cmd == CMD_ROOM_MSG) {
-                msg.name[MAX_NAME - 1] = '\0';
-                msg.sender_name[MAX_NAME - 1] = '\0';
-                msg.text[MAX_TEXT - 1] = '\0';
-                struct ui_event *ev = ui_event_new(app, EV_ROOM_MSG);
-                if (ev != NULL) {
-                    ev->msg_id = msg.msg_id;
-                    ev->timestamp = msg.timestamp;
-                    copy_utf8_safe(ev->room, sizeof(ev->room), msg.name);
-                    copy_utf8_safe(ev->sender, sizeof(ev->sender), msg.sender_name);
-                    copy_utf8_safe(ev->text, sizeof(ev->text), msg.text);
-                    g_idle_add(ui_handle_event, ev);
-                }
-            } else if (msg.cmd == CMD_ACK) {
-                msg.sender_name[MAX_NAME - 1] = '\0';
-                struct ui_event *ev = ui_event_new(app, EV_ACK);
-                if (ev != NULL) {
-                    ev->msg_id = msg.msg_id;
-                    copy_utf8_safe(ev->sender, sizeof(ev->sender), msg.sender_name);
-                    g_idle_add(ui_handle_event, ev);
-                }
-            } else if (msg.cmd == CMD_TYPING) {
-                msg.sender_name[MAX_NAME - 1] = '\0';
-                struct ui_event *ev = ui_event_new(app, EV_TYPING);
-                if (ev != NULL) {
-                    ev->is_room = (msg.target_id != 0);
-                    copy_utf8_safe(ev->room, sizeof(ev->room), msg.name);
-                    copy_utf8_safe(ev->sender, sizeof(ev->sender), msg.sender_name);
-                    g_idle_add(ui_handle_event, ev);
-                }
-            } else if (msg.cmd == CMD_MSG_EDIT) {
-                msg.name[MAX_NAME - 1] = '\0';
-                msg.sender_name[MAX_NAME - 1] = '\0';
-                msg.text[MAX_TEXT - 1] = '\0';
-                struct ui_event *ev = ui_event_new(app, EV_MSG_EDIT);
-                if (ev != NULL) {
-                    ev->is_room = (msg.target_id != 0);
-                    ev->msg_id = msg.msg_id;
-                    copy_utf8_safe(ev->room, sizeof(ev->room), msg.name);
-                    copy_utf8_safe(ev->sender, sizeof(ev->sender), msg.sender_name);
-                    copy_utf8_safe(ev->text, sizeof(ev->text), msg.text);
-                    g_idle_add(ui_handle_event, ev);
-                }
-            } else if (msg.cmd == CMD_MSG_DELETE) {
-                msg.name[MAX_NAME - 1] = '\0';
-                msg.sender_name[MAX_NAME - 1] = '\0';
-                struct ui_event *ev = ui_event_new(app, EV_MSG_DELETE);
-                if (ev != NULL) {
-                    ev->is_room = (msg.target_id != 0);
-                    ev->msg_id = msg.msg_id;
-                    copy_utf8_safe(ev->room, sizeof(ev->room), msg.name);
-                    copy_utf8_safe(ev->sender, sizeof(ev->sender), msg.sender_name);
-                    g_idle_add(ui_handle_event, ev);
-                }
-            } else if (msg.cmd == CMD_ROOM_INFO) {
-                msg.name[MAX_NAME - 1] = '\0';
-                msg.sender_name[MAX_NAME - 1] = '\0';
-                msg.text[MAX_TEXT - 1] = '\0';
-                struct ui_event *ev = ui_event_new(app, EV_ROOM_INFO);
-                if (ev != NULL) {
-                    ev->is_room = 1;
-                    ev->msg_id = msg.msg_id;
-                    copy_utf8_safe(ev->room, sizeof(ev->room), msg.name);
-                    copy_utf8_safe(ev->sender, sizeof(ev->sender), msg.sender_name);
-                    copy_utf8_safe(ev->text, sizeof(ev->text), msg.text);
-                    g_idle_add(ui_handle_event, ev);
-                }
-            } else if (msg.cmd == CMD_ROOM_KICK) {
-                msg.name[MAX_NAME - 1] = '\0';
-                msg.sender_name[MAX_NAME - 1] = '\0';
-                struct ui_event *ev = ui_event_new(app, EV_ROOM_KICK);
-                if (ev != NULL) {
-                    ev->is_room = 1;
-                    copy_utf8_safe(ev->room, sizeof(ev->room), msg.name);
-                    copy_utf8_safe(ev->sender, sizeof(ev->sender), msg.sender_name);
-                    g_idle_add(ui_handle_event, ev);
-                }
-            }
-        } else {
-            if (errno == ENOMSG) {
-                usleep(50000);
-            } else if (errno == EINTR) {
-                continue;
-            } else {
+        if (rrc < 0) {
+            if (app->running) {
                 struct ui_event *ev = ui_event_new(app, EV_LOST);
                 if (ev != NULL) {
                     g_idle_add(ui_handle_event, ev);
                 }
                 app->running = 0;
-                break;
+            }
+            break;
+        }
+
+        if (msg.cmd == CMD_CHAT) {
+            msg.sender_name[MAX_NAME - 1] = '\0';
+            msg.text[MAX_TEXT - 1] = '\0';
+            struct ui_event *ev = ui_event_new(app, EV_CHAT);
+            if (ev != NULL) {
+                ev->msg_id = msg.msg_id;
+                ev->timestamp = msg.timestamp;
+                copy_utf8_safe(ev->sender, sizeof(ev->sender), msg.sender_name);
+                copy_utf8_safe(ev->text, sizeof(ev->text), msg.text);
+                g_idle_add(ui_handle_event, ev);
+            }
+        } else if (msg.cmd == CMD_HISTORY_ITEM) {
+            msg.name[MAX_NAME - 1] = '\0';
+            msg.sender_name[MAX_NAME - 1] = '\0';
+            msg.text[MAX_TEXT - 1] = '\0';
+            struct ui_event *ev = ui_event_new(app, EV_HISTORY_ITEM);
+            if (ev != NULL) {
+                ev->is_room = (msg.target_id != 0);
+                ev->is_outgoing = (msg.sender_id & 1) != 0;
+                ev->is_unread = (msg.sender_id & 2) != 0;
+                ev->is_edited = (msg.sender_id & 4) != 0;
+                ev->msg_id = msg.msg_id;
+                ev->timestamp = msg.timestamp;
+                copy_utf8_safe(ev->room, sizeof(ev->room), msg.name);
+                copy_utf8_safe(ev->sender, sizeof(ev->sender), msg.sender_name);
+                copy_utf8_safe(ev->text, sizeof(ev->text), msg.text);
+                g_idle_add(ui_handle_event, ev);
+            }
+        } else if (msg.cmd == CMD_ROOM_MSG) {
+            msg.name[MAX_NAME - 1] = '\0';
+            msg.sender_name[MAX_NAME - 1] = '\0';
+            msg.text[MAX_TEXT - 1] = '\0';
+            struct ui_event *ev = ui_event_new(app, EV_ROOM_MSG);
+            if (ev != NULL) {
+                ev->msg_id = msg.msg_id;
+                ev->timestamp = msg.timestamp;
+                copy_utf8_safe(ev->room, sizeof(ev->room), msg.name);
+                copy_utf8_safe(ev->sender, sizeof(ev->sender), msg.sender_name);
+                copy_utf8_safe(ev->text, sizeof(ev->text), msg.text);
+                g_idle_add(ui_handle_event, ev);
+            }
+        } else if (msg.cmd == CMD_ACK) {
+            msg.sender_name[MAX_NAME - 1] = '\0';
+            struct ui_event *ev = ui_event_new(app, EV_ACK);
+            if (ev != NULL) {
+                ev->msg_id = msg.msg_id;
+                copy_utf8_safe(ev->sender, sizeof(ev->sender), msg.sender_name);
+                g_idle_add(ui_handle_event, ev);
+            }
+        } else if (msg.cmd == CMD_TYPING) {
+            msg.sender_name[MAX_NAME - 1] = '\0';
+            struct ui_event *ev = ui_event_new(app, EV_TYPING);
+            if (ev != NULL) {
+                ev->is_room = (msg.target_id != 0);
+                copy_utf8_safe(ev->room, sizeof(ev->room), msg.name);
+                copy_utf8_safe(ev->sender, sizeof(ev->sender), msg.sender_name);
+                g_idle_add(ui_handle_event, ev);
+            }
+        } else if (msg.cmd == CMD_MSG_EDIT) {
+            msg.name[MAX_NAME - 1] = '\0';
+            msg.sender_name[MAX_NAME - 1] = '\0';
+            msg.text[MAX_TEXT - 1] = '\0';
+            struct ui_event *ev = ui_event_new(app, EV_MSG_EDIT);
+            if (ev != NULL) {
+                ev->is_room = (msg.target_id != 0);
+                ev->msg_id = msg.msg_id;
+                copy_utf8_safe(ev->room, sizeof(ev->room), msg.name);
+                copy_utf8_safe(ev->sender, sizeof(ev->sender), msg.sender_name);
+                copy_utf8_safe(ev->text, sizeof(ev->text), msg.text);
+                g_idle_add(ui_handle_event, ev);
+            }
+        } else if (msg.cmd == CMD_MSG_DELETE) {
+            msg.name[MAX_NAME - 1] = '\0';
+            msg.sender_name[MAX_NAME - 1] = '\0';
+            struct ui_event *ev = ui_event_new(app, EV_MSG_DELETE);
+            if (ev != NULL) {
+                ev->is_room = (msg.target_id != 0);
+                ev->msg_id = msg.msg_id;
+                copy_utf8_safe(ev->room, sizeof(ev->room), msg.name);
+                copy_utf8_safe(ev->sender, sizeof(ev->sender), msg.sender_name);
+                g_idle_add(ui_handle_event, ev);
+            }
+        } else if (msg.cmd == CMD_ROOM_INFO) {
+            msg.name[MAX_NAME - 1] = '\0';
+            msg.sender_name[MAX_NAME - 1] = '\0';
+            msg.text[MAX_TEXT - 1] = '\0';
+            struct ui_event *ev = ui_event_new(app, EV_ROOM_INFO);
+            if (ev != NULL) {
+                ev->is_room = 1;
+                ev->msg_id = msg.msg_id;
+                copy_utf8_safe(ev->room, sizeof(ev->room), msg.name);
+                copy_utf8_safe(ev->sender, sizeof(ev->sender), msg.sender_name);
+                copy_utf8_safe(ev->text, sizeof(ev->text), msg.text);
+                g_idle_add(ui_handle_event, ev);
+            }
+        } else if (msg.cmd == CMD_ROOM_KICK) {
+            msg.name[MAX_NAME - 1] = '\0';
+            msg.sender_name[MAX_NAME - 1] = '\0';
+            struct ui_event *ev = ui_event_new(app, EV_ROOM_KICK);
+            if (ev != NULL) {
+                ev->is_room = 1;
+                copy_utf8_safe(ev->room, sizeof(ev->room), msg.name);
+                copy_utf8_safe(ev->sender, sizeof(ev->sender), msg.sender_name);
+                g_idle_add(ui_handle_event, ev);
             }
         }
     }
 
     return NULL;
+}
+
+static struct ui_event *make_list_event(DsGuiApp *app, int kind, long count, const char *list_str) {
+    struct ui_event *ev = ui_event_new(app, kind);
+    if (ev == NULL) {
+        return NULL;
+    }
+    ev->msg_id = count;
+    if (list_str != NULL) {
+        size_t len = strlen(list_str);
+        if (len < sizeof(ev->text)) {
+            memcpy(ev->text, list_str, len + 1);
+        } else {
+            ev->dyn_text = strdup(list_str);
+            if (ev->dyn_text == NULL) {
+                free(ev);
+                return NULL;
+            }
+        }
+    }
+    return ev;
 }
 
 void *heartbeat_worker(void *arg) {
@@ -531,12 +546,10 @@ void *heartbeat_worker(void *arg) {
     int poll_ticks = 0;
 
     long last_who_count = -1;
-    char last_who_list[MAX_TEXT];
-    last_who_list[0] = '\0';
+    char *last_who_list = NULL;
 
     long last_room_count = -1;
-    char last_room_list[MAX_TEXT];
-    last_room_list[0] = '\0';
+    char *last_room_list = NULL;
 
     while (app->running) {
         usleep(100000);
@@ -550,16 +563,17 @@ void *heartbeat_worker(void *arg) {
 
         if (my_id <= 0) {
             last_who_count = -1;
-            last_who_list[0] = '\0';
+            free(last_who_list);
+            last_who_list = NULL;
             last_room_count = -1;
-            last_room_list[0] = '\0';
+            free(last_room_list);
+            last_room_list = NULL;
             continue;
         }
 
         if (hb_ticks >= app->srv_cfg.heartbeat_interval * 10) {
             hb_ticks = 0;
-            if (client_ipc_send_heartbeat(app->msqid, my_id, my_tok, 1) < 0 &&
-                errno != EINTR && errno != EAGAIN) {
+            if (client_ipc_send_heartbeat(app->conn, my_id, my_tok) < 0) {
                 app->running = 0;
                 break;
             }
@@ -569,63 +583,61 @@ void *heartbeat_worker(void *arg) {
         if (forced || poll_ticks >= 20) {
             poll_ticks = 0;
 
-            drain_type(app->msqid, app->who_reply_type);
-
             struct qmsg req;
+            struct qmsg rep;
+            uint8_t *payload = NULL;
             memset(&req, 0, sizeof(req));
-            req.mtype = ARBITER_TYPE;
             req.cmd = CMD_WHO;
             req.sender_id = my_id;
             req.session_token = my_tok;
-            req.reply_type = app->who_reply_type;
 
-            if (msgsnd(app->msqid, &req, MSG_SIZE, IPC_NOWAIT) == 0) {
-                struct qmsg rep;
-                if (ipc_wait_reply(app->msqid, app->who_reply_type, &rep, 50) == 0) {
-                    rep.text[MAX_TEXT - 1] = '\0';
-                    if (forced || rep.target_id != last_who_count || strcmp(rep.text, last_who_list) != 0) {
-                        last_who_count = rep.target_id;
-                        snprintf(last_who_list, sizeof(last_who_list), "%.*s", MAX_TEXT - 1, rep.text);
-
-                        struct ui_event *ev = ui_event_new(app, EV_WHO);
-                        if (ev != NULL) {
-                            ev->msg_id = rep.target_id;
-                            snprintf(ev->text, sizeof(ev->text), "%.*s", MAX_TEXT - 1, rep.text);
-                            g_idle_add(ui_handle_event, ev);
-                        }
+            if (ds_conn_request(app->conn, &req, NULL, &rep, &payload, 1000) == 0) {
+                rep.text[MAX_TEXT - 1] = '\0';
+                const char *cur = ds_reply_text(&rep, payload);
+                if (forced || rep.target_id != last_who_count ||
+                    last_who_list == NULL || strcmp(cur, last_who_list) != 0) {
+                    last_who_count = rep.target_id;
+                    char *dup = strdup(cur);
+                    if (dup != NULL) {
+                        free(last_who_list);
+                        last_who_list = dup;
+                    }
+                    struct ui_event *ev = make_list_event(app, EV_WHO, rep.target_id, cur);
+                    if (ev != NULL) {
+                        g_idle_add(ui_handle_event, ev);
                     }
                 }
             }
-
-            drain_type(app->msqid, app->who_reply_type);
+            free(payload);
+            payload = NULL;
 
             memset(&req, 0, sizeof(req));
-            req.mtype = ARBITER_TYPE;
             req.cmd = CMD_ROOM_LIST;
             req.sender_id = my_id;
             req.session_token = my_tok;
-            req.reply_type = app->who_reply_type;
 
-            if (msgsnd(app->msqid, &req, MSG_SIZE, IPC_NOWAIT) == 0) {
-                struct qmsg rep;
-                if (ipc_wait_reply(app->msqid, app->who_reply_type, &rep, 50) == 0) {
-                    rep.text[MAX_TEXT - 1] = '\0';
-                    if (forced || rep.target_id != last_room_count || strcmp(rep.text, last_room_list) != 0) {
-                        last_room_count = rep.target_id;
-                        snprintf(last_room_list, sizeof(last_room_list), "%.*s", MAX_TEXT - 1, rep.text);
-
-                        struct ui_event *ev = ui_event_new(app, EV_ROOMS);
-                        if (ev != NULL) {
-                            ev->msg_id = rep.target_id;
-                            snprintf(ev->text, sizeof(ev->text), "%.*s", MAX_TEXT - 1, rep.text);
-                            g_idle_add(ui_handle_event, ev);
-                        }
+            if (ds_conn_request(app->conn, &req, NULL, &rep, &payload, 1000) == 0) {
+                rep.text[MAX_TEXT - 1] = '\0';
+                const char *cur = ds_reply_text(&rep, payload);
+                if (forced || rep.target_id != last_room_count ||
+                    last_room_list == NULL || strcmp(cur, last_room_list) != 0) {
+                    last_room_count = rep.target_id;
+                    char *dup = strdup(cur);
+                    if (dup != NULL) {
+                        free(last_room_list);
+                        last_room_list = dup;
+                    }
+                    struct ui_event *ev = make_list_event(app, EV_ROOMS, rep.target_id, cur);
+                    if (ev != NULL) {
+                        g_idle_add(ui_handle_event, ev);
                     }
                 }
             }
+            free(payload);
         }
     }
 
-    drain_type(app->msqid, app->who_reply_type);
+    free(last_who_list);
+    free(last_room_list);
     return NULL;
 }

@@ -1,5 +1,5 @@
 [Unit]
-Description=DeepSpeak Local IPC Messenger Arbiter
+Description=DeepSpeak Local AF_UNIX Messenger Arbiter
 After=local-fs.target
 
 [Service]

@@ -8,18 +8,20 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/file.h>
-#include <sys/ipc.h>
-#include <sys/msg.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include "server/arbiter.h"
 #include "cli/cli_client.h"
+#include "common/client_ipc.h"
 #include "common/config.h"
 #include "common/crypto.h"
 #include "common/log_util.h"
+#include "common/protocol.h"
 
 static volatile sig_atomic_t running = 1;
 static struct server_config g_cfg;
@@ -51,6 +53,35 @@ static long read_pid_from_lock(int fd) {
     buf[n] = '\0';
     long pid = strtol(buf, NULL, 10);
     return (pid > 1) ? pid : -1;
+}
+
+static int bind_arbiter_socket(void) {
+    if (strlen(g_cfg.socket_path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) {
+        fprintf(stderr, "Socket path too long: %s\n", g_cfg.socket_path);
+        return -1;
+    }
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return -1;
+    }
+    unlink(g_cfg.socket_path);
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, g_cfg.socket_path, strlen(g_cfg.socket_path) + 1);
+
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(fd);
+        return -1;
+    }
+    chmod(g_cfg.socket_path, (mode_t)g_cfg.ipc_mode);
+    if (listen(fd, 64) < 0) {
+        close(fd);
+        unlink(g_cfg.socket_path);
+        return -1;
+    }
+    return fd;
 }
 
 static int cmd_status(void) {
@@ -108,8 +139,8 @@ static int cmd_stop(void) {
     return 0;
 }
 
-static int run_arbiter_lifecycle(int msqid, int ready_fd) {
-    DsArbiter *arb = ds_arbiter_create(msqid, &g_cfg, &running);
+static int run_arbiter_lifecycle(int listen_fd, int ready_fd) {
+    DsArbiter *arb = ds_arbiter_create(listen_fd, &g_cfg, &running);
     if (arb == NULL) {
         if (ready_fd >= 0) {
             long fail = -1;
@@ -117,8 +148,9 @@ static int run_arbiter_lifecycle(int msqid, int ready_fd) {
             (void)w;
             close(ready_fd);
         }
-        msgctl(msqid, IPC_RMID, NULL);
-        fprintf(stderr, CLR_RED "! Failed to initialize SQLite database (%s)\n" CLR_RESET, g_cfg.db_path);
+        close(listen_fd);
+        unlink(g_cfg.socket_path);
+        fprintf(stderr, CLR_RED "! Failed to initialize arbiter or database (%s)\n" CLR_RESET, g_cfg.db_path);
         return 1;
     }
     int rc = ds_arbiter_run(arb, ready_fd);
@@ -126,8 +158,8 @@ static int run_arbiter_lifecycle(int msqid, int ready_fd) {
     return rc;
 }
 
-static int run_cli_lifecycle(int msqid) {
-    DsCliClient *cli = ds_cli_client_create(msqid, &g_cfg, &running);
+static int run_cli_lifecycle(DsClientConn *conn) {
+    DsCliClient *cli = ds_cli_client_create(conn, &g_cfg, &running);
     if (cli == NULL) {
         return 1;
     }
@@ -136,7 +168,7 @@ static int run_cli_lifecycle(int msqid) {
     return rc;
 }
 
-static int daemonize_and_run(key_t key) {
+static int daemonize_and_run(void) {
     int pfd[2];
     if (pipe(pfd) < 0) {
         perror("pipe");
@@ -162,7 +194,7 @@ static int daemonize_and_run(key_t key) {
                       dpid, g_cfg.log_path);
             return 0;
         }
-        fprintf(stderr, CLR_RED "! Failed to start daemon (already running or IPC error).\n" CLR_RESET);
+        fprintf(stderr, CLR_RED "! Failed to start daemon (already running or socket error).\n" CLR_RESET);
         return 1;
     }
 
@@ -205,8 +237,8 @@ static int daemonize_and_run(key_t key) {
     }
     write_pid_to_lock(lock_fd);
 
-    int msqid = msgget(key, g_cfg.ipc_mode | IPC_CREAT);
-    if (msqid < 0) {
+    int listen_fd = bind_arbiter_socket();
+    if (listen_fd < 0) {
         flock(lock_fd, LOCK_UN);
         close(lock_fd);
         long fail = -1;
@@ -235,7 +267,7 @@ static int daemonize_and_run(key_t key) {
 
     ds_log_set_color(0);
 
-    int rc = run_arbiter_lifecycle(msqid, pfd[1]);
+    int rc = run_arbiter_lifecycle(listen_fd, pfd[1]);
 
     flock(lock_fd, LOCK_UN);
     close(lock_fd);
@@ -278,22 +310,16 @@ int main(int argc, char *argv[]) {
     sa.sa_handler = on_signal;
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
-
-    key_t key = ftok(g_cfg.queue_key_path, g_cfg.queue_key_proj);
-    if (key == (key_t)-1) {
-        perror("ftok");
-        return 1;
-    }
+    signal(SIGPIPE, SIG_IGN);
 
     if (is_daemon) {
-        return daemonize_and_run(key);
+        return daemonize_and_run();
     }
 
-    int lock_fd = -1;
     if (is_arbiter) {
-        lock_fd = open(g_cfg.lock_path, O_CREAT | O_RDWR, 0644);
+        int lock_fd = open(g_cfg.lock_path, O_CREAT | O_RDWR, 0644);
         if (lock_fd < 0) {
-            perror("open lock file");
+            fprintf(stderr, "open lock file (%s): %s\n", g_cfg.lock_path, strerror(errno));
             return 1;
         }
         if (flock(lock_fd, LOCK_EX | LOCK_NB) < 0) {
@@ -306,32 +332,35 @@ int main(int argc, char *argv[]) {
             return 1;
         }
         write_pid_to_lock(lock_fd);
-    }
 
-    int flags = is_arbiter ? (g_cfg.ipc_mode | IPC_CREAT) : g_cfg.ipc_mode;
-    int msqid = msgget(key, flags);
-    if (msqid < 0) {
-        if (!is_arbiter && errno == ENOENT) {
-            fprintf(stderr, "Arbiter is not running. Start '%s arbiter' or '%s daemon' first.\n", argv[0], argv[0]);
-        } else {
-            perror("msgget");
-        }
-        if (lock_fd >= 0) {
+        int listen_fd = bind_arbiter_socket();
+        if (listen_fd < 0) {
+            fprintf(stderr, "bind arbiter socket (%s): %s\n", g_cfg.socket_path, strerror(errno));
             flock(lock_fd, LOCK_UN);
             close(lock_fd);
+            return 1;
+        }
+
+        int rc = run_arbiter_lifecycle(listen_fd, -1);
+
+        flock(lock_fd, LOCK_UN);
+        close(lock_fd);
+        unlink(g_cfg.lock_path);
+        return rc;
+    }
+
+    DsClientConn *conn = ds_conn_connect(g_cfg.socket_path);
+    if (conn == NULL) {
+        if (errno == ENOENT || errno == ECONNREFUSED) {
+            fprintf(stderr, "Arbiter is not running (%s). Start '%s arbiter' or '%s daemon' first.\n",
+                    g_cfg.socket_path, argv[0], argv[0]);
+        } else {
+            perror("connect");
         }
         return 1;
     }
 
-    int rc = is_arbiter
-        ? run_arbiter_lifecycle(msqid, -1)
-        : run_cli_lifecycle(msqid);
-
-    if (lock_fd >= 0) {
-        flock(lock_fd, LOCK_UN);
-        close(lock_fd);
-        unlink(g_cfg.lock_path);
-    }
-
+    int rc = run_cli_lifecycle(conn);
+    ds_conn_destroy(conn);
     return rc;
 }

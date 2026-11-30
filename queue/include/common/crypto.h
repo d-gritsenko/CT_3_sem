@@ -2,12 +2,19 @@
 #define CRYPTO_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #define E2E_PK_BYTES 32
 #define E2E_SK_BYTES 32
 #define E2E_PK_HEX_SIZE 65
 #define E2E_PREFIX "[[E2E:"
 #define E2E_SUFFIX "]]"
+
+#define E2E_FILE_MAGIC "DSF1"
+#define E2E_FILE_MAGIC_LEN 4
+#define E2E_FILE_NONCE_BYTES 24
+#define E2E_FILE_MAC_BYTES 16
+#define E2E_FILE_OVERHEAD (E2E_FILE_MAGIC_LEN + E2E_FILE_NONCE_BYTES + E2E_FILE_MAC_BYTES)
 
 #define E2E_TOFU_MATCH 0
 #define E2E_TOFU_NEW 1
@@ -30,6 +37,15 @@ int e2e_decrypt_dm(const char *encoded,
                    const unsigned char peer_pk[E2E_PK_BYTES],
                    const unsigned char my_sk[E2E_SK_BYTES],
                    char *out_plain, size_t out_size);
+int e2e_is_encrypted_blob(const uint8_t *data, size_t len);
+int e2e_encrypt_blob(const uint8_t *plain, size_t plain_len,
+                     const unsigned char peer_pk[E2E_PK_BYTES],
+                     const unsigned char my_sk[E2E_SK_BYTES],
+                     uint8_t **out_buf, size_t *out_len);
+int e2e_decrypt_blob(const uint8_t *enc, size_t enc_len,
+                     const unsigned char peer_pk[E2E_PK_BYTES],
+                     const unsigned char my_sk[E2E_SK_BYTES],
+                     uint8_t **out_plain, size_t *out_plain_len);
 void e2e_fingerprint(const unsigned char pk_a[E2E_PK_BYTES],
                      const unsigned char pk_b[E2E_PK_BYTES],
                      char *out, size_t out_size);

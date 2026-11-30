@@ -8,8 +8,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/ipc.h>
-#include <sys/msg.h>
 
 int is_user_online(const DsGuiApp *app, const char *name) {
     for (int i = 0; i < app->online_count; i++) {
@@ -24,10 +22,10 @@ struct dialog_entry *find_dialog(DsGuiApp *app, const char *peer, int is_room) {
     if (peer == NULL || peer[0] == '\0') {
         return NULL;
     }
-    for (int i = 0; i < MAX_DIALOGS; i++) {
-        if (app->dialogs[i].used && app->dialogs[i].is_room == is_room &&
-            strcmp(app->dialogs[i].peer, peer) == 0) {
-            return &app->dialogs[i];
+    for (int i = 0; i < app->dialog_count; i++) {
+        struct dialog_entry *d = app->dialogs[i];
+        if (d != NULL && d->is_room == is_room && strcmp(d->peer, peer) == 0) {
+            return d;
         }
     }
     return NULL;
@@ -38,21 +36,27 @@ struct dialog_entry *get_or_create_dialog(DsGuiApp *app, const char *peer, int i
     if (d != NULL) {
         return d;
     }
-    for (int i = 0; i < MAX_DIALOGS; i++) {
-        if (!app->dialogs[i].used) {
-            memset(&app->dialogs[i], 0, sizeof(app->dialogs[i]));
-            app->dialogs[i].used = 1;
-            app->dialogs[i].is_room = is_room;
-            app->dialogs[i].online = is_room ? 0 : is_user_online(app, peer);
-            snprintf(app->dialogs[i].peer, sizeof(app->dialogs[i].peer), "%.*s", MAX_NAME - 1, peer);
-            app->dialogs[i].buf = create_chat_buffer(app);
-            return &app->dialogs[i];
+    if (app->dialog_count >= app->dialog_cap) {
+        struct dialog_entry **nb = ds_grow_array(app->dialogs, &app->dialog_cap,
+                                                 app->dialog_count + 1, 16, sizeof(*app->dialogs));
+        if (nb == NULL) {
+            return NULL;
         }
+        app->dialogs = nb;
     }
-    return NULL;
+    d = calloc(1, sizeof(*d));
+    if (d == NULL) {
+        return NULL;
+    }
+    d->is_room = is_room;
+    d->online = is_room ? 0 : is_user_online(app, peer);
+    snprintf(d->peer, sizeof(d->peer), "%.*s", MAX_NAME - 1, peer);
+    d->buf = create_chat_buffer(app);
+    app->dialogs[app->dialog_count++] = d;
+    return d;
 }
 
-static void free_dialog_slots(struct dialog_entry *d) {
+static void free_dialog_entry(struct dialog_entry *d) {
     if (d == NULL) {
         return;
     }
@@ -62,7 +66,13 @@ static void free_dialog_slots(struct dialog_entry *d) {
             d->msgs[i].file_anchor = NULL;
         }
     }
-    d->msg_count = 0;
+    free(d->msgs);
+    free(d->pending_acks);
+    free(d->unacked_ids);
+    if (d->buf != NULL) {
+        g_object_unref(d->buf);
+    }
+    free(d);
 }
 
 void remove_dialog(DsGuiApp *app, const char *peer, int is_room) {
@@ -72,14 +82,15 @@ void remove_dialog(DsGuiApp *app, const char *peer, int is_room) {
     if (app->active_is_room == is_room && strcmp(app->active_peer, peer) == 0) {
         ui_switch_dialog(app, "", 0, 0);
     }
-    for (int i = 0; i < MAX_DIALOGS; i++) {
-        if (app->dialogs[i].used && app->dialogs[i].is_room == is_room &&
-            strcmp(app->dialogs[i].peer, peer) == 0) {
-            free_dialog_slots(&app->dialogs[i]);
-            if (app->dialogs[i].buf != NULL) {
-                g_object_unref(app->dialogs[i].buf);
+    for (int i = 0; i < app->dialog_count; i++) {
+        struct dialog_entry *d = app->dialogs[i];
+        if (d != NULL && d->is_room == is_room && strcmp(d->peer, peer) == 0) {
+            free_dialog_entry(d);
+            if (i < app->dialog_count - 1) {
+                memmove(&app->dialogs[i], &app->dialogs[i + 1],
+                        sizeof(*app->dialogs) * (size_t)(app->dialog_count - 1 - i));
             }
-            memset(&app->dialogs[i], 0, sizeof(app->dialogs[i]));
+            app->dialog_count--;
             break;
         }
     }
@@ -87,15 +98,11 @@ void remove_dialog(DsGuiApp *app, const char *peer, int is_room) {
 
 void clear_all_dialogs(DsGuiApp *app) {
     ui_switch_dialog(app, "", 0, 0);
-    for (int i = 0; i < MAX_DIALOGS; i++) {
-        if (app->dialogs[i].used) {
-            free_dialog_slots(&app->dialogs[i]);
-            if (app->dialogs[i].buf != NULL) {
-                g_object_unref(app->dialogs[i].buf);
-            }
-            memset(&app->dialogs[i], 0, sizeof(app->dialogs[i]));
-        }
+    for (int i = 0; i < app->dialog_count; i++) {
+        free_dialog_entry(app->dialogs[i]);
+        app->dialogs[i] = NULL;
     }
+    app->dialog_count = 0;
     if (app->sys_buf != NULL) {
         gtk_text_buffer_set_text(app->sys_buf, "", -1);
     }
@@ -116,11 +123,17 @@ void queue_dialog_ack(DsGuiApp *app, struct dialog_entry *d, long msg_id, const 
     if (d == NULL || msg_id <= 0 || sender == NULL || sender[0] == '\0') {
         return;
     }
-    if (d->pending_ack_count < MAX_PENDING_ACKS) {
-        d->pending_acks[d->pending_ack_count].msg_id = msg_id;
-        snprintf(d->pending_acks[d->pending_ack_count].sender, MAX_NAME, "%.*s", MAX_NAME - 1, sender);
-        d->pending_ack_count++;
+    if (d->pending_ack_count >= d->pending_ack_cap) {
+        struct pending_ack *nb = ds_grow_array(d->pending_acks, &d->pending_ack_cap,
+                                               d->pending_ack_count + 1, 32, sizeof(*d->pending_acks));
+        if (nb == NULL) {
+            return;
+        }
+        d->pending_acks = nb;
     }
+    d->pending_acks[d->pending_ack_count].msg_id = msg_id;
+    snprintf(d->pending_acks[d->pending_ack_count].sender, MAX_NAME, "%.*s", MAX_NAME - 1, sender);
+    d->pending_ack_count++;
 }
 
 void ui_update_tab_labels(DsGuiApp *app) {
@@ -130,14 +143,15 @@ void ui_update_tab_labels(DsGuiApp *app) {
 
     int unread_users = 0;
     int unread_rooms = 0;
-    for (int i = 0; i < MAX_DIALOGS; i++) {
-        if (!app->dialogs[i].used || app->dialogs[i].unread <= 0) {
+    for (int i = 0; i < app->dialog_count; i++) {
+        struct dialog_entry *d = app->dialogs[i];
+        if (d == NULL || d->unread <= 0) {
             continue;
         }
-        if (app->dialogs[i].is_room) {
-            unread_rooms += app->dialogs[i].unread;
+        if (d->is_room) {
+            unread_rooms += d->unread;
         } else {
-            unread_users += app->dialogs[i].unread;
+            unread_users += d->unread;
         }
     }
 
@@ -276,28 +290,29 @@ void ui_rebuild_users_list(DsGuiApp *app) {
         }
     }
 
-    for (int i = 0; i < MAX_DIALOGS; i++) {
-        if (!app->dialogs[i].used || app->dialogs[i].is_room) {
+    for (int i = 0; i < app->dialog_count; i++) {
+        struct dialog_entry *d = app->dialogs[i];
+        if (d == NULL || d->is_room) {
             continue;
         }
-        if (is_user_online(app, app->dialogs[i].peer)) {
+        if (is_user_online(app, d->peer)) {
             continue;
         }
-        char *esc = g_markup_escape_text(app->dialogs[i].peer, -1);
+        char *esc = g_markup_escape_text(d->peer, -1);
         char label_text[MAX_NAME * 6 + 160];
-        if (app->dialogs[i].unread > 0) {
+        if (d->unread > 0) {
             snprintf(label_text, sizeof(label_text),
                      "<span foreground='%s'>○</span> <span foreground='%s' weight='bold'>%s (%d)</span>",
-                     t->muted, t->unread, esc, app->dialogs[i].unread);
+                     t->muted, t->unread, esc, d->unread);
         } else {
             snprintf(label_text, sizeof(label_text),
                      "<span foreground='%s'>○ %s</span>", t->muted, esc);
         }
         g_free(esc);
 
-        GtkWidget *row = make_sidebar_row(label_text, "username", app->dialogs[i].peer);
+        GtkWidget *row = make_sidebar_row(label_text, "username", d->peer);
         gtk_list_box_insert(GTK_LIST_BOX(app->w.users_list), row, -1);
-        if (!app->active_is_room && strcmp(app->active_peer, app->dialogs[i].peer) == 0) {
+        if (!app->active_is_room && strcmp(app->active_peer, d->peer) == 0) {
             row_to_select = GTK_LIST_BOX_ROW(row);
         }
     }
@@ -374,25 +389,36 @@ void ui_update_users_list(DsGuiApp *app, long count, const char *list_text) {
     app->online_count = 0;
 
     if (list_text != NULL && list_text[0] != '\0') {
-        char copy[MAX_TEXT];
-        snprintf(copy, sizeof(copy), "%.*s", MAX_TEXT - 1, list_text);
-        char *saveptr = NULL;
-        char *tok = strtok_r(copy, ",", &saveptr);
-        while (tok != NULL && app->online_count < MAX_CLIENTS) {
-            while (*tok == ' ') {
-                tok++;
+        char *copy = strdup(list_text);
+        if (copy != NULL) {
+            char *saveptr = NULL;
+            char *tok = strtok_r(copy, ",", &saveptr);
+            while (tok != NULL) {
+                while (*tok == ' ') {
+                    tok++;
+                }
+                if (*tok != '\0') {
+                    if (app->online_count >= app->online_cap) {
+                        char (*nb)[MAX_NAME] = ds_grow_array(app->online_users, &app->online_cap,
+                                                             app->online_count + 1, 32,
+                                                             sizeof(*app->online_users));
+                        if (nb == NULL) {
+                            break;
+                        }
+                        app->online_users = nb;
+                    }
+                    snprintf(app->online_users[app->online_count], MAX_NAME, "%.*s", MAX_NAME - 1, tok);
+                    app->online_count++;
+                }
+                tok = strtok_r(NULL, ",", &saveptr);
             }
-            if (*tok != '\0') {
-                snprintf(app->online_users[app->online_count], MAX_NAME, "%.*s", MAX_NAME - 1, tok);
-                app->online_count++;
-            }
-            tok = strtok_r(NULL, ",", &saveptr);
+            free(copy);
         }
     }
 
-    for (int i = 0; i < MAX_DIALOGS; i++) {
-        if (app->dialogs[i].used && !app->dialogs[i].is_room) {
-            app->dialogs[i].online = is_user_online(app, app->dialogs[i].peer);
+    for (int i = 0; i < app->dialog_count; i++) {
+        if (app->dialogs[i] != NULL && !app->dialogs[i]->is_room) {
+            app->dialogs[i]->online = is_user_online(app, app->dialogs[i]->peer);
         }
     }
 
@@ -405,48 +431,59 @@ void ui_update_rooms_list(DsGuiApp *app, long count, const char *list_text) {
     (void)count;
     app->rooms_cache_count = 0;
 
-    for (int i = 0; i < MAX_DIALOGS; i++) {
-        if (app->dialogs[i].used && app->dialogs[i].is_room) {
-            app->dialogs[i].joined = 0;
-            app->dialogs[i].member_count = 0;
+    for (int i = 0; i < app->dialog_count; i++) {
+        if (app->dialogs[i] != NULL && app->dialogs[i]->is_room) {
+            app->dialogs[i]->joined = 0;
+            app->dialogs[i]->member_count = 0;
         }
     }
 
     if (list_text != NULL && list_text[0] != '\0') {
-        char copy[MAX_TEXT];
-        snprintf(copy, sizeof(copy), "%.*s", MAX_TEXT - 1, list_text);
-        char *saveptr = NULL;
-        char *tok = strtok_r(copy, ",", &saveptr);
-        while (tok != NULL && app->rooms_cache_count < MAX_ROOMS) {
-            while (*tok == ' ') {
-                tok++;
-            }
-            if (*tok != '\0') {
-                int joined = 0;
-                if (*tok == '*') {
-                    joined = 1;
+        char *copy = strdup(list_text);
+        if (copy != NULL) {
+            char *saveptr = NULL;
+            char *tok = strtok_r(copy, ",", &saveptr);
+            while (tok != NULL) {
+                while (*tok == ' ') {
                     tok++;
                 }
-                int members = 0;
-                char *lp = strrchr(tok, '(');
-                if (lp != NULL) {
-                    members = atoi(lp + 1);
-                    *lp = '\0';
-                }
                 if (*tok != '\0') {
-                    struct room_list_item *item = &app->rooms_cache[app->rooms_cache_count++];
-                    snprintf(item->name, sizeof(item->name), "%.*s", MAX_NAME - 1, tok);
-                    item->joined = joined;
-                    item->members = members;
+                    int joined = 0;
+                    if (*tok == '*') {
+                        joined = 1;
+                        tok++;
+                    }
+                    int members = 0;
+                    char *lp = strrchr(tok, '(');
+                    if (lp != NULL) {
+                        members = atoi(lp + 1);
+                        *lp = '\0';
+                    }
+                    if (*tok != '\0') {
+                        if (app->rooms_cache_count >= app->rooms_cache_cap) {
+                            struct room_list_item *nb = ds_grow_array(
+                                app->rooms_cache, &app->rooms_cache_cap,
+                                app->rooms_cache_count + 1, 16, sizeof(*app->rooms_cache));
+                            if (nb == NULL) {
+                                break;
+                            }
+                            app->rooms_cache = nb;
+                        }
+                        struct room_list_item *item = &app->rooms_cache[app->rooms_cache_count++];
+                        snprintf(item->name, sizeof(item->name), "%.*s", MAX_NAME - 1, tok);
+                        item->joined = joined;
+                        item->members = members;
 
-                    struct dialog_entry *d = find_dialog(app, item->name, 1);
-                    if (d != NULL) {
-                        d->joined = joined;
-                        d->member_count = members;
+                        struct dialog_entry *d = find_dialog(app, item->name, 1);
+                        if (d != NULL) {
+                            d->joined = joined;
+                            d->member_count = members;
+                        }
                     }
                 }
+                tok = strtok_r(NULL, ",", &saveptr);
             }
-            tok = strtok_r(NULL, ",", &saveptr);
+            free(copy);
         }
     }
 
@@ -479,25 +516,15 @@ static int do_join_room(DsGuiApp *app, const char *raw_name) {
         return 0;
     }
 
-    drain_type(app->msqid, app->reply_type);
     struct qmsg req;
     memset(&req, 0, sizeof(req));
-    req.mtype = ARBITER_TYPE;
     req.cmd = CMD_ROOM_JOIN;
     req.sender_id = cur_id;
     req.session_token = cur_tok;
-    req.reply_type = app->reply_type;
     snprintf(req.name, sizeof(req.name), "%.*s", MAX_NAME - 2, raw_name);
 
-    if (msgsnd(app->msqid, &req, MSG_SIZE, IPC_NOWAIT) < 0) {
-        ui_append_error(app, errno == EAGAIN
-            ? "Message queue is full, try again."
-            : "Failed to send room join request.");
-        return 0;
-    }
-
     struct qmsg rep;
-    if (ipc_wait_reply(app->msqid, app->reply_type, &rep, 200) < 0) {
+    if (ds_conn_request(app->conn, &req, NULL, &rep, NULL, 2000) < 0) {
         ui_append_error(app, "No response from arbiter.");
         return 0;
     }
@@ -558,25 +585,15 @@ void on_leave_room_clicked(GtkWidget *widget, gpointer data) {
     char rname[MAX_NAME];
     snprintf(rname, sizeof(rname), "%.*s", MAX_NAME - 1, app->active_peer);
 
-    drain_type(app->msqid, app->reply_type);
     struct qmsg req;
     memset(&req, 0, sizeof(req));
-    req.mtype = ARBITER_TYPE;
     req.cmd = CMD_ROOM_LEAVE;
     req.sender_id = cur_id;
     req.session_token = cur_tok;
-    req.reply_type = app->reply_type;
     snprintf(req.name, sizeof(req.name), "%.*s", MAX_NAME - 2, rname);
 
-    if (msgsnd(app->msqid, &req, MSG_SIZE, IPC_NOWAIT) < 0) {
-        ui_append_error(app, errno == EAGAIN
-            ? "Message queue is full, try again."
-            : "Failed to leave room.");
-        return;
-    }
-
     struct qmsg rep;
-    if (ipc_wait_reply(app->msqid, app->reply_type, &rep, 200) < 0) {
+    if (ds_conn_request(app->conn, &req, NULL, &rep, NULL, 2000) < 0) {
         ui_append_error(app, "No response from arbiter.");
         return;
     }
@@ -644,25 +661,15 @@ void on_delete_clicked(GtkWidget *widget, gpointer data) {
         return;
     }
 
-    drain_type(app->msqid, app->reply_type);
     struct qmsg req;
     memset(&req, 0, sizeof(req));
-    req.mtype = ARBITER_TYPE;
     req.cmd = is_room ? CMD_DELETE_ROOM : CMD_DELETE_CHAT;
     req.sender_id = cur_id;
     req.session_token = cur_tok;
-    req.reply_type = app->reply_type;
     snprintf(req.name, sizeof(req.name), "%.*s", MAX_NAME - 1, peer);
 
-    if (msgsnd(app->msqid, &req, MSG_SIZE, IPC_NOWAIT) < 0) {
-        ui_append_error(app, errno == EAGAIN
-            ? "Message queue is full, try again."
-            : "Failed to delete.");
-        return;
-    }
-
     struct qmsg rep;
-    if (ipc_wait_reply(app->msqid, app->reply_type, &rep, 200) < 0) {
+    if (ds_conn_request(app->conn, &req, NULL, &rep, NULL, 2000) < 0) {
         ui_append_error(app, "No response from arbiter.");
         return;
     }
@@ -705,23 +712,16 @@ static void on_kick_member_clicked(GtkWidget *btn, gpointer data) {
         return;
     }
 
-    drain_type(app->msqid, app->reply_type);
     struct qmsg req;
     memset(&req, 0, sizeof(req));
-    req.mtype = ARBITER_TYPE;
     req.cmd = CMD_ROOM_KICK;
     req.sender_id = cur_id;
     req.session_token = cur_tok;
-    req.reply_type = app->reply_type;
     snprintf(req.name, sizeof(req.name), "%.*s", MAX_NAME - 1, room);
     snprintf(req.text, sizeof(req.text), "%.*s", MAX_NAME - 1, target);
 
-    if (msgsnd(app->msqid, &req, MSG_SIZE, IPC_NOWAIT) < 0) {
-        ui_append_error(app, "Failed to send kick request.");
-        return;
-    }
     struct qmsg rep;
-    if (ipc_wait_reply(app->msqid, app->reply_type, &rep, 200) < 0) {
+    if (ds_conn_request(app->conn, &req, NULL, &rep, NULL, 2000) < 0) {
         ui_append_error(app, "No response from arbiter.");
         return;
     }
@@ -758,28 +758,23 @@ void on_room_info_activate(GtkMenuItem *item, gpointer data) {
     char rname[MAX_NAME];
     snprintf(rname, sizeof(rname), "%.*s", MAX_NAME - 1, app->active_peer);
 
-    drain_type(app->msqid, app->reply_type);
     struct qmsg req;
     memset(&req, 0, sizeof(req));
-    req.mtype = ARBITER_TYPE;
     req.cmd = CMD_ROOM_INFO;
     req.sender_id = cur_id;
     req.session_token = cur_tok;
-    req.reply_type = app->reply_type;
     snprintf(req.name, sizeof(req.name), "%.*s", MAX_NAME - 1, rname);
 
-    if (msgsnd(app->msqid, &req, MSG_SIZE, IPC_NOWAIT) < 0) {
-        ui_append_error(app, "Failed to request room info.");
-        return;
-    }
-
     struct qmsg rep;
-    if (ipc_wait_reply(app->msqid, app->reply_type, &rep, 200) < 0 || rep.target_id < 0) {
+    uint8_t *rep_payload = NULL;
+    if (ds_conn_request(app->conn, &req, NULL, &rep, &rep_payload, 2000) < 0 || rep.target_id < 0) {
+        free(rep_payload);
         ui_append_error(app, "Failed to load room info.");
         return;
     }
     rep.sender_name[MAX_NAME - 1] = '\0';
     rep.text[MAX_TEXT - 1] = '\0';
+    const char *members_str = ds_reply_text(&rep, rep_payload);
 
     struct dialog_entry *d = find_dialog(app, rname, 1);
     if (d != NULL && rep.sender_name[0] != '\0') {
@@ -848,10 +843,10 @@ void on_room_info_activate(GtkMenuItem *item, gpointer data) {
     GtkWidget *m_list = gtk_list_box_new();
     gtk_list_box_set_selection_mode(GTK_LIST_BOX(m_list), GTK_SELECTION_NONE);
 
-    char copy[MAX_TEXT];
-    snprintf(copy, sizeof(copy), "%.*s", MAX_TEXT - 1, rep.text);
+    char *copy = strdup(members_str);
+    free(rep_payload);
     char *saveptr = NULL;
-    char *tok = strtok_r(copy, ",", &saveptr);
+    char *tok = (copy != NULL) ? strtok_r(copy, ",", &saveptr) : NULL;
     while (tok != NULL) {
         int is_on = (tok[0] == '1');
         const char *uname = (tok[0] != '\0' && tok[1] == ' ') ? (tok + 2) : tok;
@@ -894,6 +889,7 @@ void on_room_info_activate(GtkMenuItem *item, gpointer data) {
         }
         tok = strtok_r(NULL, ",", &saveptr);
     }
+    free(copy);
 
     gtk_container_add(GTK_CONTAINER(m_scroll), m_list);
     gtk_box_pack_start(GTK_BOX(box), m_scroll, TRUE, TRUE, 0);
@@ -903,25 +899,20 @@ void on_room_info_activate(GtkMenuItem *item, gpointer data) {
     gint resp = gtk_dialog_run(GTK_DIALOG(dlg));
     if (resp == GTK_RESPONSE_APPLY && is_owner && topic_entry != NULL) {
         const char *new_topic = gtk_entry_get_text(GTK_ENTRY(topic_entry));
-        drain_type(app->msqid, app->reply_type);
         struct qmsg treq;
         memset(&treq, 0, sizeof(treq));
-        treq.mtype = ARBITER_TYPE;
         treq.cmd = CMD_ROOM_TOPIC;
         treq.sender_id = cur_id;
         treq.session_token = cur_tok;
-        treq.reply_type = app->reply_type;
         snprintf(treq.name, sizeof(treq.name), "%.*s", MAX_NAME - 1, rname);
         if (new_topic != NULL) {
             copy_utf8_safe(treq.text, sizeof(treq.text), new_topic);
         }
-        if (msgsnd(app->msqid, &treq, MSG_SIZE, IPC_NOWAIT) == 0) {
-            struct qmsg trep;
-            if (ipc_wait_reply(app->msqid, app->reply_type, &trep, 200) == 0 && trep.target_id > 0) {
-                if (d != NULL) {
-                    copy_utf8_safe(d->topic, sizeof(d->topic), new_topic != NULL ? new_topic : "");
-                    ui_update_chat_header(app);
-                }
+        struct qmsg trep;
+        if (ds_conn_request(app->conn, &treq, NULL, &trep, NULL, 2000) == 0 && trep.target_id > 0) {
+            if (d != NULL) {
+                copy_utf8_safe(d->topic, sizeof(d->topic), new_topic != NULL ? new_topic : "");
+                ui_update_chat_header(app);
             }
         }
     }
@@ -1012,21 +1003,11 @@ void on_new_chat_clicked(GtkWidget *widget, gpointer data) {
     uint64_t cur_tok = app->session_token;
     pthread_mutex_unlock(&app->mtx);
 
-    drain_type(app->msqid, app->reply_type);
-    struct qmsg ureq;
-    memset(&ureq, 0, sizeof(ureq));
-    ureq.mtype = ARBITER_TYPE;
-    ureq.cmd = CMD_PUBKEY_GET;
-    ureq.sender_id = cur_id;
-    ureq.session_token = cur_tok;
-    ureq.reply_type = app->reply_type;
-    snprintf(ureq.name, sizeof(ureq.name), "%.*s", MAX_NAME - 1, p);
-    if (msgsnd(app->msqid, &ureq, MSG_SIZE, IPC_NOWAIT) == 0) {
-        struct qmsg urep;
-        if (ipc_wait_reply(app->msqid, app->reply_type, &urep, 100) == 0 && urep.target_id == -2) {
-            ui_append_error(app, "User not found.");
-            return;
-        }
+    int not_found = 0;
+    client_ipc_fetch_pubkey(app->conn, cur_id, cur_tok, p, NULL, &not_found);
+    if (not_found) {
+        ui_append_error(app, "User not found.");
+        return;
     }
 
     ui_switch_dialog(app, p, 0, 1);

@@ -7,7 +7,7 @@
 
 typedef struct DsArbiter DsArbiter;
 
-DsArbiter *ds_arbiter_create(int msqid, const struct server_config *cfg,
+DsArbiter *ds_arbiter_create(int listen_fd, const struct server_config *cfg,
                              volatile sig_atomic_t *running_flag);
 int ds_arbiter_run(DsArbiter *self, int ready_fd);
 void ds_arbiter_destroy(DsArbiter *self);
