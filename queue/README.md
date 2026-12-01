@@ -7,10 +7,10 @@
 Проект разделён на независимые модули в объектно-ориентированном стиле на C (`DsDatabase`, `DsArbiter`, `DsClientConn`, `DsCliClient`, `DsGuiApp`) без изменяемого глобального состояния:
 
 - `include/common/` и `src/common/` — базовый переиспользуемый слой:
-  - `protocol.h` — фреймовый бинарный протокол (`struct qmsg` с `req_id` и `payload_len` для потоковой передачи файлов до 8 МБ), коды команд (`CMD_*`), парсеры маркеров вложений/цитат и безопасная UTF-8 обрезка (`copy_utf8_safe`);
-  - `config.h` / `config.c` — загрузка конфигурации сервера с приоритетом `DEEPSPEAK_CONF` → `./deepspeak.conf` → `/etc/deepspeak/deepspeak.conf` (`socket_path`, права `ipc_mode`, лимиты) и хранение пользовательских настроек GUI в `~/.deepspeak/<user>.conf` (`0600`);
-  - `crypto.h` / `crypto.c` — сквозное шифрование (E2EE) на базе libsodium (X25519 + XSalsa20-Poly1305): генерация и атомарное сохранение ключей (`0600`), TOFU-пиннинг (`~/.deepspeak/<user>.known_keys`), строгое шифрование DM (`[[E2E:<base64>]]`), затирание чувствительных буферов (`e2e_zero`) и отпечатки ключей;
-  - `client_ipc.h` / `client_ipc.c` (`DsClientConn`) — потокобезопасный клиентский транспорт поверх `AF_UNIX`: внутренний reader-поток (`poll`), RPC-сопоставление по `req_id` через `pthread_cond_timedwait` и очередь входящих событий;
+  - `protocol.h` — фреймовый бинарный протокол (`struct qmsg` с `req_id` и `payload_len` для потоковой передачи файлов и длинных списков до 8 МБ), коды команд (`CMD_*`), парсеры/форматтеры маркеров вложений/цитат, хелпер динамических массивов (`ds_grow_array`) и безопасная UTF-8 обрезка (`copy_utf8_safe`);
+  - `config.h` / `config.c` — загрузка конфигурации сервера с приоритетом `DEEPSPEAK_CONF` → `./deepspeak.conf` → `/etc/deepspeak/deepspeak.conf` (`socket_path`, права `ipc_mode`, лимиты), общая таблица тем (`ds_theme_names`) и хранение пользовательских настроек геометрии/масштаба в `~/.deepspeak/<user>.conf` (`0600`);
+  - `crypto.h` / `crypto.c` — сквозное шифрование (E2EE) на базе libsodium (X25519 + XSalsa20-Poly1305): генерация и атомарное сохранение ключей (`0600`), TOFU-пиннинг (`~/.deepspeak/<user>.known_keys`), строгое шифрование текстовых DM (`[[E2E:...]]`) и бинарных вложений DM (`DSF1` + `[[E2EF:...]]`), затирание чувствительных буферов (`e2e_zero`) и отпечатки ключей;
+  - `client_ipc.h` / `client_ipc.c` (`DsClientConn`) — потокобезопасный клиентский транспорт поверх `AF_UNIX`: внутренний reader-поток (`poll`), динамический связный список RPC по `req_id` через `pthread_cond_timedwait` и очередь входящих событий;
   - `log_util.h` / `log_util.c` — потокобезопасное логирование (`ds_printf`) с автоматическим отключением ANSI-цветов при `!isatty(STDOUT_FILENO)`.
 - `include/server/` и `src/server/` — серверная часть:
   - `db.h` / `db.c` (`DsDatabase`) — слой хранения на SQLite3 (`users.db`, права `0600`, WAL): пароли **Argon2id** с авто-миграцией, история DM и комнат, статусы прочтения, флаги редактирования, транзакционное локальное удаление (`BEGIN IMMEDIATE`), метаданные комнат и ACL вложений;
@@ -106,13 +106,23 @@ ls -l /run/deepspeak/arbiter.sock
 - `#<name> <pass>` — регистрация нового пользователя;
 - `@<name> <pass>` — вход;
 - `<name>#<text>` — отправка личного сообщения (строгое E2EE + TOFU);
-- `/trust <user>` — подтвердить новый публичный ключ собеседника при срабатывании TOFU;
+- `/reply <user|#room> <msg_id> <text>` — ответ с цитатой на сообщение `#id`;
+- `/edit <user|#room> <msg_id> <new_text>` — редактирование своего сообщения `#id`;
+- `/del <user|#room> <msg_id>` — удаление своего сообщения `#id` (и вложения на сервере);
 - `/join <room>` / `/leave <room>` / `/rooms` — управление комнатами;
-- `/r <room> <text>` — отправить сообщение в комнату;
-- `/history [user|#room]` — загрузить историю переписки;
+- `/r <#room|room> <text>` — отправить сообщение в комнату;
+- `/roominfo <#room|room>` — владелец, топик, закреп и участники комнаты;
+- `/topic <#room|room> [text|--clear]` — просмотр или изменение топика (владелец);
+- `/pin <#room|room> <#msg_id|text>` / `/unpin <#room|room>` — закрепить/открепить сообщение (владелец);
+- `/kick <#room|room> <user>` — исключить участника из комнаты (владелец);
+- `/history [user|#room]` / `/read <user|#room>` — загрузить историю (с авто-отметкой прочтения) или явно отметить прочитанным;
 - `/delchat <user|#room>` — удалить историю чата или комнаты для себя;
-- `/sendfile <user|#room> <path>` — отправить файл;
-- `/getfile <file_id> [dest_path]` — скачать файл (по умолчанию в `downloads/`, с проверкой ACL);
+- `/sendfile <user|#room> <path>` — отправить файл (E2EE в DM);
+- `/getfile <file_id> [dest_path]` — скачать и расшифровать файл (по умолчанию в `downloads/`, с проверкой ACL);
+- `/enc <user>` / `/trust <user>` — просмотр отпечатка E2EE и подтверждение нового ключа при срабатывании TOFU;
+- `/theme [0..4|name]` — просмотр или смена темы оформления;
+- `/settings [subcmd]` — просмотр и изменение настроек (`theme`, `scale <auto|10..18>`, `geom <x> <y> <w> <h>`, `reset-geom`, `color <on|off>`);
+- `/help` — полная справка по командам;
 - `?` или `/who` — список пользователей онлайн;
 - `##` — выход из аккаунта;
 - `Ctrl+D` — завершение работы клиента.
