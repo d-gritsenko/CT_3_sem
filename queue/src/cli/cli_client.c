@@ -2187,8 +2187,10 @@ static int cli_handle_settings(DsCliClient *self, const char *args) {
         ds_printf("  GUI Geom:   %s (x=%.3f, y=%.3f, w=%.3f, h=%.3f)\n",
                   cfg.has_geometry ? "saved" : "default",
                   cfg.x_rel, cfg.y_rel, cfg.w_rel, cfg.h_rel);
-        ds_printf("  Server:     sock=%s, hb=%ds/%ds, flood=%d/%ds\n",
-                  self->cfg->socket_path, self->cfg->heartbeat_interval,
+        const char *ep = ds_conn_endpoint(self->conn);
+        ds_printf("  Server:     %s, hb=%ds/%ds, flood=%d/%ds\n",
+                  (ep != NULL && ep[0] != '\0') ? ep : self->cfg->socket_path,
+                  self->cfg->heartbeat_interval,
                   self->cfg->heartbeat_timeout, self->cfg->flood_max_msgs,
                   self->cfg->flood_window_sec);
         pthread_mutex_unlock(&self->io_mtx);

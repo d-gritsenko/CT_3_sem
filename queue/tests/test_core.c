@@ -456,6 +456,54 @@ static void test_database_oop(void) {
     ds_log_set_color(1);
     ASSERT_EQ_INT(ds_log_get_color(), 1);
     ds_log_set_color(old_color);
+
+    /* Endpoint parser and resolution checks */
+    char ehost[CFG_PATH_MAX];
+    int eport = -1;
+    int eis_tcp = -1;
+
+    ASSERT_EQ_INT(ds_parse_endpoint("/tmp/ds.sock", 9443, ehost, sizeof(ehost), &eport, &eis_tcp), 0);
+    ASSERT_EQ_INT(eis_tcp, 0);
+    ASSERT_STREQ(ehost, "/tmp/ds.sock");
+
+    ASSERT_EQ_INT(ds_parse_endpoint("unix:///run/ds.sock", 9443, ehost, sizeof(ehost), &eport, &eis_tcp), 0);
+    ASSERT_EQ_INT(eis_tcp, 0);
+    ASSERT_STREQ(ehost, "/run/ds.sock");
+
+    ASSERT_EQ_INT(ds_parse_endpoint("127.0.0.1:9443", 9443, ehost, sizeof(ehost), &eport, &eis_tcp), 0);
+    ASSERT_EQ_INT(eis_tcp, 1);
+    ASSERT_STREQ(ehost, "127.0.0.1");
+    ASSERT_EQ_INT(eport, 9443);
+
+    ASSERT_EQ_INT(ds_parse_endpoint("tcp://chat.example.org:8443", 9443, ehost, sizeof(ehost), &eport, &eis_tcp), 0);
+    ASSERT_EQ_INT(eis_tcp, 1);
+    ASSERT_STREQ(ehost, "chat.example.org");
+    ASSERT_EQ_INT(eport, 8443);
+
+    ASSERT_EQ_INT(ds_parse_endpoint("[::1]:7777", 9443, ehost, sizeof(ehost), &eport, &eis_tcp), 0);
+    ASSERT_EQ_INT(eis_tcp, 1);
+    ASSERT_STREQ(ehost, "::1");
+    ASSERT_EQ_INT(eport, 7777);
+
+    ASSERT_EQ_INT(ds_parse_endpoint("10.0.0.5", 9443, ehost, sizeof(ehost), &eport, &eis_tcp), 0);
+    ASSERT_EQ_INT(eis_tcp, 1);
+    ASSERT_STREQ(ehost, "10.0.0.5");
+    ASSERT_EQ_INT(eport, 9443);
+
+    ASSERT_EQ_INT(ds_parse_endpoint("", 9443, ehost, sizeof(ehost), &eport, &eis_tcp), -1);
+    ASSERT_EQ_INT(ds_parse_endpoint("host:99999", 9443, ehost, sizeof(ehost), &eport, &eis_tcp), -1);
+    ASSERT_EQ_INT(ds_parse_endpoint("[::1", 9443, ehost, sizeof(ehost), &eport, &eis_tcp), -1);
+    ASSERT_EQ_INT(ds_parse_endpoint("http://example.com", 9443, ehost, sizeof(ehost), &eport, &eis_tcp), -1);
+
+    struct server_config ep_cfg;
+    server_config_defaults(&ep_cfg);
+    char resolved[CFG_PATH_MAX];
+    ds_resolve_client_endpoint(&ep_cfg, "192.168.1.10:9443", resolved, sizeof(resolved));
+    ASSERT_STREQ(resolved, "192.168.1.10:9443");
+    snprintf(ep_cfg.server_addr, sizeof(ep_cfg.server_addr), "10.0.0.2:9443");
+    unsetenv("DEEPSPEAK_CONNECT");
+    ds_resolve_client_endpoint(&ep_cfg, NULL, resolved, sizeof(resolved));
+    ASSERT_STREQ(resolved, "10.0.0.2:9443");
 }
 
 static void test_wire_framing(void) {

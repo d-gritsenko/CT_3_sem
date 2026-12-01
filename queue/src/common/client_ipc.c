@@ -1,9 +1,15 @@
 #define _DEFAULT_SOURCE
 
 #include "common/client_ipc.h"
+#include "common/config.h"
 #include "common/wire.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -30,8 +36,10 @@ struct ev_node {
 
 struct DsClientConn {
     int fd;
+    int is_tcp;
     int closed;
     int reader_started;
+    char endpoint[CFG_PATH_MAX];
     pthread_t reader_tid;
     uint64_t next_req_id;
     pthread_mutex_t send_mtx;
@@ -194,27 +202,113 @@ static void *conn_reader_thread(void *arg) {
     return NULL;
 }
 
-DsClientConn *ds_conn_connect(const char *sock_path) {
+static int connect_unix_endpoint(const char *sock_path) {
     if (sock_path == NULL || sock_path[0] == '\0' ||
         strlen(sock_path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) {
         errno = EINVAL;
-        return NULL;
+        return -1;
     }
-
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) {
-        return NULL;
+        return -1;
     }
-
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
-
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         int saved = errno;
         close(fd);
         errno = saved;
+        return -1;
+    }
+    return fd;
+}
+
+static int connect_tcp_endpoint(const char *host, int port, int timeout_ms) {
+    char port_str[16];
+    snprintf(port_str, sizeof(port_str), "%d", port);
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+
+    struct addrinfo *res = NULL;
+    int gai = getaddrinfo(host, port_str, &hints, &res);
+    if (gai != 0) {
+        errno = EHOSTUNREACH;
+        return -1;
+    }
+
+    int last_err = ECONNREFUSED;
+    int fd = -1;
+    for (struct addrinfo *rp = res; rp != NULL; rp = rp->ai_next) {
+        int sfd = socket(rp->ai_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, rp->ai_protocol);
+        if (sfd < 0) {
+            last_err = errno;
+            continue;
+        }
+        int crc = connect(sfd, rp->ai_addr, rp->ai_addrlen);
+        if (crc == 0) {
+            fd = sfd;
+            break;
+        }
+        if (errno == EINPROGRESS) {
+            struct pollfd pfd;
+            pfd.fd = sfd;
+            pfd.events = POLLOUT;
+            pfd.revents = 0;
+            int wait_ms = (timeout_ms > 0) ? timeout_ms : 5000;
+            int prc = poll(&pfd, 1, wait_ms);
+            if (prc > 0) {
+                int so_err = 0;
+                socklen_t slen = sizeof(so_err);
+                if (getsockopt(sfd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
+                    fd = sfd;
+                    break;
+                }
+                last_err = (so_err != 0) ? so_err : ECONNREFUSED;
+            } else if (prc == 0) {
+                last_err = ETIMEDOUT;
+            } else {
+                last_err = errno;
+            }
+        } else {
+            last_err = errno;
+        }
+        close(sfd);
+    }
+    freeaddrinfo(res);
+
+    if (fd < 0) {
+        errno = last_err;
+        return -1;
+    }
+
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) {
+        fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+    }
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+    return fd;
+}
+
+DsClientConn *ds_conn_connect_timeout(const char *endpoint, int timeout_ms) {
+    char host[CFG_PATH_MAX];
+    int port = 0;
+    int is_tcp = 0;
+    if (ds_parse_endpoint(endpoint, DS_DEFAULT_TCP_PORT, host, sizeof(host), &port, &is_tcp) != 0) {
+        errno = EINVAL;
+        return NULL;
+    }
+
+    int fd = is_tcp
+                 ? connect_tcp_endpoint(host, port, timeout_ms)
+                 : connect_unix_endpoint(host);
+    if (fd < 0) {
         return NULL;
     }
 
@@ -226,6 +320,8 @@ DsClientConn *ds_conn_connect(const char *sock_path) {
     }
 
     conn->fd = fd;
+    conn->is_tcp = is_tcp;
+    snprintf(conn->endpoint, sizeof(conn->endpoint), "%.*s", CFG_PATH_MAX - 1, endpoint);
     conn->next_req_id = 1;
     pthread_mutex_init(&conn->send_mtx, NULL);
     pthread_mutex_init(&conn->state_mtx, NULL);
@@ -248,6 +344,18 @@ DsClientConn *ds_conn_connect(const char *sock_path) {
     }
     conn->reader_started = 1;
     return conn;
+}
+
+DsClientConn *ds_conn_connect(const char *endpoint) {
+    return ds_conn_connect_timeout(endpoint, 5000);
+}
+
+const char *ds_conn_endpoint(const DsClientConn *conn) {
+    return (conn != NULL) ? conn->endpoint : "";
+}
+
+int ds_conn_is_tcp(const DsClientConn *conn) {
+    return (conn != NULL) ? conn->is_tcp : 0;
 }
 
 void ds_conn_close(DsClientConn *conn) {

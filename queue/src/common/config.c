@@ -194,6 +194,9 @@ void server_config_defaults(struct server_config *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     snprintf(cfg->socket_path, sizeof(cfg->socket_path), "/tmp/deepspeak_arbiter.sock");
     cfg->ipc_mode = 0600;
+    cfg->tcp_bind[0] = '\0';
+    cfg->tcp_port = DS_DEFAULT_TCP_PORT;
+    cfg->server_addr[0] = '\0';
     snprintf(cfg->db_path, sizeof(cfg->db_path), "users.db");
     snprintf(cfg->uploads_dir, sizeof(cfg->uploads_dir), "uploads");
     snprintf(cfg->backlog_file, sizeof(cfg->backlog_file), "chat_backlog.dat");
@@ -239,9 +242,23 @@ int server_config_load(const char *path, struct server_config *cfg) {
         }
 
         if (strcmp(key, "socket_path") == 0) {
-            snprintf(cfg->socket_path, sizeof(cfg->socket_path), "%.*s", CFG_PATH_MAX - 1, val);
+            if (strcasecmp(val, "none") == 0 || strcasecmp(val, "off") == 0) {
+                cfg->socket_path[0] = '\0';
+            } else {
+                snprintf(cfg->socket_path, sizeof(cfg->socket_path), "%.*s", CFG_PATH_MAX - 1, val);
+            }
         } else if (strcmp(key, "ipc_mode") == 0) {
             parse_octal_mode(val, &cfg->ipc_mode);
+        } else if (strcmp(key, "tcp_bind") == 0) {
+            if (strcasecmp(val, "none") == 0 || strcasecmp(val, "off") == 0) {
+                cfg->tcp_bind[0] = '\0';
+            } else {
+                snprintf(cfg->tcp_bind, sizeof(cfg->tcp_bind), "%.*s", CFG_PATH_MAX - 1, val);
+            }
+        } else if (strcmp(key, "tcp_port") == 0) {
+            parse_int_clamped(val, 1, 65535, &cfg->tcp_port);
+        } else if (strcmp(key, "server_addr") == 0) {
+            snprintf(cfg->server_addr, sizeof(cfg->server_addr), "%.*s", CFG_PATH_MAX - 1, val);
         } else if (strcmp(key, "db_path") == 0) {
             snprintf(cfg->db_path, sizeof(cfg->db_path), "%.*s", CFG_PATH_MAX - 1, val);
         } else if (strcmp(key, "uploads_dir") == 0) {
@@ -492,4 +509,158 @@ int client_config_unpack_geom(const char *buf, struct client_config *cfg) {
     cfg->manual_font_size = fs;
     cfg->has_geometry = 1;
     return 0;
+}
+
+static int parse_port_str(const char *s, int *out_port) {
+    if (s == NULL || s[0] == '\0') {
+        return -1;
+    }
+    long v = 0;
+    for (size_t i = 0; s[i] != '\0'; i++) {
+        if (s[i] < '0' || s[i] > '9') {
+            return -1;
+        }
+        v = v * 10 + (long)(s[i] - '0');
+        if (v > 65535L) {
+            return -1;
+        }
+    }
+    if (v < 1L || v > 65535L) {
+        return -1;
+    }
+    *out_port = (int)v;
+    return 0;
+}
+
+static int has_sock_suffix(const char *s) {
+    size_t len = strlen(s);
+    return (len >= 5 && strcmp(s + len - 5, ".sock") == 0);
+}
+
+int ds_parse_endpoint(const char *spec, int default_port,
+                      char *host_out, size_t host_sz,
+                      int *port_out, int *is_tcp_out) {
+    if (spec == NULL || spec[0] == '\0' || host_out == NULL || host_sz == 0) {
+        return -1;
+    }
+    if (default_port <= 0 || default_port > 65535) {
+        default_port = DS_DEFAULT_TCP_PORT;
+    }
+
+    int force_tcp = 0;
+    const char *p = spec;
+    if (strncmp(p, "unix://", 7) == 0) {
+        p += 7;
+        if (p[0] == '\0' || strlen(p) >= host_sz) {
+            return -1;
+        }
+        snprintf(host_out, host_sz, "%s", p);
+        if (port_out != NULL) *port_out = 0;
+        if (is_tcp_out != NULL) *is_tcp_out = 0;
+        return 0;
+    }
+    if (strncmp(p, "tcp://", 6) == 0) {
+        force_tcp = 1;
+        p += 6;
+    } else if (strstr(p, "://") != NULL) {
+        return -1;
+    } else if (p[0] == '/' || strncmp(p, "./", 2) == 0 ||
+               (has_sock_suffix(p) && strchr(p, ':') == NULL)) {
+        if (strlen(p) >= host_sz) {
+            return -1;
+        }
+        snprintf(host_out, host_sz, "%s", p);
+        if (port_out != NULL) *port_out = 0;
+        if (is_tcp_out != NULL) *is_tcp_out = 0;
+        return 0;
+    }
+
+    if (p[0] == '\0') {
+        return -1;
+    }
+
+    int port = default_port;
+    const char *host_start = p;
+    size_t host_len = 0;
+
+    if (p[0] == '[') {
+        const char *rb = strchr(p + 1, ']');
+        if (rb == NULL || rb == p + 1) {
+            return -1;
+        }
+        host_start = p + 1;
+        host_len = (size_t)(rb - host_start);
+        if (rb[1] == ':') {
+            if (parse_port_str(rb + 2, &port) != 0) {
+                return -1;
+            }
+        } else if (rb[1] != '\0') {
+            return -1;
+        }
+    } else {
+        const char *first_c = strchr(p, ':');
+        const char *last_c = strrchr(p, ':');
+        if (first_c != NULL) {
+            if (first_c != last_c || first_c == p) {
+                return -1;
+            }
+            host_len = (size_t)(first_c - p);
+            if (parse_port_str(first_c + 1, &port) != 0) {
+                return -1;
+            }
+        } else {
+            host_len = strlen(p);
+        }
+    }
+
+    if (host_len == 0 || host_len >= host_sz) {
+        return -1;
+    }
+    for (size_t i = 0; i < host_len; i++) {
+        unsigned char c = (unsigned char)host_start[i];
+        if (c <= 32 || c == '/' || c == '\\') {
+            return -1;
+        }
+    }
+
+    (void)force_tcp;
+    memcpy(host_out, host_start, host_len);
+    host_out[host_len] = '\0';
+    if (port_out != NULL) *port_out = port;
+    if (is_tcp_out != NULL) *is_tcp_out = 1;
+    return 0;
+}
+
+void ds_resolve_client_endpoint(const struct server_config *cfg,
+                                const char *cli_override,
+                                char *out, size_t out_sz) {
+    if (out == NULL || out_sz == 0) {
+        return;
+    }
+    out[0] = '\0';
+    if (cli_override != NULL && cli_override[0] != '\0') {
+        snprintf(out, out_sz, "%.*s", (int)out_sz - 1, cli_override);
+        return;
+    }
+    const char *env = getenv("DEEPSPEAK_CONNECT");
+    if (env != NULL && env[0] != '\0') {
+        snprintf(out, out_sz, "%.*s", (int)out_sz - 1, env);
+        return;
+    }
+    if (cfg != NULL) {
+        if (cfg->server_addr[0] != '\0') {
+            snprintf(out, out_sz, "%.*s", (int)out_sz - 1, cfg->server_addr);
+            return;
+        }
+        if (cfg->socket_path[0] != '\0') {
+            snprintf(out, out_sz, "%.*s", (int)out_sz - 1, cfg->socket_path);
+            return;
+        }
+        if (cfg->tcp_bind[0] != '\0') {
+            int p = (cfg->tcp_port > 0) ? cfg->tcp_port : DS_DEFAULT_TCP_PORT;
+            snprintf(out, out_sz, "127.0.0.1:%d", p);
+            return;
+        }
+    }
+    snprintf(out, out_sz, "/tmp/deepspeak_arbiter.sock");
 }

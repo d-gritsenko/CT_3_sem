@@ -6,10 +6,14 @@
 #define CFG_PATH_MAX 256
 #define CFG_DEFAULT_SERVER_PATH "deepspeak.conf"
 #define CFG_SYSTEM_SERVER_PATH "/etc/deepspeak/deepspeak.conf"
+#define DS_DEFAULT_TCP_PORT 9443
 
 struct server_config {
     char socket_path[CFG_PATH_MAX];
     int ipc_mode;
+    char tcp_bind[CFG_PATH_MAX];
+    int tcp_port;
+    char server_addr[CFG_PATH_MAX];
     char db_path[CFG_PATH_MAX];
     char uploads_dir[CFG_PATH_MAX];
     char backlog_file[CFG_PATH_MAX];
@@ -40,6 +44,13 @@ struct client_config {
 void server_config_defaults(struct server_config *cfg);
 int server_config_load(const char *path, struct server_config *cfg);
 void server_config_load_auto(struct server_config *cfg);
+
+int ds_parse_endpoint(const char *spec, int default_port,
+                      char *host_out, size_t host_sz,
+                      int *port_out, int *is_tcp_out);
+void ds_resolve_client_endpoint(const struct server_config *cfg,
+                                const char *cli_override,
+                                char *out, size_t out_sz);
 
 void client_config_defaults(struct client_config *cfg);
 int client_config_load(const char *username, struct client_config *cfg);

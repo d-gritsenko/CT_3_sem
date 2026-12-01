@@ -1,6 +1,11 @@
 socket_path = /run/deepspeak/arbiter.sock
 ipc_mode = 0660
 
+# Optional TCP listener (disabled by default; set tcp_bind to enable)
+# tcp_bind = 0.0.0.0
+# tcp_port = 9443
+# server_addr = 127.0.0.1:9443
+
 db_path = /var/lib/deepspeak/users.db
 uploads_dir = /var/lib/deepspeak/uploads
 backlog_file = /var/lib/deepspeak/chat_backlog.dat

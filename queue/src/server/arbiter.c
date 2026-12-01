@@ -8,8 +8,11 @@
 #include "common/protocol.h"
 #include "common/wire.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -93,8 +96,10 @@ struct tx_chunk {
 struct peer_conn {
     int used;
     int fd;
+    int is_tcp;
     uid_t peer_uid;
     pid_t peer_pid;
+    char peer_addr[64];
     long client_id;
     uint8_t prefix_buf[DS_WIRE_PREFIX_SIZE];
     size_t prefix_have;
@@ -152,7 +157,10 @@ struct auth_limit_entry {
 };
 
 struct DsArbiter {
-    int listen_fd;
+    int unix_listen_fd;
+    int tcp_listen_fd;
+    uint8_t unix_listen_tag;
+    uint8_t tcp_listen_tag;
     int epfd;
     const struct server_config *cfg;
     volatile sig_atomic_t *running;
@@ -1131,8 +1139,9 @@ static void handle_register(DsArbiter *self, struct peer_conn *conn, struct qmsg
 
             char ts[16];
             get_timestamp(ts, sizeof(ts));
-            ds_printf(CLR_DIM "[%s] " CLR_RESET CLR_GREEN "+ registered: %s (id=%ld, pid=%ld)\n" CLR_RESET,
-                      ts, self->clients[idx].name, self->clients[idx].id, (long)conn->peer_pid);
+            ds_printf(CLR_DIM "[%s] " CLR_RESET CLR_GREEN "+ registered: %s (id=%ld, %s)\n" CLR_RESET,
+                      ts, self->clients[idx].name, self->clients[idx].id,
+                      conn->peer_addr[0] != '\0' ? conn->peer_addr : "unix");
             fflush(stdout);
 
             if (deliver_pending(self, self->clients[idx].name, self->clients[idx].id) > 0) {
@@ -1177,8 +1186,9 @@ static void handle_login(DsArbiter *self, struct peer_conn *conn, struct qmsg *m
 
                 char ts[16];
                 get_timestamp(ts, sizeof(ts));
-                ds_printf(CLR_DIM "[%s] " CLR_RESET CLR_YELLOW "[DEBUG] + login: %s (id=%ld, pid=%ld)\n" CLR_RESET,
-                          ts, self->clients[idx].name, self->clients[idx].id, (long)conn->peer_pid);
+                ds_printf(CLR_DIM "[%s] " CLR_RESET CLR_YELLOW "[DEBUG] + login: %s (id=%ld, %s)\n" CLR_RESET,
+                          ts, self->clients[idx].name, self->clients[idx].id,
+                          conn->peer_addr[0] != '\0' ? conn->peer_addr : "unix");
                 fflush(stdout);
 
                 if (deliver_pending(self, self->clients[idx].name, self->clients[idx].id) > 0) {
@@ -1204,8 +1214,9 @@ static void handle_login(DsArbiter *self, struct peer_conn *conn, struct qmsg *m
 
                 char ts[16];
                 get_timestamp(ts, sizeof(ts));
-                ds_printf(CLR_DIM "[%s] " CLR_RESET CLR_GREEN "+ login: %s (id=%ld, theme=%d, pid=%ld)\n" CLR_RESET,
-                          ts, self->clients[idx].name, self->clients[idx].id, theme_id, (long)conn->peer_pid);
+                ds_printf(CLR_DIM "[%s] " CLR_RESET CLR_GREEN "+ login: %s (id=%ld, theme=%d, %s)\n" CLR_RESET,
+                          ts, self->clients[idx].name, self->clients[idx].id, theme_id,
+                          conn->peer_addr[0] != '\0' ? conn->peer_addr : "unix");
                 fflush(stdout);
 
                 if (deliver_pending(self, self->clients[idx].name, self->clients[idx].id) > 0) {
@@ -2282,9 +2293,44 @@ static void arbiter_dispatch(DsArbiter *self, struct peer_conn *conn,
     }
 }
 
-static void arbiter_handle_accept(DsArbiter *self) {
+static void format_tcp_peer_addr(const struct sockaddr_storage *ss, char *out, size_t out_sz) {
+    if (out == NULL || out_sz == 0) {
+        return;
+    }
+    if (ss->ss_family == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)ss;
+        char ip[INET_ADDRSTRLEN] = "";
+        if (inet_ntop(AF_INET, &sin->sin_addr, ip, sizeof(ip)) != NULL) {
+            snprintf(out, out_sz, "%s:%u", ip, (unsigned)ntohs(sin->sin_port));
+            return;
+        }
+    } else if (ss->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)ss;
+        if (IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr)) {
+            struct in_addr v4;
+            memcpy(&v4, &sin6->sin6_addr.s6_addr[12], sizeof(v4));
+            char ip[INET_ADDRSTRLEN] = "";
+            if (inet_ntop(AF_INET, &v4, ip, sizeof(ip)) != NULL) {
+                snprintf(out, out_sz, "%s:%u", ip, (unsigned)ntohs(sin6->sin6_port));
+                return;
+            }
+        } else {
+            char ip[INET6_ADDRSTRLEN] = "";
+            if (inet_ntop(AF_INET6, &sin6->sin6_addr, ip, sizeof(ip)) != NULL) {
+                snprintf(out, out_sz, "[%s]:%u", ip, (unsigned)ntohs(sin6->sin6_port));
+                return;
+            }
+        }
+    }
+    snprintf(out, out_sz, "tcp");
+}
+
+static void arbiter_handle_accept(DsArbiter *self, int lfd, int is_tcp) {
     for (;;) {
-        int cfd = accept4(self->listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        struct sockaddr_storage ss;
+        socklen_t slen = sizeof(ss);
+        int cfd = accept4(lfd, is_tcp ? (struct sockaddr *)&ss : NULL,
+                          is_tcp ? &slen : NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (cfd < 0) {
             if (errno == EINTR) {
                 continue;
@@ -2309,12 +2355,23 @@ static void arbiter_handle_accept(DsArbiter *self) {
         }
         conn->used = 1;
         conn->fd = cfd;
+        conn->is_tcp = is_tcp;
 
-        struct ucred cred;
-        socklen_t clen = sizeof(cred);
-        if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) == 0) {
-            conn->peer_uid = cred.uid;
-            conn->peer_pid = cred.pid;
+        if (is_tcp) {
+            int one = 1;
+            setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+            setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+            format_tcp_peer_addr(&ss, conn->peer_addr, sizeof(conn->peer_addr));
+        } else {
+            struct ucred cred;
+            socklen_t clen = sizeof(cred);
+            if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) == 0) {
+                conn->peer_uid = cred.uid;
+                conn->peer_pid = cred.pid;
+                snprintf(conn->peer_addr, sizeof(conn->peer_addr), "pid=%ld", (long)cred.pid);
+            } else {
+                snprintf(conn->peer_addr, sizeof(conn->peer_addr), "unix");
+            }
         }
 
         struct epoll_event ev;
@@ -2427,47 +2484,63 @@ static void arbiter_tick_maintenance(DsArbiter *self) {
     sweep_closed_conns(self);
 }
 
-static void print_arbiter_banner(const struct server_config *cfg, int restored) {
+static void print_arbiter_banner(const DsArbiter *self, int restored) {
+    const struct server_config *cfg = self->cfg;
     ds_printf(CLR_MAGENTA "╔══════════════════════════════════════════════════╗\n");
     ds_printf("║" CLR_BOLD "                DeepSpeak Arbiter                 " CLR_RESET CLR_MAGENTA "║\n");
     ds_printf("╚══════════════════════════════════════════════════╝\n" CLR_RESET);
     char ts[16];
     get_timestamp(ts, sizeof(ts));
-    ds_printf(CLR_DIM "[%s] " CLR_RESET CLR_GREEN "started" CLR_RESET
-              " (sock=%s, db=%s, heartbeat=%ds, offline_ttl=%ds, restored=%d)\n",
-              ts, cfg->socket_path, cfg->db_path, cfg->heartbeat_timeout, cfg->offline_ttl, restored);
+    ds_printf(CLR_DIM "[%s] " CLR_RESET CLR_GREEN "started" CLR_RESET " (", ts);
+    int need_comma = 0;
+    if (self->unix_listen_fd >= 0) {
+        ds_printf("sock=%s", cfg->socket_path);
+        need_comma = 1;
+    }
+    if (self->tcp_listen_fd >= 0) {
+        int port = (cfg->tcp_port > 0) ? cfg->tcp_port : DS_DEFAULT_TCP_PORT;
+        ds_printf("%stcp=%s:%d", need_comma ? ", " : "", cfg->tcp_bind, port);
+    }
+    ds_printf(", db=%s, heartbeat=%ds, offline_ttl=%ds, restored=%d)\n",
+              cfg->db_path, cfg->heartbeat_timeout, cfg->offline_ttl, restored);
     fflush(stdout);
 }
 
-DsArbiter *ds_arbiter_create(int listen_fd, const struct server_config *cfg,
+static int add_listener_epoll(int epfd, int lfd, void *tag) {
+    if (set_nonblocking(lfd) < 0) {
+        return -1;
+    }
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN;
+    ev.data.ptr = tag;
+    return epoll_ctl(epfd, EPOLL_CTL_ADD, lfd, &ev);
+}
+
+DsArbiter *ds_arbiter_create(int unix_listen_fd, int tcp_listen_fd,
+                             const struct server_config *cfg,
                              volatile sig_atomic_t *running_flag) {
-    if (listen_fd < 0 || cfg == NULL || running_flag == NULL) {
+    if ((unix_listen_fd < 0 && tcp_listen_fd < 0) || cfg == NULL || running_flag == NULL) {
         return NULL;
     }
     DsArbiter *self = calloc(1, sizeof(*self));
     if (self == NULL) {
         return NULL;
     }
-    self->listen_fd = listen_fd;
+    self->unix_listen_fd = unix_listen_fd;
+    self->tcp_listen_fd = tcp_listen_fd;
     self->epfd = -1;
     self->cfg = cfg;
     self->running = running_flag;
     self->next_id = 2;
 
-    if (set_nonblocking(listen_fd) < 0) {
-        free(self);
-        return NULL;
-    }
     self->epfd = epoll_create1(EPOLL_CLOEXEC);
     if (self->epfd < 0) {
         free(self);
         return NULL;
     }
-    struct epoll_event ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.events = EPOLLIN;
-    ev.data.ptr = NULL; /* sentinel for listen_fd */
-    if (epoll_ctl(self->epfd, EPOLL_CTL_ADD, listen_fd, &ev) < 0) {
+    if ((unix_listen_fd >= 0 && add_listener_epoll(self->epfd, unix_listen_fd, &self->unix_listen_tag) < 0) ||
+        (tcp_listen_fd >= 0 && add_listener_epoll(self->epfd, tcp_listen_fd, &self->tcp_listen_tag) < 0)) {
         close(self->epfd);
         free(self);
         return NULL;
@@ -2506,7 +2579,7 @@ int ds_arbiter_run(DsArbiter *self, int ready_fd) {
         (void)w;
         close(ready_fd);
     }
-    print_arbiter_banner(self->cfg, restored);
+    print_arbiter_banner(self, restored);
 
     time_t last_maint = time(NULL);
     struct epoll_event events[MAX_EPOLL_EVENTS];
@@ -2521,8 +2594,12 @@ int ds_arbiter_run(DsArbiter *self, int ready_fd) {
         }
 
         for (int i = 0; i < nfds; i++) {
-            if (events[i].data.ptr == NULL) {
-                arbiter_handle_accept(self);
+            if (events[i].data.ptr == &self->unix_listen_tag) {
+                arbiter_handle_accept(self, self->unix_listen_fd, 0);
+                continue;
+            }
+            if (events[i].data.ptr == &self->tcp_listen_tag) {
+                arbiter_handle_accept(self, self->tcp_listen_fd, 1);
                 continue;
             }
             struct peer_conn *conn = (struct peer_conn *)events[i].data.ptr;
@@ -2586,10 +2663,16 @@ void ds_arbiter_destroy(DsArbiter *self) {
         close(self->epfd);
         self->epfd = -1;
     }
-    if (self->listen_fd >= 0) {
-        close(self->listen_fd);
-        self->listen_fd = -1;
-        unlink(self->cfg->socket_path);
+    if (self->unix_listen_fd >= 0) {
+        close(self->unix_listen_fd);
+        self->unix_listen_fd = -1;
+        if (self->cfg->socket_path[0] != '\0') {
+            unlink(self->cfg->socket_path);
+        }
+    }
+    if (self->tcp_listen_fd >= 0) {
+        close(self->tcp_listen_fd);
+        self->tcp_listen_fd = -1;
     }
     char ts[16];
     get_timestamp(ts, sizeof(ts));

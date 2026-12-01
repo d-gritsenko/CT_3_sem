@@ -772,19 +772,65 @@ int ds_gui_app_run(DsGuiApp *app, int argc, char *argv[]) {
 
     server_config_load_auto(&app->srv_cfg);
 
-    app->conn = ds_conn_connect(app->srv_cfg.socket_path);
-    if (app->conn == NULL) {
-        GtkWidget *dlg = gtk_message_dialog_new(
+    const char *cli_ep = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--connect") == 0 && i + 1 < argc) {
+            cli_ep = argv[++i];
+        } else if (strncmp(argv[i], "--connect=", 10) == 0 && argv[i][10] != '\0') {
+            cli_ep = argv[i] + 10;
+        } else if (argv[i][0] != '-' && cli_ep == NULL) {
+            cli_ep = argv[i];
+        }
+    }
+
+    char endpoint[CFG_PATH_MAX];
+    ds_resolve_client_endpoint(&app->srv_cfg, cli_ep, endpoint, sizeof(endpoint));
+
+    while (app->conn == NULL) {
+        app->conn = ds_conn_connect(endpoint);
+        if (app->conn != NULL) {
+            break;
+        }
+
+        GtkWidget *dlg = gtk_dialog_new_with_buttons(
+            "DeepSpeak — Connect to Server",
             NULL,
             GTK_DIALOG_MODAL,
-            GTK_MESSAGE_ERROR,
-            GTK_BUTTONS_OK,
-            "Arbiter is not running (%s).\nStart './bin/extraq arbiter' or './bin/extraq daemon' first.",
-            app->srv_cfg.socket_path
+            "_Quit", GTK_RESPONSE_CANCEL,
+            "_Connect", GTK_RESPONSE_ACCEPT,
+            NULL
         );
-        gtk_dialog_run(GTK_DIALOG(dlg));
-        gtk_widget_destroy(dlg);
-        return 1;
+        gtk_dialog_set_default_response(GTK_DIALOG(dlg), GTK_RESPONSE_ACCEPT);
+
+        GtkWidget *area = gtk_dialog_get_content_area(GTK_DIALOG(dlg));
+        gtk_container_set_border_width(GTK_CONTAINER(area), 12);
+        gtk_box_set_spacing(GTK_BOX(area), 8);
+
+        char msg_buf[512];
+        snprintf(msg_buf, sizeof(msg_buf),
+                 "Cannot connect to server (%s): %s\nEnter host:port or UNIX socket path:",
+                 endpoint, strerror(errno));
+        GtkWidget *lbl = gtk_label_new(msg_buf);
+        gtk_label_set_line_wrap(GTK_LABEL(lbl), TRUE);
+        gtk_box_pack_start(GTK_BOX(area), lbl, FALSE, FALSE, 0);
+
+        GtkWidget *ep_entry = gtk_entry_new();
+        gtk_entry_set_text(GTK_ENTRY(ep_entry), endpoint);
+        gtk_entry_set_activates_default(GTK_ENTRY(ep_entry), TRUE);
+        gtk_box_pack_start(GTK_BOX(area), ep_entry, FALSE, FALSE, 0);
+
+        gtk_widget_show_all(area);
+        gint resp = gtk_dialog_run(GTK_DIALOG(dlg));
+        if (resp == GTK_RESPONSE_ACCEPT) {
+            const char *txt = gtk_entry_get_text(GTK_ENTRY(ep_entry));
+            if (txt != NULL && txt[0] != '\0') {
+                snprintf(endpoint, sizeof(endpoint), "%.*s", CFG_PATH_MAX - 1, txt);
+            }
+            gtk_widget_destroy(dlg);
+        } else {
+            gtk_widget_destroy(dlg);
+            return 1;
+        }
     }
 
     build_ui(app);

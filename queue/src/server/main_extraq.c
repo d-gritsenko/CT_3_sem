@@ -2,6 +2,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -55,7 +57,10 @@ static long read_pid_from_lock(int fd) {
     return (pid > 1) ? pid : -1;
 }
 
-static int bind_arbiter_socket(void) {
+static int bind_unix_socket(void) {
+    if (g_cfg.socket_path[0] == '\0') {
+        return -1;
+    }
     if (strlen(g_cfg.socket_path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) {
         fprintf(stderr, "Socket path too long: %s\n", g_cfg.socket_path);
         return -1;
@@ -82,6 +87,93 @@ static int bind_arbiter_socket(void) {
         return -1;
     }
     return fd;
+}
+
+static int bind_tcp_socket(void) {
+    if (g_cfg.tcp_bind[0] == '\0') {
+        return -1;
+    }
+    char host[CFG_PATH_MAX];
+    int port = (g_cfg.tcp_port > 0) ? g_cfg.tcp_port : DS_DEFAULT_TCP_PORT;
+    int is_tcp = 0;
+    if (ds_parse_endpoint(g_cfg.tcp_bind, port, host, sizeof(host), &port, &is_tcp) != 0 || !is_tcp) {
+        fprintf(stderr, "Invalid tcp_bind specification: %s\n", g_cfg.tcp_bind);
+        return -1;
+    }
+    snprintf(g_cfg.tcp_bind, sizeof(g_cfg.tcp_bind), "%.*s", CFG_PATH_MAX - 1, host);
+    g_cfg.tcp_port = port;
+
+    char port_str[16];
+    snprintf(port_str, sizeof(port_str), "%d", port);
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+
+    struct addrinfo *res = NULL;
+    int gai = getaddrinfo(host, port_str, &hints, &res);
+    if (gai != 0) {
+        fprintf(stderr, "getaddrinfo(%s:%s): %s\n", host, port_str, gai_strerror(gai));
+        return -1;
+    }
+
+    int fd = -1;
+    int last_err = EADDRINUSE;
+    for (struct addrinfo *rp = res; rp != NULL; rp = rp->ai_next) {
+        int sfd = socket(rp->ai_family, SOCK_STREAM | SOCK_CLOEXEC, rp->ai_protocol);
+        if (sfd < 0) {
+            last_err = errno;
+            continue;
+        }
+        int one = 1;
+        setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        if (rp->ai_family == AF_INET6 && strcmp(host, "::") == 0) {
+            int v6only = 0;
+            setsockopt(sfd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+        }
+        if (bind(sfd, rp->ai_addr, rp->ai_addrlen) == 0 && listen(sfd, 128) == 0) {
+            fd = sfd;
+            break;
+        }
+        last_err = errno;
+        close(sfd);
+    }
+    freeaddrinfo(res);
+    if (fd < 0) {
+        errno = last_err;
+        return -1;
+    }
+    return fd;
+}
+
+static int bind_server_listeners(int *unix_fd_out, int *tcp_fd_out) {
+    int ufd = -1;
+    int tfd = -1;
+    if (g_cfg.socket_path[0] != '\0') {
+        ufd = bind_unix_socket();
+        if (ufd < 0) {
+            return -1;
+        }
+    }
+    if (g_cfg.tcp_bind[0] != '\0') {
+        tfd = bind_tcp_socket();
+        if (tfd < 0) {
+            if (ufd >= 0) {
+                close(ufd);
+                unlink(g_cfg.socket_path);
+            }
+            return -1;
+        }
+    }
+    if (ufd < 0 && tfd < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    *unix_fd_out = ufd;
+    *tcp_fd_out = tfd;
+    return 0;
 }
 
 static int cmd_status(void) {
@@ -139,8 +231,8 @@ static int cmd_stop(void) {
     return 0;
 }
 
-static int run_arbiter_lifecycle(int listen_fd, int ready_fd) {
-    DsArbiter *arb = ds_arbiter_create(listen_fd, &g_cfg, &running);
+static int run_arbiter_lifecycle(int unix_listen_fd, int tcp_listen_fd, int ready_fd) {
+    DsArbiter *arb = ds_arbiter_create(unix_listen_fd, tcp_listen_fd, &g_cfg, &running);
     if (arb == NULL) {
         if (ready_fd >= 0) {
             long fail = -1;
@@ -148,8 +240,15 @@ static int run_arbiter_lifecycle(int listen_fd, int ready_fd) {
             (void)w;
             close(ready_fd);
         }
-        close(listen_fd);
-        unlink(g_cfg.socket_path);
+        if (unix_listen_fd >= 0) {
+            close(unix_listen_fd);
+            if (g_cfg.socket_path[0] != '\0') {
+                unlink(g_cfg.socket_path);
+            }
+        }
+        if (tcp_listen_fd >= 0) {
+            close(tcp_listen_fd);
+        }
         fprintf(stderr, CLR_RED "! Failed to initialize arbiter or database (%s)\n" CLR_RESET, g_cfg.db_path);
         return 1;
     }
@@ -237,8 +336,9 @@ static int daemonize_and_run(void) {
     }
     write_pid_to_lock(lock_fd);
 
-    int listen_fd = bind_arbiter_socket();
-    if (listen_fd < 0) {
+    int unix_listen_fd = -1;
+    int tcp_listen_fd = -1;
+    if (bind_server_listeners(&unix_listen_fd, &tcp_listen_fd) < 0) {
         flock(lock_fd, LOCK_UN);
         close(lock_fd);
         long fail = -1;
@@ -267,7 +367,7 @@ static int daemonize_and_run(void) {
 
     ds_log_set_color(0);
 
-    int rc = run_arbiter_lifecycle(listen_fd, pfd[1]);
+    int rc = run_arbiter_lifecycle(unix_listen_fd, tcp_listen_fd, pfd[1]);
 
     flock(lock_fd, LOCK_UN);
     close(lock_fd);
@@ -275,33 +375,59 @@ static int daemonize_and_run(void) {
     _exit(rc);
 }
 
+static void print_usage(const char *prog) {
+    fprintf(stderr,
+            "Usage: %s <arbiter|daemon|stop|status|client> [options]\n"
+            "  arbiter|daemon [--listen <host[:port]>]\n"
+            "  client         [--connect <host:port|unix:///path>]\n",
+            prog);
+}
+
 int main(int argc, char *argv[]) {
     ds_log_set_color(isatty(STDOUT_FILENO));
     setvbuf(stdout, NULL, _IOLBF, 0);
-    if (argc != 2) {
-        fprintf(stderr, "Usage: %s <arbiter|daemon|stop|status|client>\n", argv[0]);
+    if (argc < 2) {
+        print_usage(argv[0]);
         return 1;
     }
 
     server_config_load_auto(&g_cfg);
 
     if (strcasecmp(argv[1], "status") == 0) {
-        return cmd_status();
+        return (argc == 2) ? cmd_status() : (print_usage(argv[0]), 1);
     }
     if (strcasecmp(argv[1], "stop") == 0) {
-        return cmd_stop();
-    }
-
-    if (e2e_init() != 0) {
-        fprintf(stderr, "Failed to initialize libsodium.\n");
-        return 1;
+        return (argc == 2) ? cmd_stop() : (print_usage(argv[0]), 1);
     }
 
     int is_arbiter = (strcasecmp(argv[1], "arbiter") == 0);
     int is_daemon = (strcasecmp(argv[1], "daemon") == 0);
     int is_client = (strcasecmp(argv[1], "client") == 0);
     if (!is_arbiter && !is_daemon && !is_client) {
-        fprintf(stderr, "Usage: %s <arbiter|daemon|stop|status|client>\n", argv[0]);
+        print_usage(argv[0]);
+        return 1;
+    }
+
+    const char *connect_override = NULL;
+    for (int i = 2; i < argc; i++) {
+        if ((is_arbiter || is_daemon) && strcmp(argv[i], "--listen") == 0 && i + 1 < argc) {
+            snprintf(g_cfg.tcp_bind, sizeof(g_cfg.tcp_bind), "%.*s", CFG_PATH_MAX - 1, argv[++i]);
+        } else if ((is_arbiter || is_daemon) && strncmp(argv[i], "--listen=", 9) == 0 && argv[i][9] != '\0') {
+            snprintf(g_cfg.tcp_bind, sizeof(g_cfg.tcp_bind), "%.*s", CFG_PATH_MAX - 1, argv[i] + 9);
+        } else if (is_client && strcmp(argv[i], "--connect") == 0 && i + 1 < argc) {
+            connect_override = argv[++i];
+        } else if (is_client && strncmp(argv[i], "--connect=", 10) == 0 && argv[i][10] != '\0') {
+            connect_override = argv[i] + 10;
+        } else if (is_client && argv[i][0] != '-' && connect_override == NULL) {
+            connect_override = argv[i];
+        } else {
+            print_usage(argv[0]);
+            return 1;
+        }
+    }
+
+    if (e2e_init() != 0) {
+        fprintf(stderr, "Failed to initialize libsodium.\n");
         return 1;
     }
 
@@ -333,15 +459,17 @@ int main(int argc, char *argv[]) {
         }
         write_pid_to_lock(lock_fd);
 
-        int listen_fd = bind_arbiter_socket();
-        if (listen_fd < 0) {
-            fprintf(stderr, "bind arbiter socket (%s): %s\n", g_cfg.socket_path, strerror(errno));
+        int unix_listen_fd = -1;
+        int tcp_listen_fd = -1;
+        if (bind_server_listeners(&unix_listen_fd, &tcp_listen_fd) < 0) {
+            fprintf(stderr, "bind arbiter listeners failed (sock='%s', tcp='%s:%d'): %s\n",
+                    g_cfg.socket_path, g_cfg.tcp_bind, g_cfg.tcp_port, strerror(errno));
             flock(lock_fd, LOCK_UN);
             close(lock_fd);
             return 1;
         }
 
-        int rc = run_arbiter_lifecycle(listen_fd, -1);
+        int rc = run_arbiter_lifecycle(unix_listen_fd, tcp_listen_fd, -1);
 
         flock(lock_fd, LOCK_UN);
         close(lock_fd);
@@ -349,13 +477,16 @@ int main(int argc, char *argv[]) {
         return rc;
     }
 
-    DsClientConn *conn = ds_conn_connect(g_cfg.socket_path);
+    char endpoint[CFG_PATH_MAX];
+    ds_resolve_client_endpoint(&g_cfg, connect_override, endpoint, sizeof(endpoint));
+
+    DsClientConn *conn = ds_conn_connect(endpoint);
     if (conn == NULL) {
         if (errno == ENOENT || errno == ECONNREFUSED) {
-            fprintf(stderr, "Arbiter is not running (%s). Start '%s arbiter' or '%s daemon' first.\n",
-                    g_cfg.socket_path, argv[0], argv[0]);
+            fprintf(stderr, "Cannot connect to arbiter (%s). Start '%s arbiter' or '%s daemon' first.\n",
+                    endpoint, argv[0], argv[0]);
         } else {
-            perror("connect");
+            fprintf(stderr, "connect (%s): %s\n", endpoint, strerror(errno));
         }
         return 1;
     }
