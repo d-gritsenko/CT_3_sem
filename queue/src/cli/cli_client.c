@@ -462,7 +462,8 @@ static void decrypt_cli_dm(DsCliClient *self, const char *cur_name, long my_id, 
 
     unsigned char peer_pk[E2E_PK_BYTES];
     if (ready && client_ipc_fetch_pubkey(self->conn, my_id, my_tok, peer, peer_pk, NULL)) {
-        if (e2e_tofu_verify(cur_name, peer, peer_pk) == E2E_TOFU_MISMATCH) {
+        if (e2e_tofu_verify_for(ds_conn_tofu_server_id(self->conn),
+                                cur_name, peer, peer_pk) == E2E_TOFU_MISMATCH) {
             snprintf(out_buf, out_size,
                      "[! Key changed for %s (TOFU mismatch) — /trust %s to accept]",
                      peer, peer);
@@ -832,7 +833,8 @@ static int cli_prepare_dm_wire(DsCliClient *self, long cur_id, uint64_t cur_tok,
             pthread_mutex_unlock(&self->io_mtx);
             return -1;
         }
-        if (e2e_tofu_verify(cur_name, target_name, pk) == E2E_TOFU_MISMATCH) {
+        if (e2e_tofu_verify_for(ds_conn_tofu_server_id(self->conn),
+                                cur_name, target_name, pk) == E2E_TOFU_MISMATCH) {
             e2e_zero(my_sk, sizeof(my_sk));
             pthread_mutex_lock(&self->io_mtx);
             ds_printf(CLR_RED "! WARNING: public key for %s changed (TOFU mismatch)! Use /trust %s to accept\n" CLR_RESET,
@@ -1322,7 +1324,8 @@ static int cli_handle_sendfile(DsCliClient *self, const char *args) {
             pthread_mutex_unlock(&self->io_mtx);
             return 0;
         }
-        if (e2e_tofu_verify(cur_name, target, peer_pk) == E2E_TOFU_MISMATCH) {
+        if (e2e_tofu_verify_for(ds_conn_tofu_server_id(self->conn),
+                                cur_name, target, peer_pk) == E2E_TOFU_MISMATCH) {
             e2e_zero(file_buf, (size_t)fsize);
             free(file_buf);
             e2e_zero(my_sk, sizeof(my_sk));
@@ -1512,7 +1515,8 @@ static int cli_handle_getfile(DsCliClient *self, const char *args) {
                 pthread_mutex_lock(&self->io_mtx);
                 ds_printf(CLR_RED "! Cannot fetch peer key for %s\n" CLR_RESET, tracked_peer);
                 pthread_mutex_unlock(&self->io_mtx);
-            } else if (e2e_tofu_verify(cur_name, tracked_peer, peer_pk) == E2E_TOFU_MISMATCH) {
+            } else if (e2e_tofu_verify_for(ds_conn_tofu_server_id(self->conn),
+                                           cur_name, tracked_peer, peer_pk) == E2E_TOFU_MISMATCH) {
                 pthread_mutex_lock(&self->io_mtx);
                 ds_printf(CLR_RED "! WARNING: key mismatch (TOFU) for %s! Use /trust %s\n" CLR_RESET,
                           tracked_peer, tracked_peer);
@@ -1984,7 +1988,7 @@ static void cli_handle_trust(DsCliClient *self, const char *args) {
     }
     unsigned char peer_pk[E2E_PK_BYTES];
     if (client_ipc_fetch_pubkey(self->conn, cur_id, cur_tok, peer, peer_pk, NULL) &&
-        e2e_tofu_trust(cur_name, peer, peer_pk) == 0) {
+        e2e_tofu_trust_for(ds_conn_tofu_server_id(self->conn), cur_name, peer, peer_pk) == 0) {
         pthread_mutex_lock(&self->io_mtx);
         ds_printf(CLR_GREEN "* Trusted new public key for %s\n" CLR_RESET, peer);
         pthread_mutex_unlock(&self->io_mtx);
@@ -2041,7 +2045,7 @@ static void cli_handle_enc(DsCliClient *self, const char *args) {
         pthread_mutex_unlock(&self->io_mtx);
         return;
     }
-    int tofu = e2e_tofu_verify(cur_name, peer, peer_pk);
+    int tofu = e2e_tofu_verify_for(ds_conn_tofu_server_id(self->conn), cur_name, peer, peer_pk);
     char fp[32];
     e2e_fingerprint(my_pk, peer_pk, fp, sizeof(fp));
 

@@ -136,7 +136,7 @@ int ensure_dialog_peer_pk(DsGuiApp *app, struct dialog_entry *d, int force_refre
     if (client_ipc_fetch_pubkey(app->conn, cur_id, cur_tok, d->peer, pk, NULL)) {
         memcpy(d->peer_pk, pk, E2E_PK_BYTES);
         d->has_peer_pk = 1;
-        int tofu = e2e_tofu_verify(cur_name, d->peer, pk);
+        int tofu = e2e_tofu_verify_for(ds_conn_tofu_server_id(app->conn), cur_name, d->peer, pk);
         d->pk_mismatch = (tofu == E2E_TOFU_MISMATCH) ? 1 : 0;
         return 1;
     }

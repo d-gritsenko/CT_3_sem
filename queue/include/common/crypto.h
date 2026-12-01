@@ -50,6 +50,16 @@ void e2e_fingerprint(const unsigned char pk_a[E2E_PK_BYTES],
                      const unsigned char pk_b[E2E_PK_BYTES],
                      char *out, size_t out_size);
 
+int e2e_tofu_verify_for(const char *server_id,
+                        const char *my_user,
+                        const char *peer,
+                        const unsigned char peer_pk[E2E_PK_BYTES]);
+
+int e2e_tofu_trust_for(const char *server_id,
+                       const char *my_user,
+                       const char *peer,
+                       const unsigned char peer_pk[E2E_PK_BYTES]);
+
 int e2e_tofu_verify(const char *my_user,
                     const char *peer,
                     const unsigned char peer_pk[E2E_PK_BYTES]);

@@ -99,7 +99,10 @@ struct peer_conn {
     int is_tcp;
     uid_t peer_uid;
     pid_t peer_pid;
+    char peer_ip[48];
     char peer_addr[64];
+    time_t accepted_at;
+    time_t last_io;
     long client_id;
     uint8_t prefix_buf[DS_WIRE_PREFIX_SIZE];
     size_t prefix_have;
@@ -156,6 +159,15 @@ struct auth_limit_entry {
     time_t last_try;
 };
 
+struct ip_rate_entry {
+    char ip[48];
+    time_t reg_win_start;
+    int reg_count;
+    int auth_fails;
+    time_t auth_locked_until;
+    time_t last_seen;
+};
+
 struct DsArbiter {
     int unix_listen_fd;
     int tcp_listen_fd;
@@ -180,6 +192,9 @@ struct DsArbiter {
     struct auth_limit_entry *auth_limits;
     int auth_limit_count;
     int auth_limit_cap;
+    struct ip_rate_entry *ip_limits;
+    int ip_limit_count;
+    int ip_limit_cap;
     long next_id;
     unsigned long file_seq;
 };
@@ -801,6 +816,108 @@ static void auth_clear_fail(DsArbiter *self, const char *name) {
     }
 }
 
+static struct ip_rate_entry *get_or_create_ip_rate(DsArbiter *self, const char *ip, int create) {
+    const char *key = (ip != NULL && ip[0] != '\0') ? ip : "unix";
+    for (int i = 0; i < self->ip_limit_count; i++) {
+        if (strcmp(self->ip_limits[i].ip, key) == 0) {
+            return &self->ip_limits[i];
+        }
+    }
+    if (!create) {
+        return NULL;
+    }
+    if (self->ip_limit_count >= self->ip_limit_cap) {
+        struct ip_rate_entry *nb = ds_grow_array(self->ip_limits, &self->ip_limit_cap,
+                                                 self->ip_limit_count + 1, 16,
+                                                 sizeof(*self->ip_limits));
+        if (nb == NULL) {
+            return NULL;
+        }
+        self->ip_limits = nb;
+    }
+    struct ip_rate_entry *e = &self->ip_limits[self->ip_limit_count++];
+    memset(e, 0, sizeof(*e));
+    snprintf(e->ip, sizeof(e->ip), "%.*s", (int)sizeof(e->ip) - 1, key);
+    return e;
+}
+
+static void sweep_expired_ip_limits(DsArbiter *self, time_t now) {
+    int reg_win = (self->cfg->reg_window_sec > 0) ? self->cfg->reg_window_sec : 60;
+    time_t lock_ttl = (time_t)((self->cfg->auth_lock_sec > 0) ? self->cfg->auth_lock_sec : 30) * 4;
+    time_t idle_ttl = ((time_t)reg_win * 2 > lock_ttl) ? (time_t)reg_win * 2 : lock_ttl;
+
+    for (int i = self->ip_limit_count - 1; i >= 0; i--) {
+        struct ip_rate_entry *e = &self->ip_limits[i];
+        if (e->auth_locked_until <= now && (now - e->last_seen) > idle_ttl) {
+            self->ip_limits[i] = self->ip_limits[--self->ip_limit_count];
+        }
+    }
+}
+
+static int ip_reg_allowed(DsArbiter *self, const char *ip, char *err, size_t err_sz) {
+    time_t now = time(NULL);
+    sweep_expired_ip_limits(self, now);
+    struct ip_rate_entry *e = get_or_create_ip_rate(self, ip, 1);
+    if (e == NULL) {
+        return 1;
+    }
+    int win = (self->cfg->reg_window_sec > 0) ? self->cfg->reg_window_sec : 60;
+    int max_reg = (self->cfg->reg_max_attempts > 0) ? self->cfg->reg_max_attempts : 12;
+    if (e->reg_win_start == 0 || (now - e->reg_win_start) >= win) {
+        e->reg_win_start = now;
+        e->reg_count = 0;
+    }
+    e->last_seen = now;
+    if (e->reg_count >= max_reg) {
+        long left = (long)(win - (now - e->reg_win_start));
+        if (left < 1) left = 1;
+        snprintf(err, err_sz, "too many registrations, wait %lds", left);
+        return 0;
+    }
+    e->reg_count++;
+    return 1;
+}
+
+static int ip_auth_is_locked(DsArbiter *self, const char *ip, char *err, size_t err_sz) {
+    time_t now = time(NULL);
+    struct ip_rate_entry *e = get_or_create_ip_rate(self, ip, 0);
+    if (e == NULL) {
+        return 0;
+    }
+    if (e->auth_locked_until > now) {
+        long left = (long)(e->auth_locked_until - now);
+        snprintf(err, err_sz, "too many attempts from address, wait %lds", left);
+        return 1;
+    }
+    if (e->auth_locked_until > 0 && e->auth_locked_until <= now) {
+        e->auth_fails = 0;
+        e->auth_locked_until = 0;
+    }
+    return 0;
+}
+
+static void ip_auth_record_fail(DsArbiter *self, const char *ip) {
+    time_t now = time(NULL);
+    struct ip_rate_entry *e = get_or_create_ip_rate(self, ip, 1);
+    if (e == NULL) {
+        return;
+    }
+    e->last_seen = now;
+    e->auth_fails++;
+    int ip_limit = ((self->cfg->auth_max_fails > 0) ? self->cfg->auth_max_fails : 5) * 2;
+    if (e->auth_fails >= ip_limit) {
+        int lock_sec = (self->cfg->auth_lock_sec > 0) ? self->cfg->auth_lock_sec : 30;
+        e->auth_locked_until = now + lock_sec;
+    }
+}
+
+static void ip_auth_clear_fail(DsArbiter *self, const char *ip) {
+    struct ip_rate_entry *e = get_or_create_ip_rate(self, ip, 0);
+    if (e != NULL && e->auth_locked_until == 0) {
+        e->auth_fails = 0;
+    }
+}
+
 static int find_authed_client(const DsArbiter *self, const struct peer_conn *conn,
                               long id, uint64_t token, int cmd) {
     if (conn == NULL || id <= 0 || token == 0 || conn->client_id != id) {
@@ -1127,6 +1244,8 @@ static void handle_register(DsArbiter *self, struct peer_conn *conn, struct qmsg
         send_auth_reply(self, conn, msg->req_id, -1, 0, 0, 0, "invalid username");
     } else if (match_idx >= 0 && self->clients[match_idx].active) {
         send_auth_reply(self, conn, msg->req_id, -1, 0, 0, 0, "already online");
+    } else if (!ip_reg_allowed(self, conn->peer_ip, err, sizeof(err))) {
+        send_auth_reply(self, conn, msg->req_id, -1, 0, 0, 0, err);
     } else if (ds_db_register_user(self->db, msg->name, msg->text, err, sizeof(err)) != 0) {
         send_auth_reply(self, conn, msg->req_id, -1, 0, 0, 0, err);
     } else {
@@ -1165,7 +1284,8 @@ static void handle_login(DsArbiter *self, struct peer_conn *conn, struct qmsg *m
         send_auth_reply(self, conn, msg->req_id, -1, 0, 0, 0, "invalid username");
     } else if (strcasecmp(msg->name, "arbiter") == 0) {
         send_auth_reply(self, conn, msg->req_id, -1, 0, 0, 0, "reserved name");
-    } else if (auth_is_locked(self, msg->name, lock_err, sizeof(lock_err))) {
+    } else if (ip_auth_is_locked(self, conn->peer_ip, lock_err, sizeof(lock_err)) ||
+               auth_is_locked(self, msg->name, lock_err, sizeof(lock_err))) {
         send_auth_reply(self, conn, msg->req_id, -1, 0, 0, 0, lock_err);
     } else if (match_idx >= 0 && self->clients[match_idx].active) {
         send_auth_reply(self, conn, msg->req_id, -1, 0, 0, 0, "already online");
@@ -1174,10 +1294,12 @@ static void handle_login(DsArbiter *self, struct peer_conn *conn, struct qmsg *m
             send_auth_reply(self, conn, msg->req_id, -1, 0, 0, 0, "debug accounts disabled");
         } else if (!ds_db_check_debug_pass(msg->text)) {
             auth_record_fail(self, msg->name);
+            ip_auth_record_fail(self, conn->peer_ip);
             send_auth_reply(self, conn, msg->req_id, -1, 0, 0, 0, "wrong debug password");
         } else {
             int idx = activate_client_slot(self, match_idx, 1, conn, msg->name);
             auth_clear_fail(self, msg->name);
+            ip_auth_clear_fail(self, conn->peer_ip);
             if (idx < 0) {
                 send_auth_reply(self, conn, msg->req_id, -1, 0, 0, 0, "server full");
             } else {
@@ -1201,10 +1323,12 @@ static void handle_login(DsArbiter *self, struct peer_conn *conn, struct qmsg *m
         char err[128] = "";
         if (ds_db_verify_user(self->db, msg->name, msg->text, &theme_id, err, sizeof(err)) != 0) {
             auth_record_fail(self, msg->name);
+            ip_auth_record_fail(self, conn->peer_ip);
             send_auth_reply(self, conn, msg->req_id, -1, 0, 0, 0, err);
         } else {
             int idx = activate_client_slot(self, match_idx, 0, conn, msg->name);
             auth_clear_fail(self, msg->name);
+            ip_auth_clear_fail(self, conn->peer_ip);
             if (idx < 0) {
                 send_auth_reply(self, conn, msg->req_id, -1, 0, 0, 0, "server full");
             } else {
@@ -1809,6 +1933,12 @@ static void handle_file_get(DsArbiter *self, struct peer_conn *conn, struct qmsg
     }
 
     self->clients[cidx].last_seen = time(NULL);
+    char ferr[64];
+    if (check_flood_limit(self, &self->clients[cidx], ferr, sizeof(ferr))) {
+        send_reply(self, conn, msg->req_id, -1, ferr);
+        return;
+    }
+
     int f_is_room = 0;
     char f_owner[MAX_NAME];
     char f_target[MAX_NAME];
@@ -2334,16 +2464,17 @@ static void arbiter_dispatch(DsArbiter *self, struct peer_conn *conn,
     }
 }
 
-static void format_tcp_peer_addr(const struct sockaddr_storage *ss, char *out, size_t out_sz) {
-    if (out == NULL || out_sz == 0) {
-        return;
-    }
+static void format_tcp_peer_info(const struct sockaddr_storage *ss,
+                                 char *ip_out, size_t ip_sz,
+                                 char *addr_out, size_t addr_sz) {
+    if (ip_out != NULL && ip_sz > 0) snprintf(ip_out, ip_sz, "tcp");
+    if (addr_out != NULL && addr_sz > 0) snprintf(addr_out, addr_sz, "tcp");
     if (ss->ss_family == AF_INET) {
         const struct sockaddr_in *sin = (const struct sockaddr_in *)ss;
         char ip[INET_ADDRSTRLEN] = "";
         if (inet_ntop(AF_INET, &sin->sin_addr, ip, sizeof(ip)) != NULL) {
-            snprintf(out, out_sz, "%s:%u", ip, (unsigned)ntohs(sin->sin_port));
-            return;
+            if (ip_out != NULL && ip_sz > 0) snprintf(ip_out, ip_sz, "%s", ip);
+            if (addr_out != NULL && addr_sz > 0) snprintf(addr_out, addr_sz, "%s:%u", ip, (unsigned)ntohs(sin->sin_port));
         }
     } else if (ss->ss_family == AF_INET6) {
         const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)ss;
@@ -2352,21 +2483,34 @@ static void format_tcp_peer_addr(const struct sockaddr_storage *ss, char *out, s
             memcpy(&v4, &sin6->sin6_addr.s6_addr[12], sizeof(v4));
             char ip[INET_ADDRSTRLEN] = "";
             if (inet_ntop(AF_INET, &v4, ip, sizeof(ip)) != NULL) {
-                snprintf(out, out_sz, "%s:%u", ip, (unsigned)ntohs(sin6->sin6_port));
-                return;
+                if (ip_out != NULL && ip_sz > 0) snprintf(ip_out, ip_sz, "%s", ip);
+                if (addr_out != NULL && addr_sz > 0) snprintf(addr_out, addr_sz, "%s:%u", ip, (unsigned)ntohs(sin6->sin6_port));
             }
         } else {
             char ip[INET6_ADDRSTRLEN] = "";
             if (inet_ntop(AF_INET6, &sin6->sin6_addr, ip, sizeof(ip)) != NULL) {
-                snprintf(out, out_sz, "[%s]:%u", ip, (unsigned)ntohs(sin6->sin6_port));
-                return;
+                if (ip_out != NULL && ip_sz > 0) snprintf(ip_out, ip_sz, "%s", ip);
+                if (addr_out != NULL && addr_sz > 0) snprintf(addr_out, addr_sz, "[%s]:%u", ip, (unsigned)ntohs(sin6->sin6_port));
             }
         }
     }
-    snprintf(out, out_sz, "tcp");
+}
+
+static int count_tcp_conns_from_ip(const DsArbiter *self, const char *ip) {
+    int cnt = 0;
+    for (int i = 0; i < self->conn_count; i++) {
+        if (self->conns[i]->used && self->conns[i]->is_tcp &&
+            strcmp(self->conns[i]->peer_ip, ip) == 0) {
+            cnt++;
+        }
+    }
+    return cnt;
 }
 
 static void arbiter_handle_accept(DsArbiter *self, int lfd, int is_tcp) {
+    int max_conns = (self->cfg->max_conns > 0) ? self->cfg->max_conns : 1024;
+    int max_per_ip = (self->cfg->max_conns_per_ip > 0) ? self->cfg->max_conns_per_ip : 16;
+
     for (;;) {
         struct sockaddr_storage ss;
         socklen_t slen = sizeof(ss);
@@ -2377,6 +2521,21 @@ static void arbiter_handle_accept(DsArbiter *self, int lfd, int is_tcp) {
                 continue;
             }
             break;
+        }
+
+        if (self->conn_count >= max_conns) {
+            close(cfd);
+            continue;
+        }
+
+        char peer_ip[48] = "unix";
+        char peer_addr[64] = "unix";
+        if (is_tcp) {
+            format_tcp_peer_info(&ss, peer_ip, sizeof(peer_ip), peer_addr, sizeof(peer_addr));
+            if (count_tcp_conns_from_ip(self, peer_ip) >= max_per_ip) {
+                close(cfd);
+                continue;
+            }
         }
 
         if (self->conn_count >= self->conn_cap) {
@@ -2397,12 +2556,15 @@ static void arbiter_handle_accept(DsArbiter *self, int lfd, int is_tcp) {
         conn->used = 1;
         conn->fd = cfd;
         conn->is_tcp = is_tcp;
+        conn->accepted_at = time(NULL);
+        conn->last_io = conn->accepted_at;
+        snprintf(conn->peer_ip, sizeof(conn->peer_ip), "%.*s", (int)sizeof(conn->peer_ip) - 1, peer_ip);
+        snprintf(conn->peer_addr, sizeof(conn->peer_addr), "%.*s", (int)sizeof(conn->peer_addr) - 1, peer_addr);
 
         if (is_tcp) {
             int one = 1;
             setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
             setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
-            format_tcp_peer_addr(&ss, conn->peer_addr, sizeof(conn->peer_addr));
         } else {
             struct ucred cred;
             socklen_t clen = sizeof(cred);
@@ -2410,8 +2572,6 @@ static void arbiter_handle_accept(DsArbiter *self, int lfd, int is_tcp) {
                 conn->peer_uid = cred.uid;
                 conn->peer_pid = cred.pid;
                 snprintf(conn->peer_addr, sizeof(conn->peer_addr), "pid=%ld", (long)cred.pid);
-            } else {
-                snprintf(conn->peer_addr, sizeof(conn->peer_addr), "unix");
             }
         }
 
@@ -2435,6 +2595,7 @@ static void arbiter_handle_conn_read(DsArbiter *self, struct peer_conn *conn) {
             ssize_t n = recv(conn->fd, conn->prefix_buf + conn->prefix_have,
                              DS_WIRE_PREFIX_SIZE - conn->prefix_have, MSG_DONTWAIT);
             if (n > 0) {
+                conn->last_io = time(NULL);
                 conn->prefix_have += (size_t)n;
                 if (conn->prefix_have < DS_WIRE_PREFIX_SIZE) {
                     continue;
@@ -2466,6 +2627,7 @@ static void arbiter_handle_conn_read(DsArbiter *self, struct peer_conn *conn) {
             size_t need = (size_t)conn->rx_body_len - conn->rx_body_have;
             ssize_t n = recv(conn->fd, conn->rx_body + conn->rx_body_have, need, MSG_DONTWAIT);
             if (n > 0) {
+                conn->last_io = time(NULL);
                 conn->rx_body_have += (size_t)n;
                 if (conn->rx_body_have == (size_t)conn->rx_body_len) {
                     uint8_t *body = conn->rx_body;
@@ -2506,6 +2668,21 @@ static void arbiter_tick_maintenance(DsArbiter *self) {
     if (expire_pending(self, now) > 0) {
         save_backlog(self);
     }
+    sweep_expired_ip_limits(self, now);
+
+    int unauth_to = (self->cfg->unauth_timeout > 0) ? self->cfg->unauth_timeout : 15;
+    for (int i = 0; i < self->conn_count; i++) {
+        struct peer_conn *c = self->conns[i];
+        if (!c->used) {
+            continue;
+        }
+        if (c->client_id <= 0 && (now - c->accepted_at) > unauth_to) {
+            arbiter_drop_conn(self, c, "auth timeout");
+        } else if (c->rx_body != NULL && (now - c->last_io) > unauth_to) {
+            arbiter_drop_conn(self, c, "incomplete frame timeout");
+        }
+    }
+
     for (int i = self->client_count - 1; i >= 0; i--) {
         if (self->clients[i].active && (now - self->clients[i].last_seen) > self->cfg->heartbeat_timeout) {
             struct peer_conn *c = self->clients[i].conn;
@@ -2544,6 +2721,9 @@ static void print_arbiter_banner(const DsArbiter *self, int restored) {
     }
     ds_printf(", db=%s, heartbeat=%ds, offline_ttl=%ds, restored=%d)\n",
               cfg->db_path, cfg->heartbeat_timeout, cfg->offline_ttl, restored);
+    if (self->tcp_listen_fd >= 0 && cfg->allow_debug_users != 0) {
+        ds_printf(CLR_YELLOW "! WARNING: TCP listener enabled with allow_debug_users=1 (unsafe on untrusted networks)\n" CLR_RESET);
+    }
     fflush(stdout);
 }
 
@@ -2696,6 +2876,7 @@ void ds_arbiter_destroy(DsArbiter *self) {
     }
     free(self->rooms);
     free(self->auth_limits);
+    free(self->ip_limits);
     if (self->db != NULL) {
         ds_db_close(self->db);
         self->db = NULL;

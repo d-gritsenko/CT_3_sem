@@ -254,6 +254,11 @@ void server_config_defaults(struct server_config *cfg) {
     cfg->flood_mute_sec = 10;
     cfg->auth_max_fails = 5;
     cfg->auth_lock_sec = 30;
+    cfg->max_conns = 1024;
+    cfg->max_conns_per_ip = 16;
+    cfg->unauth_timeout = 15;
+    cfg->reg_window_sec = 60;
+    cfg->reg_max_attempts = 12;
 
     cfg->allow_debug_users = 0;
     cfg->seed_demo_users = 0;
@@ -329,6 +334,16 @@ int server_config_load(const char *path, struct server_config *cfg) {
             parse_int_clamped(val, 1, 50, &cfg->auth_max_fails);
         } else if (strcmp(key, "auth_lock_sec") == 0) {
             parse_int_clamped(val, 5, 3600, &cfg->auth_lock_sec);
+        } else if (strcmp(key, "max_conns") == 0) {
+            parse_int_clamped(val, 16, 16384, &cfg->max_conns);
+        } else if (strcmp(key, "max_conns_per_ip") == 0) {
+            parse_int_clamped(val, 1, 1024, &cfg->max_conns_per_ip);
+        } else if (strcmp(key, "unauth_timeout") == 0) {
+            parse_int_clamped(val, 3, 300, &cfg->unauth_timeout);
+        } else if (strcmp(key, "reg_window_sec") == 0) {
+            parse_int_clamped(val, 10, 3600, &cfg->reg_window_sec);
+        } else if (strcmp(key, "reg_max_attempts") == 0) {
+            parse_int_clamped(val, 1, 500, &cfg->reg_max_attempts);
         } else if (strcmp(key, "allow_debug_users") == 0) {
             parse_int_clamped(val, 0, 1, &cfg->allow_debug_users);
         } else if (strcmp(key, "seed_demo_users") == 0) {

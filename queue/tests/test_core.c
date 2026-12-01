@@ -170,10 +170,23 @@ static void test_config_and_crypto(void) {
 
     FILE *cfp = fopen(conf_path, "w");
     ASSERT_TRUE(cfp != NULL);
-    fprintf(cfp, "socket_path = %s/arb.sock\nipc_mode = 0660\n", tmp_home);
+    fprintf(cfp,
+            "socket_path = %s/arb.sock\n"
+            "ipc_mode = 0660\n"
+            "max_conns = 256\n"
+            "max_conns_per_ip = 8\n"
+            "unauth_timeout = 10\n"
+            "reg_window_sec = 30\n"
+            "reg_max_attempts = 5\n",
+            tmp_home);
     fclose(cfp);
     ASSERT_EQ_INT(server_config_load(conf_path, &scfg), 0);
     ASSERT_EQ_INT(scfg.ipc_mode, 0660);
+    ASSERT_EQ_INT(scfg.max_conns, 256);
+    ASSERT_EQ_INT(scfg.max_conns_per_ip, 8);
+    ASSERT_EQ_INT(scfg.unauth_timeout, 10);
+    ASSERT_EQ_INT(scfg.reg_window_sec, 30);
+    ASSERT_EQ_INT(scfg.reg_max_attempts, 5);
 
     const uint8_t sample_bytes[] = { 0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x42 };
     ASSERT_EQ_INT(ds_write_file_bytes(bin_in, sample_bytes, sizeof(sample_bytes), 0600), 0);
@@ -291,14 +304,18 @@ static void test_config_and_crypto(void) {
     e2e_fingerprint(pk_b, pk_a, fp2, sizeof(fp2));
     ASSERT_STREQ(fp1, fp2);
 
-    /* TOFU lifecycle */
+    /* TOFU lifecycle & server-scoped isolation */
     ASSERT_EQ_INT(e2e_tofu_verify("alice", "bob", pk_b), E2E_TOFU_NEW);
     ASSERT_EQ_INT(e2e_tofu_verify("alice", "bob", pk_b), E2E_TOFU_MATCH);
     unsigned char fake_pk[E2E_PK_BYTES];
     memset(fake_pk, 0x5A, sizeof(fake_pk));
     ASSERT_EQ_INT(e2e_tofu_verify("alice", "bob", fake_pk), E2E_TOFU_MISMATCH);
+    ASSERT_EQ_INT(e2e_tofu_verify_for("127.0.0.1:9443", "alice", "bob", pk_b), E2E_TOFU_NEW);
+    ASSERT_EQ_INT(e2e_tofu_verify_for("127.0.0.1:9443", "alice", "bob", pk_b), E2E_TOFU_MATCH);
+    ASSERT_EQ_INT(e2e_tofu_verify_for("10.0.0.5:9443", "alice", "bob", fake_pk), E2E_TOFU_NEW);
     ASSERT_EQ_INT(e2e_tofu_trust("alice", "bob", fake_pk), 0);
     ASSERT_EQ_INT(e2e_tofu_verify("alice", "bob", fake_pk), E2E_TOFU_MATCH);
+    ASSERT_EQ_INT(e2e_tofu_verify_for("127.0.0.1:9443", "alice", "bob", pk_b), E2E_TOFU_MATCH);
 
     e2e_zero(sk_a, sizeof(sk_a));
     e2e_zero(sk_a2, sizeof(sk_a2));

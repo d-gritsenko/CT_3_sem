@@ -380,10 +380,29 @@ void e2e_fingerprint(const unsigned char pk_a[E2E_PK_BYTES],
 }
 
 
-static int e2e_tofu_save_key(const char *my_user, const char *peer, const char *hex) {
+static void build_tofu_ext(const char *server_id, char *ext_out, size_t ext_sz) {
+    if (server_id == NULL || server_id[0] == '\0') {
+        snprintf(ext_out, ext_sz, "known_keys");
+        return;
+    }
+    unsigned char hash[8];
+    crypto_generichash(hash, sizeof(hash),
+                       (const unsigned char *)server_id, strlen(server_id),
+                       NULL, 0);
+    snprintf(ext_out, ext_sz,
+             "srv_%02x%02x%02x%02x%02x%02x%02x%02x.known_keys",
+             hash[0], hash[1], hash[2], hash[3],
+             hash[4], hash[5], hash[6], hash[7]);
+    sodium_memzero(hash, sizeof(hash));
+}
+
+static int e2e_tofu_save_key(const char *server_id, const char *my_user,
+                             const char *peer, const char *hex) {
+    char ext[64];
+    build_tofu_ext(server_id, ext, sizeof(ext));
     char path[1152];
     char tmp_path[1168];
-    if (ds_build_user_data_paths(my_user, "known_keys", 1,
+    if (ds_build_user_data_paths(my_user, ext, 1,
                                  path, sizeof(path), tmp_path, sizeof(tmp_path)) != 0) {
         return -1;
     }
@@ -432,14 +451,17 @@ static int e2e_tofu_save_key(const char *my_user, const char *peer, const char *
     return 0;
 }
 
-int e2e_tofu_verify(const char *my_user,
-                    const char *peer,
-                    const unsigned char peer_pk[E2E_PK_BYTES]) {
+int e2e_tofu_verify_for(const char *server_id,
+                        const char *my_user,
+                        const char *peer,
+                        const unsigned char peer_pk[E2E_PK_BYTES]) {
     if (!ds_is_safe_user_filename(peer) || peer_pk == NULL) {
         return -1;
     }
+    char ext[64];
+    build_tofu_ext(server_id, ext, sizeof(ext));
     char path[1152];
-    if (ds_build_user_data_paths(my_user, "known_keys", 0,
+    if (ds_build_user_data_paths(my_user, ext, 0,
                                  path, sizeof(path), NULL, 0) != 0) {
         return -1;
     }
@@ -465,21 +487,34 @@ int e2e_tofu_verify(const char *my_user,
         fclose(fp);
     }
 
-    if (e2e_tofu_save_key(my_user, peer, hex) != 0) {
+    if (e2e_tofu_save_key(server_id, my_user, peer, hex) != 0) {
         return -1;
     }
     return E2E_TOFU_NEW;
 }
 
-int e2e_tofu_trust(const char *my_user,
-                   const char *peer,
-                   const unsigned char peer_pk[E2E_PK_BYTES]) {
+int e2e_tofu_trust_for(const char *server_id,
+                       const char *my_user,
+                       const char *peer,
+                       const unsigned char peer_pk[E2E_PK_BYTES]) {
     if (!ds_is_safe_user_filename(my_user) || !ds_is_safe_user_filename(peer) || peer_pk == NULL) {
         return -1;
     }
     char hex[E2E_PK_HEX_SIZE];
     e2e_pk_to_hex(peer_pk, hex);
-    return e2e_tofu_save_key(my_user, peer, hex);
+    return e2e_tofu_save_key(server_id, my_user, peer, hex);
+}
+
+int e2e_tofu_verify(const char *my_user,
+                    const char *peer,
+                    const unsigned char peer_pk[E2E_PK_BYTES]) {
+    return e2e_tofu_verify_for(NULL, my_user, peer, peer_pk);
+}
+
+int e2e_tofu_trust(const char *my_user,
+                   const char *peer,
+                   const unsigned char peer_pk[E2E_PK_BYTES]) {
+    return e2e_tofu_trust_for(NULL, my_user, peer, peer_pk);
 }
 
 void e2e_zero(void *ptr, size_t len) {

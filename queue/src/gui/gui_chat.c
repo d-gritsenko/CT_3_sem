@@ -130,7 +130,8 @@ static int fetch_and_decrypt_attachment(DsGuiApp *app, const char *stored, int i
                 if (err_buf != NULL && err_size > 0) snprintf(err_buf, err_size, "peer public key unavailable");
                 return -1;
             }
-            if (e2e_tofu_verify(cur_name, peer, peer_pk) == E2E_TOFU_MISMATCH) {
+            if (e2e_tofu_verify_for(ds_conn_tofu_server_id(app->conn),
+                                    cur_name, peer, peer_pk) == E2E_TOFU_MISMATCH) {
                 e2e_zero(my_sk, sizeof(my_sk));
                 if (err_buf != NULL && err_size > 0) snprintf(err_buf, err_size, "key changed for peer (TOFU mismatch)");
                 return -1;
@@ -176,7 +177,8 @@ static int fetch_and_decrypt_attachment(DsGuiApp *app, const char *stored, int i
         }
         if (!is_e2e) {
             if (!client_ipc_fetch_pubkey(app->conn, cur_id, cur_tok, peer, peer_pk, NULL) ||
-                e2e_tofu_verify(cur_name, peer, peer_pk) == E2E_TOFU_MISMATCH) {
+                e2e_tofu_verify_for(ds_conn_tofu_server_id(app->conn),
+                                    cur_name, peer, peer_pk) == E2E_TOFU_MISMATCH) {
                 e2e_zero(file_buf, (size_t)fsize);
                 free(file_buf);
                 e2e_zero(my_sk, sizeof(my_sk));
@@ -1400,7 +1402,8 @@ void on_enc_info_activate(GtkMenuItem *item, gpointer data) {
         gint resp = gtk_dialog_run(GTK_DIALOG(dlg));
         gtk_widget_destroy(dlg);
         if (resp == GTK_RESPONSE_ACCEPT) {
-            if (e2e_tofu_trust(cur_name, d->peer, d->peer_pk) == 0) {
+            if (e2e_tofu_trust_for(ds_conn_tofu_server_id(app->conn),
+                                   cur_name, d->peer, d->peer_pk) == 0) {
                 d->pk_mismatch = 0;
                 ui_update_chat_header(app);
                 char note[MAX_NAME + 48];

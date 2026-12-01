@@ -1,5 +1,6 @@
 CC = gcc
-CFLAGS = -Wall -Wextra -std=c11 -pthread -Iinclude -MMD -MP
+CFLAGS ?= -O2 -Wall -Wextra -std=c11 -pthread -Iinclude -MMD -MP -D_FORTIFY_SOURCE=2 -fstack-protector-strong -fPIE
+LDFLAGS ?= -Wl,-z,relro,-z,now
 GTK_CFLAGS = $(shell pkg-config --cflags gtk+-3.0)
 GTK_LIBS = $(shell pkg-config --libs gtk+-3.0)
 
@@ -55,7 +56,7 @@ SYSCONFDIR = /etc/deepspeak
 STATEDIR = /var/lib/deepspeak
 UNITDIR = /etc/systemd/system
 
-.PHONY: all extraq gui test clean install uninstall
+.PHONY: all extraq gui test sanitize clean install uninstall
 
 all: $(EXTRAQ_BIN) $(GUI_BIN)
 
@@ -66,17 +67,21 @@ gui: $(GUI_BIN)
 test: $(TEST_BIN)
 	./$(TEST_BIN)
 
+sanitize:
+	$(CC) -O1 -g -Wall -Wextra -std=c11 -pthread -Iinclude -fsanitize=address,undefined $(TEST_SRCS) -o $(BUILD_DIR)/test_asan -lsqlite3 -lsodium
+	./$(BUILD_DIR)/test_asan
+
 $(EXTRAQ_BIN): $(EXTRAQ_OBJS)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(EXTRAQ_OBJS) -o $@ -lsqlite3 -lsodium
+	$(CC) $(CFLAGS) $(LDFLAGS) $(EXTRAQ_OBJS) -o $@ -lsqlite3 -lsodium
 
 $(GUI_BIN): $(GUI_OBJS)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(GUI_OBJS) -o $@ $(GTK_LIBS) -lsodium
+	$(CC) $(CFLAGS) $(LDFLAGS) $(GUI_OBJS) -o $@ $(GTK_LIBS) -lsodium
 
 $(TEST_BIN): $(TEST_OBJS)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(TEST_OBJS) -o $@ -lsqlite3 -lsodium
+	$(CC) $(CFLAGS) $(LDFLAGS) $(TEST_OBJS) -o $@ -lsqlite3 -lsodium
 
 $(BUILD_DIR)/extraq/%.o: src/%.c
 	@mkdir -p $(dir $@)

@@ -12,6 +12,10 @@ DsClientConn *ds_conn_connect(const char *endpoint);
 DsClientConn *ds_conn_connect_timeout(const char *endpoint, int timeout_ms);
 const char *ds_conn_endpoint(const DsClientConn *conn);
 int ds_conn_is_tcp(const DsClientConn *conn);
+
+static inline const char *ds_conn_tofu_server_id(const DsClientConn *conn) {
+    return (conn != NULL && ds_conn_is_tcp(conn)) ? ds_conn_endpoint(conn) : NULL;
+}
 void ds_conn_close(DsClientConn *conn);
 void ds_conn_destroy(DsClientConn *conn);
 int ds_conn_is_closed(DsClientConn *conn);

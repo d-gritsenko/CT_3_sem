@@ -22,6 +22,11 @@ flood_mute_sec = 10
 
 auth_max_fails = 5
 auth_lock_sec = 30
+max_conns = 1024
+max_conns_per_ip = 16
+unauth_timeout = 15
+reg_window_sec = 60
+reg_max_attempts = 12
 
 allow_debug_users = 0
 seed_demo_users = 0

@@ -27,6 +27,11 @@ struct server_config {
     int flood_mute_sec;
     int auth_max_fails;
     int auth_lock_sec;
+    int max_conns;
+    int max_conns_per_ip;
+    int unauth_timeout;
+    int reg_window_sec;
+    int reg_max_attempts;
 
     int allow_debug_users;
     int seed_demo_users;
