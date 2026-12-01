@@ -752,6 +752,14 @@ int ds_gui_app_run(DsGuiApp *app, int argc, char *argv[]) {
         return 1;
     }
 
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            printf("Usage: %s [--connect <host:port|tls://host:port|tcp://host:port|unix:///path>] "
+                   "[--tls-ca <path>] [--tls-pin <sha256>] [--tls-trust]\n", argv[0]);
+            return 0;
+        }
+    }
+
     signal(SIGPIPE, SIG_IGN);
     const char *gdk_env = getenv("GDK_BACKEND");
     const char *disp_env = getenv("DISPLAY");
@@ -773,24 +781,43 @@ int ds_gui_app_run(DsGuiApp *app, int argc, char *argv[]) {
     server_config_load_auto(&app->srv_cfg);
 
     const char *cli_ep = NULL;
+    struct ds_tls_client_opts tls_opts;
+    memset(&tls_opts, 0, sizeof(tls_opts));
+    tls_opts.allow_tofu = 1;
+
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            printf("Usage: %s [--connect <host:port|unix:///path>]\n", argv[0]);
-            return 0;
-        } else if (strcmp(argv[i], "--connect") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "--connect") == 0 && i + 1 < argc) {
             cli_ep = argv[++i];
         } else if (strncmp(argv[i], "--connect=", 10) == 0 && argv[i][10] != '\0') {
             cli_ep = argv[i] + 10;
+        } else if (strcmp(argv[i], "--tls-ca") == 0 && i + 1 < argc) {
+            tls_opts.ca_file = argv[++i];
+        } else if (strncmp(argv[i], "--tls-ca=", 9) == 0 && argv[i][9] != '\0') {
+            tls_opts.ca_file = argv[i] + 9;
+        } else if (strcmp(argv[i], "--tls-pin") == 0 && i + 1 < argc) {
+            tls_opts.pin_hex = argv[++i];
+        } else if (strncmp(argv[i], "--tls-pin=", 10) == 0 && argv[i][10] != '\0') {
+            tls_opts.pin_hex = argv[i] + 10;
+        } else if (strcmp(argv[i], "--tls-trust") == 0) {
+            tls_opts.trust_new = 1;
         } else if (argv[i][0] != '-' && cli_ep == NULL) {
             cli_ep = argv[i];
         }
+    }
+
+    if (tls_opts.ca_file == NULL && app->srv_cfg.tls_ca[0] != '\0') {
+        tls_opts.ca_file = app->srv_cfg.tls_ca;
+    }
+    if (tls_opts.pin_hex == NULL && app->srv_cfg.tls_pin[0] != '\0') {
+        tls_opts.pin_hex = app->srv_cfg.tls_pin;
     }
 
     char endpoint[CFG_PATH_MAX];
     ds_resolve_client_endpoint(&app->srv_cfg, cli_ep, endpoint, sizeof(endpoint));
 
     while (app->conn == NULL) {
-        app->conn = ds_conn_connect(endpoint);
+        tls_opts.err_buf[0] = '\0';
+        app->conn = ds_conn_connect_tls(endpoint, 5000, &tls_opts);
         if (app->conn != NULL) {
             break;
         }
@@ -810,9 +837,10 @@ int ds_gui_app_run(DsGuiApp *app, int argc, char *argv[]) {
         gtk_box_set_spacing(GTK_BOX(area), 8);
 
         char msg_buf[512];
+        const char *reason = (tls_opts.err_buf[0] != '\0') ? tls_opts.err_buf : strerror(errno);
         snprintf(msg_buf, sizeof(msg_buf),
-                 "Cannot connect to server (%s): %s\nEnter host:port or UNIX socket path:",
-                 endpoint, strerror(errno));
+                 "Cannot connect to server (%s): %s\nEnter endpoint (tls://host:port, tcp://host:port, or unix:///path):",
+                 endpoint, reason);
         GtkWidget *lbl = gtk_label_new(msg_buf);
         gtk_label_set_line_wrap(GTK_LABEL(lbl), TRUE);
         gtk_box_pack_start(GTK_BOX(area), lbl, FALSE, FALSE, 0);

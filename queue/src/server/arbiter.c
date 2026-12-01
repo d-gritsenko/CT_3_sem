@@ -6,13 +6,16 @@
 #include "common/crypto.h"
 #include "common/log_util.h"
 #include "common/protocol.h"
+#include "common/tls_util.h"
 #include "common/wire.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <openssl/err.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -113,6 +116,12 @@ struct peer_conn {
     struct tx_chunk *tx_tail;
     size_t tx_queued_bytes;
     uint32_t epoll_events;
+    int tls_enabled;
+    int tls_established;
+    int tls_hs_want_write;
+    int tls_read_want_write;
+    int tls_tx_want_read;
+    SSL *ssl;
 };
 
 struct client_entry {
@@ -197,6 +206,8 @@ struct DsArbiter {
     int ip_limit_cap;
     long next_id;
     unsigned long file_seq;
+    SSL_CTX *ssl_ctx;
+    char tls_fp[DS_TLS_FP_HEX_SIZE];
 };
 
 static int set_nonblocking(int fd) {
@@ -373,7 +384,19 @@ static void conn_update_epoll(DsArbiter *self, struct peer_conn *conn) {
     if (self->epfd < 0 || conn == NULL || !conn->used || conn->fd < 0) {
         return;
     }
-    uint32_t want = EPOLLIN | (conn->tx_head != NULL ? EPOLLOUT : 0U);
+    uint32_t want = EPOLLIN;
+    if (conn->tls_enabled && !conn->tls_established) {
+        if (conn->tls_hs_want_write) {
+            want |= EPOLLOUT;
+        }
+    } else {
+        if (conn->tx_head != NULL && !conn->tls_tx_want_read) {
+            want |= EPOLLOUT;
+        }
+        if (conn->tls_read_want_write) {
+            want |= EPOLLOUT;
+        }
+    }
     if (want == conn->epoll_events) {
         return;
     }
@@ -532,6 +555,11 @@ static void arbiter_drop_conn(DsArbiter *self, struct peer_conn *conn, const cha
     if (self->epfd >= 0 && conn->fd >= 0) {
         epoll_ctl(self->epfd, EPOLL_CTL_DEL, conn->fd, NULL);
     }
+    if (conn->ssl != NULL) {
+        SSL_shutdown(conn->ssl);
+        SSL_free(conn->ssl);
+        conn->ssl = NULL;
+    }
     if (conn->fd >= 0) {
         close(conn->fd);
     }
@@ -541,6 +569,11 @@ static void arbiter_drop_conn(DsArbiter *self, struct peer_conn *conn, const cha
     conn->rx_body_have = 0;
     conn->prefix_have = 0;
     conn_free_tx_queue(conn);
+    conn->tls_enabled = 0;
+    conn->tls_established = 0;
+    conn->tls_hs_want_write = 0;
+    conn->tls_read_want_write = 0;
+    conn->tls_tx_want_read = 0;
     conn->used = 0;
     conn->fd = -1;
     conn->client_id = 0;
@@ -555,17 +588,95 @@ static void sweep_closed_conns(DsArbiter *self) {
     }
 }
 
+static ssize_t conn_raw_recv(struct peer_conn *conn, void *buf, size_t len) {
+    conn->tls_read_want_write = 0;
+    if (conn->ssl != NULL) {
+        int chunk = (len > (size_t)INT_MAX) ? INT_MAX : (int)len;
+        ERR_clear_error();
+        int n = SSL_read(conn->ssl, buf, chunk);
+        if (n > 0) {
+            return (ssize_t)n;
+        }
+        int se = SSL_get_error(conn->ssl, n);
+        if (se == SSL_ERROR_WANT_READ) {
+            return -1;
+        }
+        if (se == SSL_ERROR_WANT_WRITE) {
+            conn->tls_read_want_write = 1;
+            return -1;
+        }
+        if (se == SSL_ERROR_ZERO_RETURN) {
+            return 0;
+        }
+        return -2;
+    }
+    for (;;) {
+        ssize_t n = recv(conn->fd, buf, len, MSG_DONTWAIT);
+        if (n > 0) {
+            return n;
+        }
+        if (n == 0) {
+            return 0;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return -1;
+        }
+        return -2;
+    }
+}
+
+static ssize_t conn_raw_send(struct peer_conn *conn, const void *buf, size_t len) {
+    conn->tls_tx_want_read = 0;
+    if (conn->ssl != NULL) {
+        int chunk = (len > (size_t)INT_MAX) ? INT_MAX : (int)len;
+        ERR_clear_error();
+        int n = SSL_write(conn->ssl, buf, chunk);
+        if (n > 0) {
+            return (ssize_t)n;
+        }
+        int se = SSL_get_error(conn->ssl, n);
+        if (se == SSL_ERROR_WANT_WRITE) {
+            return -1;
+        }
+        if (se == SSL_ERROR_WANT_READ) {
+            conn->tls_tx_want_read = 1;
+            return -1;
+        }
+        return -2;
+    }
+    for (;;) {
+        ssize_t n = send(conn->fd, buf, len, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n > 0) {
+            return n;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            return -1;
+        }
+        return -2;
+    }
+}
+
 static int conn_flush_tx(DsArbiter *self, struct peer_conn *conn) {
     if (conn == NULL || !conn->used || conn->fd < 0) {
         return -1;
     }
+    if (conn->tls_enabled && !conn->tls_established) {
+        conn_update_epoll(self, conn);
+        return 0;
+    }
     while (conn->tx_head != NULL) {
         struct tx_chunk *ch = conn->tx_head;
-        ssize_t n = send(conn->fd, ch->data + ch->sent, ch->len - ch->sent,
-                         MSG_NOSIGNAL | MSG_DONTWAIT);
+        ssize_t n = conn_raw_send(conn, ch->data + ch->sent, ch->len - ch->sent);
         if (n > 0) {
             ch->sent += (size_t)n;
             conn->tx_queued_bytes -= (size_t)n;
+            conn->last_io = time(NULL);
             if (ch->sent >= ch->len) {
                 conn->tx_head = ch->next;
                 if (conn->tx_head == NULL) {
@@ -573,9 +684,7 @@ static int conn_flush_tx(DsArbiter *self, struct peer_conn *conn) {
                 }
                 free(ch);
             }
-        } else if (n < 0 && errno == EINTR) {
-            continue;
-        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        } else if (n == -1) {
             conn_update_epoll(self, conn);
             return 0;
         } else {
@@ -2565,6 +2674,21 @@ static void arbiter_handle_accept(DsArbiter *self, int lfd, int is_tcp) {
             int one = 1;
             setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
             setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+            if (self->ssl_ctx != NULL) {
+                SSL *ssl = SSL_new(self->ssl_ctx);
+                if (ssl == NULL || SSL_set_fd(ssl, cfd) != 1) {
+                    if (ssl != NULL) {
+                        SSL_free(ssl);
+                    }
+                    close(cfd);
+                    free(conn);
+                    continue;
+                }
+                SSL_set_accept_state(ssl);
+                conn->ssl = ssl;
+                conn->tls_enabled = 1;
+                conn->tls_established = 0;
+            }
         } else {
             struct ucred cred;
             socklen_t clen = sizeof(cred);
@@ -2580,6 +2704,9 @@ static void arbiter_handle_accept(DsArbiter *self, int lfd, int is_tcp) {
         ev.events = EPOLLIN;
         ev.data.ptr = conn;
         if (epoll_ctl(self->epfd, EPOLL_CTL_ADD, cfd, &ev) < 0) {
+            if (conn->ssl != NULL) {
+                SSL_free(conn->ssl);
+            }
             close(cfd);
             free(conn);
             continue;
@@ -2589,11 +2716,43 @@ static void arbiter_handle_accept(DsArbiter *self, int lfd, int is_tcp) {
     }
 }
 
+static void arbiter_handle_conn_read(DsArbiter *self, struct peer_conn *conn);
+
+static void arbiter_handle_tls_handshake(DsArbiter *self, struct peer_conn *conn) {
+    if (conn == NULL || !conn->used || conn->ssl == NULL) {
+        return;
+    }
+    ERR_clear_error();
+    int rc = SSL_accept(conn->ssl);
+    if (rc == 1) {
+        conn->tls_established = 1;
+        conn->tls_hs_want_write = 0;
+        conn->last_io = time(NULL);
+        conn_update_epoll(self, conn);
+        if (SSL_pending(conn->ssl) > 0) {
+            arbiter_handle_conn_read(self, conn);
+        }
+        return;
+    }
+    int se = SSL_get_error(conn->ssl, rc);
+    if (se == SSL_ERROR_WANT_READ) {
+        conn->tls_hs_want_write = 0;
+        conn->last_io = time(NULL);
+        conn_update_epoll(self, conn);
+    } else if (se == SSL_ERROR_WANT_WRITE) {
+        conn->tls_hs_want_write = 1;
+        conn->last_io = time(NULL);
+        conn_update_epoll(self, conn);
+    } else {
+        arbiter_drop_conn(self, conn, "tls handshake failed");
+    }
+}
+
 static void arbiter_handle_conn_read(DsArbiter *self, struct peer_conn *conn) {
     while (conn->used && conn->fd >= 0) {
         if (conn->prefix_have < DS_WIRE_PREFIX_SIZE) {
-            ssize_t n = recv(conn->fd, conn->prefix_buf + conn->prefix_have,
-                             DS_WIRE_PREFIX_SIZE - conn->prefix_have, MSG_DONTWAIT);
+            ssize_t n = conn_raw_recv(conn, conn->prefix_buf + conn->prefix_have,
+                                      DS_WIRE_PREFIX_SIZE - conn->prefix_have);
             if (n > 0) {
                 conn->last_io = time(NULL);
                 conn->prefix_have += (size_t)n;
@@ -2613,9 +2772,8 @@ static void arbiter_handle_conn_read(DsArbiter *self, struct peer_conn *conn) {
             } else if (n == 0) {
                 arbiter_drop_conn(self, conn, "disconnected");
                 return;
-            } else if (errno == EINTR) {
-                continue;
-            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            } else if (n == -1) {
+                conn_update_epoll(self, conn);
                 return;
             } else {
                 arbiter_drop_conn(self, conn, "read error");
@@ -2625,7 +2783,7 @@ static void arbiter_handle_conn_read(DsArbiter *self, struct peer_conn *conn) {
 
         if (conn->prefix_have == DS_WIRE_PREFIX_SIZE && conn->rx_body != NULL) {
             size_t need = (size_t)conn->rx_body_len - conn->rx_body_have;
-            ssize_t n = recv(conn->fd, conn->rx_body + conn->rx_body_have, need, MSG_DONTWAIT);
+            ssize_t n = conn_raw_recv(conn, conn->rx_body + conn->rx_body_have, need);
             if (n > 0) {
                 conn->last_io = time(NULL);
                 conn->rx_body_have += (size_t)n;
@@ -2651,15 +2809,17 @@ static void arbiter_handle_conn_read(DsArbiter *self, struct peer_conn *conn) {
             } else if (n == 0) {
                 arbiter_drop_conn(self, conn, "disconnected");
                 return;
-            } else if (errno == EINTR) {
-                continue;
-            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            } else if (n == -1) {
+                conn_update_epoll(self, conn);
                 return;
             } else {
                 arbiter_drop_conn(self, conn, "read error");
                 return;
             }
         }
+    }
+    if (conn->used) {
+        conn_update_epoll(self, conn);
     }
 }
 
@@ -2717,14 +2877,42 @@ static void print_arbiter_banner(const DsArbiter *self, int restored) {
     }
     if (self->tcp_listen_fd >= 0) {
         int port = (cfg->tcp_port > 0) ? cfg->tcp_port : DS_DEFAULT_TCP_PORT;
-        ds_printf("%stcp=%s:%d", need_comma ? ", " : "", cfg->tcp_bind, port);
+        if (self->ssl_ctx != NULL) {
+            ds_printf("%stls=%s:%d (TLS 1.3, sha256=%.16s...)",
+                      need_comma ? ", " : "", cfg->tcp_bind, port, self->tls_fp);
+        } else {
+            ds_printf("%stcp=%s:%d (PLAINTEXT)",
+                      need_comma ? ", " : "", cfg->tcp_bind, port);
+        }
     }
     ds_printf(", db=%s, heartbeat=%ds, offline_ttl=%ds, restored=%d)\n",
               cfg->db_path, cfg->heartbeat_timeout, cfg->offline_ttl, restored);
+    if (self->tcp_listen_fd >= 0 && self->ssl_ctx == NULL) {
+        ds_printf(CLR_YELLOW "! WARNING: TCP TLS is disabled (--no-tls / tcp_tls=0); traffic is unencrypted\n" CLR_RESET);
+    }
     if (self->tcp_listen_fd >= 0 && cfg->allow_debug_users != 0) {
         ds_printf(CLR_YELLOW "! WARNING: TCP listener enabled with allow_debug_users=1 (unsafe on untrusted networks)\n" CLR_RESET);
     }
     fflush(stdout);
+}
+
+static int derive_sibling_path(const char *base_path, const char *filename,
+                               char *out, size_t out_sz) {
+    if (base_path == NULL || filename == NULL || out == NULL || out_sz == 0) {
+        return -1;
+    }
+    const char *slash = strrchr(base_path, '/');
+    if (slash == NULL) {
+        int n = snprintf(out, out_sz, "%s", filename);
+        return (n > 0 && (size_t)n < out_sz) ? 0 : -1;
+    }
+    size_t dlen = (size_t)(slash - base_path);
+    if (dlen == 0) {
+        int n = snprintf(out, out_sz, "/%s", filename);
+        return (n > 0 && (size_t)n < out_sz) ? 0 : -1;
+    }
+    int n = snprintf(out, out_sz, "%.*s/%s", (int)dlen, base_path, filename);
+    return (n > 0 && (size_t)n < out_sz) ? 0 : -1;
 }
 
 static int add_listener_epoll(int epfd, int lfd, void *tag) {
@@ -2755,13 +2943,51 @@ DsArbiter *ds_arbiter_create(int unix_listen_fd, int tcp_listen_fd,
     self->running = running_flag;
     self->next_id = 2;
 
+    if (tcp_listen_fd >= 0 && cfg->tcp_tls) {
+        ds_tls_init();
+        char cert_path[CFG_PATH_MAX];
+        char key_path[CFG_PATH_MAX];
+        char tls_err[160];
+        if (cfg->tls_cert[0] != '\0' && cfg->tls_key[0] != '\0') {
+            snprintf(cert_path, sizeof(cert_path), "%.*s", CFG_PATH_MAX - 1, cfg->tls_cert);
+            snprintf(key_path, sizeof(key_path), "%.*s", CFG_PATH_MAX - 1, cfg->tls_key);
+        } else if (cfg->tls_cert[0] != '\0' || cfg->tls_key[0] != '\0') {
+            fprintf(stderr, "TLS error: both tls_cert and tls_key must be set together.\n");
+            free(self);
+            return NULL;
+        } else {
+            if (derive_sibling_path(cfg->db_path, "server.crt", cert_path, sizeof(cert_path)) != 0 ||
+                derive_sibling_path(cfg->db_path, "server.key", key_path, sizeof(key_path)) != 0 ||
+                ds_tls_ensure_self_signed_cert(cert_path, key_path, tls_err, sizeof(tls_err)) != 0) {
+                fprintf(stderr, "TLS auto-cert failed: %s\n", tls_err);
+                free(self);
+                return NULL;
+            }
+        }
+        self->ssl_ctx = ds_tls_create_server_ctx(cert_path, key_path, tls_err, sizeof(tls_err));
+        if (self->ssl_ctx == NULL) {
+            fprintf(stderr, "TLS server context failed: %s\n", tls_err);
+            free(self);
+            return NULL;
+        }
+        if (ds_tls_cert_file_fingerprint(cert_path, self->tls_fp, sizeof(self->tls_fp)) != 0) {
+            snprintf(self->tls_fp, sizeof(self->tls_fp), "unknown");
+        }
+    }
+
     self->epfd = epoll_create1(EPOLL_CLOEXEC);
     if (self->epfd < 0) {
+        if (self->ssl_ctx != NULL) {
+            SSL_CTX_free(self->ssl_ctx);
+        }
         free(self);
         return NULL;
     }
     if ((unix_listen_fd >= 0 && add_listener_epoll(self->epfd, unix_listen_fd, &self->unix_listen_tag) < 0) ||
         (tcp_listen_fd >= 0 && add_listener_epoll(self->epfd, tcp_listen_fd, &self->tcp_listen_tag) < 0)) {
+        if (self->ssl_ctx != NULL) {
+            SSL_CTX_free(self->ssl_ctx);
+        }
         close(self->epfd);
         free(self);
         return NULL;
@@ -2769,6 +2995,9 @@ DsArbiter *ds_arbiter_create(int unix_listen_fd, int tcp_listen_fd,
 
     self->db = ds_db_open(cfg->db_path, cfg->seed_demo_users);
     if (self->db == NULL) {
+        if (self->ssl_ctx != NULL) {
+            SSL_CTX_free(self->ssl_ctx);
+        }
         close(self->epfd);
         free(self);
         return NULL;
@@ -2832,12 +3061,29 @@ int ds_arbiter_run(DsArbiter *self, int ready_fd) {
                 arbiter_drop_conn(self, conn, "disconnected");
                 continue;
             }
+            if (conn->tls_enabled && !conn->tls_established) {
+                arbiter_handle_tls_handshake(self, conn);
+                continue;
+            }
             if (events[i].events & EPOLLIN) {
-                arbiter_handle_conn_read(self, conn);
+                if (conn->tls_tx_want_read) {
+                    if (conn_flush_tx(self, conn) < 0) {
+                        arbiter_drop_conn(self, conn, "write error");
+                        continue;
+                    }
+                }
+                if (conn->used) {
+                    arbiter_handle_conn_read(self, conn);
+                }
             }
             if (conn->used && (events[i].events & EPOLLOUT) != 0) {
-                if (conn_flush_tx(self, conn) < 0) {
-                    arbiter_drop_conn(self, conn, "write error");
+                if (conn->tls_read_want_write) {
+                    arbiter_handle_conn_read(self, conn);
+                }
+                if (conn->used && conn->tx_head != NULL && !conn->tls_tx_want_read) {
+                    if (conn_flush_tx(self, conn) < 0) {
+                        arbiter_drop_conn(self, conn, "write error");
+                    }
                 }
             }
         }
@@ -2895,6 +3141,10 @@ void ds_arbiter_destroy(DsArbiter *self) {
     if (self->tcp_listen_fd >= 0) {
         close(self->tcp_listen_fd);
         self->tcp_listen_fd = -1;
+    }
+    if (self->ssl_ctx != NULL) {
+        SSL_CTX_free(self->ssl_ctx);
+        self->ssl_ctx = NULL;
     }
     char ts[16];
     get_timestamp(ts, sizeof(ts));

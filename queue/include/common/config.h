@@ -13,6 +13,11 @@ struct server_config {
     int ipc_mode;
     char tcp_bind[CFG_PATH_MAX];
     int tcp_port;
+    int tcp_tls;
+    char tls_cert[CFG_PATH_MAX];
+    char tls_key[CFG_PATH_MAX];
+    char tls_ca[CFG_PATH_MAX];
+    char tls_pin[80];
     char server_addr[CFG_PATH_MAX];
     char db_path[CFG_PATH_MAX];
     char uploads_dir[CFG_PATH_MAX];
@@ -50,6 +55,9 @@ void server_config_defaults(struct server_config *cfg);
 int server_config_load(const char *path, struct server_config *cfg);
 void server_config_load_auto(struct server_config *cfg);
 
+int ds_parse_endpoint_ex(const char *spec, int default_port,
+                         char *host_out, size_t host_sz,
+                         int *port_out, int *is_tcp_out, int *use_tls_out);
 int ds_parse_endpoint(const char *spec, int default_port,
                       char *host_out, size_t host_sz,
                       int *port_out, int *is_tcp_out);

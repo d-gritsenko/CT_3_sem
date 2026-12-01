@@ -2192,8 +2192,9 @@ static int cli_handle_settings(DsCliClient *self, const char *args) {
                   cfg.has_geometry ? "saved" : "default",
                   cfg.x_rel, cfg.y_rel, cfg.w_rel, cfg.h_rel);
         const char *ep = ds_conn_endpoint(self->conn);
-        ds_printf("  Server:     %s, hb=%ds/%ds, flood=%d/%ds\n",
+        ds_printf("  Server:     %s%s, hb=%ds/%ds, flood=%d/%ds\n",
                   (ep != NULL && ep[0] != '\0') ? ep : self->cfg->socket_path,
+                  ds_conn_is_tls(self->conn) ? " (TLS 1.3)" : "",
                   self->cfg->heartbeat_interval,
                   self->cfg->heartbeat_timeout, self->cfg->flood_max_msgs,
                   self->cfg->flood_window_sec);

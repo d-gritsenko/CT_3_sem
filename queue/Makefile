@@ -16,6 +16,7 @@ COMMON_SRCS = \
 	src/common/crypto.c \
 	src/common/client_ipc.c \
 	src/common/log_util.c \
+	src/common/tls_util.c \
 	src/common/wire.c
 
 SERVER_SRCS = \
@@ -39,6 +40,7 @@ TEST_SRCS = \
 	src/common/config.c \
 	src/common/crypto.c \
 	src/common/log_util.c \
+	src/common/tls_util.c \
 	src/common/wire.c \
 	src/server/db.c \
 	tests/test_core.c
@@ -68,20 +70,20 @@ test: $(TEST_BIN)
 	./$(TEST_BIN)
 
 sanitize:
-	$(CC) -O1 -g -Wall -Wextra -std=c11 -pthread -Iinclude -fsanitize=address,undefined $(TEST_SRCS) -o $(BUILD_DIR)/test_asan -lsqlite3 -lsodium
+	$(CC) -O1 -g -Wall -Wextra -std=c11 -pthread -Iinclude -fsanitize=address,undefined $(TEST_SRCS) -o $(BUILD_DIR)/test_asan -lsqlite3 -lsodium -lssl -lcrypto
 	./$(BUILD_DIR)/test_asan
 
 $(EXTRAQ_BIN): $(EXTRAQ_OBJS)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(LDFLAGS) $(EXTRAQ_OBJS) -o $@ -lsqlite3 -lsodium
+	$(CC) $(CFLAGS) $(LDFLAGS) $(EXTRAQ_OBJS) -o $@ -lsqlite3 -lsodium -lssl -lcrypto
 
 $(GUI_BIN): $(GUI_OBJS)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(LDFLAGS) $(GUI_OBJS) -o $@ $(GTK_LIBS) -lsodium
+	$(CC) $(CFLAGS) $(LDFLAGS) $(GUI_OBJS) -o $@ $(GTK_LIBS) -lsodium -lssl -lcrypto
 
 $(TEST_BIN): $(TEST_OBJS)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(LDFLAGS) $(TEST_OBJS) -o $@ -lsqlite3 -lsodium
+	$(CC) $(CFLAGS) $(LDFLAGS) $(TEST_OBJS) -o $@ -lsqlite3 -lsodium -lssl -lcrypto
 
 $(BUILD_DIR)/extraq/%.o: src/%.c
 	@mkdir -p $(dir $@)

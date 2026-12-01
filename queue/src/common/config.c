@@ -240,6 +240,11 @@ void server_config_defaults(struct server_config *cfg) {
     cfg->ipc_mode = 0600;
     cfg->tcp_bind[0] = '\0';
     cfg->tcp_port = DS_DEFAULT_TCP_PORT;
+    cfg->tcp_tls = 1;
+    cfg->tls_cert[0] = '\0';
+    cfg->tls_key[0] = '\0';
+    cfg->tls_ca[0] = '\0';
+    cfg->tls_pin[0] = '\0';
     cfg->server_addr[0] = '\0';
     snprintf(cfg->db_path, sizeof(cfg->db_path), "users.db");
     snprintf(cfg->uploads_dir, sizeof(cfg->uploads_dir), "uploads");
@@ -306,6 +311,16 @@ int server_config_load(const char *path, struct server_config *cfg) {
             }
         } else if (strcmp(key, "tcp_port") == 0) {
             parse_int_clamped(val, 1, 65535, &cfg->tcp_port);
+        } else if (strcmp(key, "tcp_tls") == 0) {
+            parse_int_clamped(val, 0, 1, &cfg->tcp_tls);
+        } else if (strcmp(key, "tls_cert") == 0) {
+            snprintf(cfg->tls_cert, sizeof(cfg->tls_cert), "%.*s", CFG_PATH_MAX - 1, val);
+        } else if (strcmp(key, "tls_key") == 0) {
+            snprintf(cfg->tls_key, sizeof(cfg->tls_key), "%.*s", CFG_PATH_MAX - 1, val);
+        } else if (strcmp(key, "tls_ca") == 0) {
+            snprintf(cfg->tls_ca, sizeof(cfg->tls_ca), "%.*s", CFG_PATH_MAX - 1, val);
+        } else if (strcmp(key, "tls_pin") == 0) {
+            snprintf(cfg->tls_pin, sizeof(cfg->tls_pin), "%.*s", (int)sizeof(cfg->tls_pin) - 1, val);
         } else if (strcmp(key, "server_addr") == 0) {
             snprintf(cfg->server_addr, sizeof(cfg->server_addr), "%.*s", CFG_PATH_MAX - 1, val);
         } else if (strcmp(key, "db_path") == 0) {
@@ -596,9 +611,9 @@ static int has_sock_suffix(const char *s) {
     return (len >= 5 && strcmp(s + len - 5, ".sock") == 0);
 }
 
-int ds_parse_endpoint(const char *spec, int default_port,
-                      char *host_out, size_t host_sz,
-                      int *port_out, int *is_tcp_out) {
+int ds_parse_endpoint_ex(const char *spec, int default_port,
+                         char *host_out, size_t host_sz,
+                         int *port_out, int *is_tcp_out, int *use_tls_out) {
     if (spec == NULL || spec[0] == '\0' || host_out == NULL || host_sz == 0) {
         return -1;
     }
@@ -606,6 +621,7 @@ int ds_parse_endpoint(const char *spec, int default_port,
         default_port = DS_DEFAULT_TCP_PORT;
     }
 
+    int use_tls = 1;
     const char *p = spec;
     if (strncmp(p, "unix://", 7) == 0) {
         p += 7;
@@ -615,9 +631,17 @@ int ds_parse_endpoint(const char *spec, int default_port,
         snprintf(host_out, host_sz, "%s", p);
         if (port_out != NULL) *port_out = 0;
         if (is_tcp_out != NULL) *is_tcp_out = 0;
+        if (use_tls_out != NULL) *use_tls_out = 0;
         return 0;
     }
-    if (strncmp(p, "tcp://", 6) == 0) {
+    if (strncmp(p, "tls://", 6) == 0) {
+        use_tls = 1;
+        p += 6;
+    } else if (strncmp(p, "tcps://", 7) == 0) {
+        use_tls = 1;
+        p += 7;
+    } else if (strncmp(p, "tcp://", 6) == 0) {
+        use_tls = 0;
         p += 6;
     } else if (strstr(p, "://") != NULL) {
         return -1;
@@ -629,6 +653,7 @@ int ds_parse_endpoint(const char *spec, int default_port,
         snprintf(host_out, host_sz, "%s", p);
         if (port_out != NULL) *port_out = 0;
         if (is_tcp_out != NULL) *is_tcp_out = 0;
+        if (use_tls_out != NULL) *use_tls_out = 0;
         return 0;
     }
 
@@ -684,7 +709,14 @@ int ds_parse_endpoint(const char *spec, int default_port,
     host_out[host_len] = '\0';
     if (port_out != NULL) *port_out = port;
     if (is_tcp_out != NULL) *is_tcp_out = 1;
+    if (use_tls_out != NULL) *use_tls_out = use_tls;
     return 0;
+}
+
+int ds_parse_endpoint(const char *spec, int default_port,
+                      char *host_out, size_t host_sz,
+                      int *port_out, int *is_tcp_out) {
+    return ds_parse_endpoint_ex(spec, default_port, host_out, host_sz, port_out, is_tcp_out, NULL);
 }
 
 void ds_resolve_client_endpoint(const struct server_config *cfg,
@@ -714,7 +746,7 @@ void ds_resolve_client_endpoint(const struct server_config *cfg,
         }
         if (cfg->tcp_bind[0] != '\0') {
             int p = (cfg->tcp_port > 0) ? cfg->tcp_port : DS_DEFAULT_TCP_PORT;
-            snprintf(out, out_sz, "127.0.0.1:%d", p);
+            snprintf(out, out_sz, "%s127.0.0.1:%d", cfg->tcp_tls ? "tls://" : "tcp://", p);
             return;
         }
     }

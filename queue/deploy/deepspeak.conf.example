@@ -1,10 +1,13 @@
 socket_path = /run/deepspeak/arbiter.sock
 ipc_mode = 0660
 
-# Optional TCP listener (disabled by default; set tcp_bind to enable)
+# Optional TCP listener (disabled by default; TLS 1.3 enabled when tcp_bind is set)
 # tcp_bind = 0.0.0.0
 # tcp_port = 9443
-# server_addr = 127.0.0.1:9443
+# tcp_tls = 1
+# tls_cert = /etc/deepspeak/server.crt
+# tls_key = /etc/deepspeak/server.key
+# server_addr = tls://chat.example.com:9443
 
 db_path = /var/lib/deepspeak/users.db
 uploads_dir = /var/lib/deepspeak/uploads

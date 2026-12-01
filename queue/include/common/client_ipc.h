@@ -8,10 +8,23 @@
 
 typedef struct DsClientConn DsClientConn;
 
+struct ds_tls_client_opts {
+    const char *ca_file;
+    const char *pin_hex;
+    int allow_tofu;
+    int trust_new;
+    char server_fp[65];
+    int tofu_status;
+    char err_buf[160];
+};
+
 DsClientConn *ds_conn_connect(const char *endpoint);
 DsClientConn *ds_conn_connect_timeout(const char *endpoint, int timeout_ms);
+DsClientConn *ds_conn_connect_tls(const char *endpoint, int timeout_ms,
+                                  struct ds_tls_client_opts *tls_opts);
 const char *ds_conn_endpoint(const DsClientConn *conn);
 int ds_conn_is_tcp(const DsClientConn *conn);
+int ds_conn_is_tls(const DsClientConn *conn);
 
 static inline const char *ds_conn_tofu_server_id(const DsClientConn *conn) {
     return (conn != NULL && ds_conn_is_tcp(conn)) ? ds_conn_endpoint(conn) : NULL;

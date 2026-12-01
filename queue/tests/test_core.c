@@ -4,6 +4,7 @@
 #include "common/crypto.h"
 #include "common/log_util.h"
 #include "common/protocol.h"
+#include "common/tls_util.h"
 #include "common/wire.h"
 #include "server/db.h"
 
@@ -609,11 +610,100 @@ static void test_wire_framing(void) {
     free(frame);
 }
 
+static void test_tls_helpers(void) {
+    char host[128];
+    int port = 0;
+    int is_tcp = 0;
+    int use_tls = 0;
+
+    ASSERT_EQ_INT(ds_parse_endpoint_ex("tls://127.0.0.1:9444", DS_DEFAULT_TCP_PORT,
+                                       host, sizeof(host), &port, &is_tcp, &use_tls), 0);
+    ASSERT_STREQ(host, "127.0.0.1");
+    ASSERT_EQ_INT(port, 9444);
+    ASSERT_EQ_INT(is_tcp, 1);
+    ASSERT_EQ_INT(use_tls, 1);
+
+    ASSERT_EQ_INT(ds_parse_endpoint_ex("tcps://chat.example.org", DS_DEFAULT_TCP_PORT,
+                                       host, sizeof(host), &port, &is_tcp, &use_tls), 0);
+    ASSERT_STREQ(host, "chat.example.org");
+    ASSERT_EQ_INT(port, DS_DEFAULT_TCP_PORT);
+    ASSERT_EQ_INT(is_tcp, 1);
+    ASSERT_EQ_INT(use_tls, 1);
+
+    ASSERT_EQ_INT(ds_parse_endpoint_ex("tcp://127.0.0.1:9444", DS_DEFAULT_TCP_PORT,
+                                       host, sizeof(host), &port, &is_tcp, &use_tls), 0);
+    ASSERT_EQ_INT(is_tcp, 1);
+    ASSERT_EQ_INT(use_tls, 0);
+
+    ASSERT_EQ_INT(ds_parse_endpoint_ex("chat.example.org:9555", DS_DEFAULT_TCP_PORT,
+                                       host, sizeof(host), &port, &is_tcp, &use_tls), 0);
+    ASSERT_STREQ(host, "chat.example.org");
+    ASSERT_EQ_INT(port, 9555);
+    ASSERT_EQ_INT(is_tcp, 1);
+    ASSERT_EQ_INT(use_tls, 1);
+
+    ASSERT_EQ_INT(ds_parse_endpoint_ex("unix:///tmp/ds.sock", DS_DEFAULT_TCP_PORT,
+                                       host, sizeof(host), &port, &is_tcp, &use_tls), 0);
+    ASSERT_STREQ(host, "/tmp/ds.sock");
+    ASSERT_EQ_INT(is_tcp, 0);
+    ASSERT_EQ_INT(use_tls, 0);
+
+    ASSERT_EQ_INT(ds_tls_is_ip_literal("127.0.0.1"), 1);
+    ASSERT_EQ_INT(ds_tls_is_ip_literal("::1"), 1);
+    ASSERT_EQ_INT(ds_tls_is_ip_literal("localhost"), 0);
+    ASSERT_EQ_INT(ds_tls_is_ip_literal("chat.example.com"), 0);
+
+    char dir_tmpl[] = "/tmp/ds_tls_test_XXXXXX";
+    char *tmpdir = mkdtemp(dir_tmpl);
+    ASSERT_TRUE(tmpdir != NULL);
+    if (tmpdir != NULL) {
+        char crt[256];
+        char key[256];
+        char err[160];
+        snprintf(crt, sizeof(crt), "%s/server.crt", tmpdir);
+        snprintf(key, sizeof(key), "%s/server.key", tmpdir);
+
+        ASSERT_EQ_INT(ds_tls_init(), 0);
+        ASSERT_EQ_INT(ds_tls_ensure_self_signed_cert(crt, key, err, sizeof(err)), 0);
+
+        struct stat st;
+        ASSERT_EQ_INT(stat(key, &st), 0);
+        ASSERT_EQ_INT((st.st_mode & 0777), 0600);
+        ASSERT_EQ_INT(stat(crt, &st), 0);
+
+        char fp1[DS_TLS_FP_HEX_SIZE];
+        char fp2[DS_TLS_FP_HEX_SIZE];
+        ASSERT_EQ_INT(ds_tls_cert_file_fingerprint(crt, fp1, sizeof(fp1)), 0);
+        ASSERT_EQ_INT((int)strlen(fp1), 64);
+
+        /* Second call preserves existing cert without regenerating */
+        ASSERT_EQ_INT(ds_tls_ensure_self_signed_cert(crt, key, err, sizeof(err)), 0);
+        ASSERT_EQ_INT(ds_tls_cert_file_fingerprint(crt, fp2, sizeof(fp2)), 0);
+        ASSERT_STREQ(fp1, fp2);
+
+        SSL_CTX *sctx = ds_tls_create_server_ctx(crt, key, err, sizeof(err));
+        ASSERT_TRUE(sctx != NULL);
+        if (sctx != NULL) {
+            SSL_CTX_free(sctx);
+        }
+        SSL_CTX *cctx = ds_tls_create_client_ctx(NULL, err, sizeof(err));
+        ASSERT_TRUE(cctx != NULL);
+        if (cctx != NULL) {
+            SSL_CTX_free(cctx);
+        }
+
+        unlink(crt);
+        unlink(key);
+        rmdir(tmpdir);
+    }
+}
+
 int main(void) {
     test_protocol_helpers();
     test_config_and_crypto();
     test_database_oop();
     test_wire_framing();
+    test_tls_helpers();
 
     printf("DeepSpeak unit tests: %d assertions, %d failed.\n", g_tests_run, g_tests_failed);
     return (g_tests_failed == 0) ? 0 : 1;

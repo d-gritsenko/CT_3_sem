@@ -2,6 +2,7 @@
 
 #include "common/client_ipc.h"
 #include "common/config.h"
+#include "common/tls_util.h"
 #include "common/wire.h"
 
 #include <arpa/inet.h>
@@ -37,12 +38,16 @@ struct ev_node {
 struct DsClientConn {
     int fd;
     int is_tcp;
+    int is_tls;
     int closed;
     int reader_started;
     char endpoint[CFG_PATH_MAX];
+    SSL_CTX *ssl_ctx;
+    SSL *ssl;
     pthread_t reader_tid;
     uint64_t next_req_id;
     pthread_mutex_t send_mtx;
+    pthread_mutex_t ssl_mtx;
     pthread_mutex_t state_mtx;
     pthread_cond_t wait_cv;
     pthread_cond_t ev_cv;
@@ -85,6 +90,82 @@ static int recv_all_fd(int fd, void *buf, size_t len) {
     return 0;
 }
 
+static int send_all_conn(DsClientConn *conn, const void *buf, size_t len) {
+    if (!conn->is_tls) {
+        return send_all_fd(conn->fd, buf, len);
+    }
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0;
+    while (sent < len) {
+        if (ds_conn_is_closed(conn)) {
+            return -1;
+        }
+        size_t rem = len - sent;
+        int chunk = (rem > 65536U) ? 65536 : (int)rem;
+        pthread_mutex_lock(&conn->ssl_mtx);
+        int n = SSL_write(conn->ssl, p + sent, chunk);
+        int serr = (n <= 0) ? SSL_get_error(conn->ssl, n) : SSL_ERROR_NONE;
+        pthread_mutex_unlock(&conn->ssl_mtx);
+        if (n > 0) {
+            sent += (size_t)n;
+        } else if (serr == SSL_ERROR_WANT_READ || serr == SSL_ERROR_WANT_WRITE) {
+            struct pollfd pfd;
+            pfd.fd = conn->fd;
+            pfd.events = (short)((serr == SSL_ERROR_WANT_READ) ? POLLIN : POLLOUT);
+            pfd.revents = 0;
+            int prc = poll(&pfd, 1, 50);
+            if (prc < 0 && errno != EINTR) {
+                return -1;
+            }
+            if (prc > 0 && (pfd.revents & (POLLERR | POLLNVAL)) != 0 &&
+                (pfd.revents & (POLLIN | POLLOUT)) == 0) {
+                return -1;
+            }
+        } else {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int recv_all_conn(DsClientConn *conn, void *buf, size_t len) {
+    if (!conn->is_tls) {
+        return recv_all_fd(conn->fd, buf, len);
+    }
+    uint8_t *p = (uint8_t *)buf;
+    size_t got = 0;
+    while (got < len) {
+        if (ds_conn_is_closed(conn)) {
+            return -1;
+        }
+        size_t rem = len - got;
+        int chunk = (rem > 65536U) ? 65536 : (int)rem;
+        pthread_mutex_lock(&conn->ssl_mtx);
+        int n = SSL_read(conn->ssl, p + got, chunk);
+        int serr = (n <= 0) ? SSL_get_error(conn->ssl, n) : SSL_ERROR_NONE;
+        pthread_mutex_unlock(&conn->ssl_mtx);
+        if (n > 0) {
+            got += (size_t)n;
+        } else if (serr == SSL_ERROR_WANT_READ || serr == SSL_ERROR_WANT_WRITE) {
+            struct pollfd pfd;
+            pfd.fd = conn->fd;
+            pfd.events = (short)((serr == SSL_ERROR_WANT_WRITE) ? POLLOUT : POLLIN);
+            pfd.revents = 0;
+            int prc = poll(&pfd, 1, 50);
+            if (prc < 0 && errno != EINTR) {
+                return -1;
+            }
+            if (prc > 0 && (pfd.revents & (POLLERR | POLLNVAL)) != 0 &&
+                (pfd.revents & (POLLIN | POLLOUT)) == 0) {
+                return -1;
+            }
+        } else {
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static void mark_conn_closed(DsClientConn *conn) {
     pthread_mutex_lock(&conn->state_mtx);
     conn->closed = 1;
@@ -111,29 +192,31 @@ static void *conn_reader_thread(void *arg) {
             break;
         }
 
-        struct pollfd pfd;
-        pfd.fd = conn->fd;
-        pfd.events = POLLIN;
-        pfd.revents = 0;
+        if (!conn->is_tls) {
+            struct pollfd pfd;
+            pfd.fd = conn->fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
 
-        int prc = poll(&pfd, 1, 200);
-        if (prc == 0) {
-            continue;
-        }
-        if (prc < 0) {
-            if (errno == EINTR) {
+            int prc = poll(&pfd, 1, 200);
+            if (prc == 0) {
                 continue;
             }
-            mark_conn_closed(conn);
-            break;
-        }
-        if ((pfd.revents & (POLLERR | POLLNVAL)) != 0 && (pfd.revents & POLLIN) == 0) {
-            mark_conn_closed(conn);
-            break;
+            if (prc < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                mark_conn_closed(conn);
+                break;
+            }
+            if ((pfd.revents & (POLLERR | POLLNVAL)) != 0 && (pfd.revents & POLLIN) == 0) {
+                mark_conn_closed(conn);
+                break;
+            }
         }
 
         uint8_t prefix[DS_WIRE_PREFIX_SIZE];
-        if (recv_all_fd(conn->fd, prefix, DS_WIRE_PREFIX_SIZE) < 0) {
+        if (recv_all_conn(conn, prefix, DS_WIRE_PREFIX_SIZE) < 0) {
             mark_conn_closed(conn);
             break;
         }
@@ -143,7 +226,7 @@ static void *conn_reader_thread(void *arg) {
             break;
         }
         uint8_t *body = malloc(body_len);
-        if (body == NULL || recv_all_fd(conn->fd, body, body_len) < 0) {
+        if (body == NULL || recv_all_conn(conn, body, body_len) < 0) {
             free(body);
             mark_conn_closed(conn);
             break;
@@ -225,7 +308,7 @@ static int connect_unix_endpoint(const char *sock_path) {
     return fd;
 }
 
-static int connect_tcp_endpoint(const char *host, int port, int timeout_ms) {
+static int connect_tcp_endpoint(const char *host, int port, int timeout_ms, int keep_nonblock) {
     char port_str[16];
     snprintf(port_str, sizeof(port_str), "%d", port);
 
@@ -286,9 +369,11 @@ static int connect_tcp_endpoint(const char *host, int port, int timeout_ms) {
         return -1;
     }
 
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags >= 0) {
-        fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+    if (!keep_nonblock) {
+        int flags = fcntl(fd, F_GETFL, 0);
+        if (flags >= 0) {
+            fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+        }
     }
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -296,24 +381,154 @@ static int connect_tcp_endpoint(const char *host, int port, int timeout_ms) {
     return fd;
 }
 
-DsClientConn *ds_conn_connect_timeout(const char *endpoint, int timeout_ms) {
+static int perform_tls_connect(int fd, const char *host, int port, int timeout_ms,
+                               struct ds_tls_client_opts *opts,
+                               SSL_CTX **out_ctx, SSL **out_ssl) {
+    char dummy_err[160] = "";
+    char *ebuf = (opts != NULL) ? opts->err_buf : dummy_err;
+    size_t esz = (opts != NULL) ? sizeof(opts->err_buf) : sizeof(dummy_err);
+    const char *ca_file = (opts != NULL) ? opts->ca_file : NULL;
+    const char *pin_hex = (opts != NULL) ? opts->pin_hex : NULL;
+    int has_ca = (ca_file != NULL && ca_file[0] != '\0');
+    int allow_tofu = (opts != NULL) ? opts->allow_tofu : (!has_ca);
+    if (has_ca && (opts == NULL || opts->allow_tofu == 0)) {
+        allow_tofu = 0;
+    }
+    int trust_new = (opts != NULL) ? opts->trust_new : 0;
+
+    SSL_CTX *ctx = ds_tls_create_client_ctx(ca_file, ebuf, esz);
+    if (ctx == NULL) {
+        errno = EPROTO;
+        return -1;
+    }
+    SSL *ssl = SSL_new(ctx);
+    if (ssl == NULL) {
+        SSL_CTX_free(ctx);
+        snprintf(ebuf, esz, "SSL_new failed");
+        errno = ENOMEM;
+        return -1;
+    }
+    if (SSL_set_fd(ssl, fd) != 1) {
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        snprintf(ebuf, esz, "SSL_set_fd failed");
+        errno = EPROTO;
+        return -1;
+    }
+    if (ds_tls_is_ip_literal(host)) {
+        X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), host);
+    } else {
+        SSL_set_tlsext_host_name(ssl, host);
+        SSL_set1_host(ssl, host);
+    }
+
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    int wait_total = (timeout_ms > 0) ? timeout_ms : 5000;
+
+    for (;;) {
+        int rc = SSL_connect(ssl);
+        if (rc == 1) {
+            break;
+        }
+        int serr = SSL_get_error(ssl, rc);
+        if (serr == SSL_ERROR_WANT_READ || serr == SSL_ERROR_WANT_WRITE) {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            long elapsed = (now.tv_sec - start.tv_sec) * 1000L +
+                           (now.tv_nsec - start.tv_nsec) / 1000000L;
+            long rem = (long)wait_total - elapsed;
+            if (rem <= 0) {
+                SSL_free(ssl);
+                SSL_CTX_free(ctx);
+                snprintf(ebuf, esz, "TLS handshake timed out");
+                errno = ETIMEDOUT;
+                return -1;
+            }
+            struct pollfd pfd;
+            pfd.fd = fd;
+            pfd.events = (short)((serr == SSL_ERROR_WANT_WRITE) ? POLLOUT : POLLIN);
+            pfd.revents = 0;
+            int prc = poll(&pfd, 1, (int)rem);
+            if (prc <= 0) {
+                if (prc < 0 && errno == EINTR) {
+                    continue;
+                }
+                SSL_free(ssl);
+                SSL_CTX_free(ctx);
+                snprintf(ebuf, esz, prc == 0 ? "TLS handshake timed out" : "TLS poll error");
+                errno = (prc == 0) ? ETIMEDOUT : EIO;
+                return -1;
+            }
+        } else {
+            SSL_free(ssl);
+            SSL_CTX_free(ctx);
+            snprintf(ebuf, esz, "TLS 1.3 handshake failed");
+            errno = EPROTO;
+            return -1;
+        }
+    }
+
+    char *fp_out = (opts != NULL) ? opts->server_fp : NULL;
+    size_t fp_sz = (opts != NULL) ? sizeof(opts->server_fp) : 0;
+    int *tofu_out = (opts != NULL) ? &opts->tofu_status : NULL;
+    if (ds_tls_verify_peer_cert(ssl, host, port, pin_hex, allow_tofu, trust_new,
+                                fp_out, fp_sz, tofu_out, ebuf, esz) != 0) {
+        SSL_shutdown(ssl);
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        errno = EACCES;
+        return -1;
+    }
+
+    *out_ctx = ctx;
+    *out_ssl = ssl;
+    return 0;
+}
+
+DsClientConn *ds_conn_connect_tls(const char *endpoint, int timeout_ms,
+                                  struct ds_tls_client_opts *tls_opts) {
     char host[CFG_PATH_MAX];
     int port = 0;
     int is_tcp = 0;
-    if (ds_parse_endpoint(endpoint, DS_DEFAULT_TCP_PORT, host, sizeof(host), &port, &is_tcp) != 0) {
+    int use_tls = 0;
+    if (ds_parse_endpoint_ex(endpoint, DS_DEFAULT_TCP_PORT, host, sizeof(host),
+                             &port, &is_tcp, &use_tls) != 0) {
+        if (tls_opts != NULL) {
+            snprintf(tls_opts->err_buf, sizeof(tls_opts->err_buf), "invalid endpoint '%s'",
+                     endpoint ? endpoint : "");
+        }
         errno = EINVAL;
         return NULL;
     }
 
     int fd = is_tcp
-                 ? connect_tcp_endpoint(host, port, timeout_ms)
+                 ? connect_tcp_endpoint(host, port, timeout_ms, use_tls)
                  : connect_unix_endpoint(host);
     if (fd < 0) {
+        if (tls_opts != NULL) {
+            snprintf(tls_opts->err_buf, sizeof(tls_opts->err_buf), "%s", strerror(errno));
+        }
         return NULL;
+    }
+
+    SSL_CTX *ssl_ctx = NULL;
+    SSL *ssl = NULL;
+    if (use_tls) {
+        if (perform_tls_connect(fd, host, port, timeout_ms, tls_opts, &ssl_ctx, &ssl) != 0) {
+            int saved = errno;
+            close(fd);
+            errno = saved;
+            return NULL;
+        }
     }
 
     DsClientConn *conn = calloc(1, sizeof(*conn));
     if (conn == NULL) {
+        if (ssl != NULL) {
+            SSL_free(ssl);
+            SSL_CTX_free(ssl_ctx);
+        }
         close(fd);
         errno = ENOMEM;
         return NULL;
@@ -321,9 +536,13 @@ DsClientConn *ds_conn_connect_timeout(const char *endpoint, int timeout_ms) {
 
     conn->fd = fd;
     conn->is_tcp = is_tcp;
+    conn->is_tls = use_tls;
+    conn->ssl_ctx = ssl_ctx;
+    conn->ssl = ssl;
     snprintf(conn->endpoint, sizeof(conn->endpoint), "%.*s", CFG_PATH_MAX - 1, endpoint);
     conn->next_req_id = 1;
     pthread_mutex_init(&conn->send_mtx, NULL);
+    pthread_mutex_init(&conn->ssl_mtx, NULL);
     pthread_mutex_init(&conn->state_mtx, NULL);
 
     pthread_condattr_t attr;
@@ -337,13 +556,31 @@ DsClientConn *ds_conn_connect_timeout(const char *endpoint, int timeout_ms) {
         pthread_cond_destroy(&conn->ev_cv);
         pthread_cond_destroy(&conn->wait_cv);
         pthread_mutex_destroy(&conn->state_mtx);
+        pthread_mutex_destroy(&conn->ssl_mtx);
         pthread_mutex_destroy(&conn->send_mtx);
+        if (ssl != NULL) {
+            SSL_free(ssl);
+            SSL_CTX_free(ssl_ctx);
+        }
         close(fd);
         free(conn);
         return NULL;
     }
     conn->reader_started = 1;
     return conn;
+}
+
+DsClientConn *ds_conn_connect_timeout(const char *endpoint, int timeout_ms) {
+    struct ds_tls_client_opts opts;
+    memset(&opts, 0, sizeof(opts));
+    const char *env_ca = getenv("DEEPSPEAK_TLS_CA");
+    const char *env_pin = getenv("DEEPSPEAK_TLS_PIN");
+    const char *env_trust = getenv("DEEPSPEAK_TLS_TRUST");
+    opts.ca_file = (env_ca != NULL && env_ca[0] != '\0') ? env_ca : NULL;
+    opts.pin_hex = (env_pin != NULL && env_pin[0] != '\0') ? env_pin : NULL;
+    opts.allow_tofu = (opts.ca_file == NULL) ? 1 : 0;
+    opts.trust_new = (env_trust != NULL && strcmp(env_trust, "1") == 0) ? 1 : 0;
+    return ds_conn_connect_tls(endpoint, timeout_ms, &opts);
 }
 
 DsClientConn *ds_conn_connect(const char *endpoint) {
@@ -356,6 +593,10 @@ const char *ds_conn_endpoint(const DsClientConn *conn) {
 
 int ds_conn_is_tcp(const DsClientConn *conn) {
     return (conn != NULL) ? conn->is_tcp : 0;
+}
+
+int ds_conn_is_tls(const DsClientConn *conn) {
+    return (conn != NULL) ? conn->is_tls : 0;
 }
 
 void ds_conn_close(DsClientConn *conn) {
@@ -376,6 +617,14 @@ void ds_conn_destroy(DsClientConn *conn) {
     if (conn->reader_started) {
         pthread_join(conn->reader_tid, NULL);
         conn->reader_started = 0;
+    }
+    if (conn->ssl != NULL) {
+        SSL_free(conn->ssl);
+        conn->ssl = NULL;
+    }
+    if (conn->ssl_ctx != NULL) {
+        SSL_CTX_free(conn->ssl_ctx);
+        conn->ssl_ctx = NULL;
     }
     if (conn->fd >= 0) {
         close(conn->fd);
@@ -402,6 +651,7 @@ void ds_conn_destroy(DsClientConn *conn) {
     pthread_cond_destroy(&conn->ev_cv);
     pthread_cond_destroy(&conn->wait_cv);
     pthread_mutex_destroy(&conn->state_mtx);
+    pthread_mutex_destroy(&conn->ssl_mtx);
     pthread_mutex_destroy(&conn->send_mtx);
     free(conn);
 }
@@ -436,7 +686,7 @@ static int send_frame_locked(DsClientConn *conn, const struct qmsg *msg, const v
     size_t enc_len = 0;
     int rc = -1;
     if (ds_wire_encode_into(msg, payload, buf, total, &enc_len) == 0) {
-        rc = send_all_fd(conn->fd, buf, enc_len);
+        rc = send_all_conn(conn, buf, enc_len);
     }
     free(heap_buf);
     return rc;

@@ -394,8 +394,9 @@ static int daemonize_and_run(void) {
 static void print_usage(const char *prog) {
     fprintf(stderr,
             "Usage: %s <arbiter|daemon|stop|status|client> [options]\n"
-            "  arbiter|daemon [--listen <host[:port]>]\n"
-            "  client         [--connect <host:port|unix:///path>]\n",
+            "  arbiter|daemon [--listen <host[:port]>] [--tls-cert <path>] [--tls-key <path>] [--no-tls]\n"
+            "  client         [--connect <host:port|tls://host:port|tcp://host:port|unix:///path>]\n"
+            "                 [--tls-ca <path>] [--tls-pin <sha256>] [--tls-trust]\n",
             prog);
 }
 
@@ -425,20 +426,53 @@ int main(int argc, char *argv[]) {
     }
 
     const char *connect_override = NULL;
+    struct ds_tls_client_opts tls_opts;
+    memset(&tls_opts, 0, sizeof(tls_opts));
+    tls_opts.allow_tofu = 1;
+
     for (int i = 2; i < argc; i++) {
         if ((is_arbiter || is_daemon) && strcmp(argv[i], "--listen") == 0 && i + 1 < argc) {
             snprintf(g_cfg.tcp_bind, sizeof(g_cfg.tcp_bind), "%.*s", CFG_PATH_MAX - 1, argv[++i]);
         } else if ((is_arbiter || is_daemon) && strncmp(argv[i], "--listen=", 9) == 0 && argv[i][9] != '\0') {
             snprintf(g_cfg.tcp_bind, sizeof(g_cfg.tcp_bind), "%.*s", CFG_PATH_MAX - 1, argv[i] + 9);
+        } else if ((is_arbiter || is_daemon) && strcmp(argv[i], "--tls-cert") == 0 && i + 1 < argc) {
+            snprintf(g_cfg.tls_cert, sizeof(g_cfg.tls_cert), "%.*s", CFG_PATH_MAX - 1, argv[++i]);
+        } else if ((is_arbiter || is_daemon) && strncmp(argv[i], "--tls-cert=", 11) == 0 && argv[i][11] != '\0') {
+            snprintf(g_cfg.tls_cert, sizeof(g_cfg.tls_cert), "%.*s", CFG_PATH_MAX - 1, argv[i] + 11);
+        } else if ((is_arbiter || is_daemon) && strcmp(argv[i], "--tls-key") == 0 && i + 1 < argc) {
+            snprintf(g_cfg.tls_key, sizeof(g_cfg.tls_key), "%.*s", CFG_PATH_MAX - 1, argv[++i]);
+        } else if ((is_arbiter || is_daemon) && strncmp(argv[i], "--tls-key=", 10) == 0 && argv[i][10] != '\0') {
+            snprintf(g_cfg.tls_key, sizeof(g_cfg.tls_key), "%.*s", CFG_PATH_MAX - 1, argv[i] + 10);
+        } else if ((is_arbiter || is_daemon) && strcmp(argv[i], "--no-tls") == 0) {
+            g_cfg.tcp_tls = 0;
         } else if (is_client && strcmp(argv[i], "--connect") == 0 && i + 1 < argc) {
             connect_override = argv[++i];
         } else if (is_client && strncmp(argv[i], "--connect=", 10) == 0 && argv[i][10] != '\0') {
             connect_override = argv[i] + 10;
+        } else if (is_client && strcmp(argv[i], "--tls-ca") == 0 && i + 1 < argc) {
+            tls_opts.ca_file = argv[++i];
+        } else if (is_client && strncmp(argv[i], "--tls-ca=", 9) == 0 && argv[i][9] != '\0') {
+            tls_opts.ca_file = argv[i] + 9;
+        } else if (is_client && strcmp(argv[i], "--tls-pin") == 0 && i + 1 < argc) {
+            tls_opts.pin_hex = argv[++i];
+        } else if (is_client && strncmp(argv[i], "--tls-pin=", 10) == 0 && argv[i][10] != '\0') {
+            tls_opts.pin_hex = argv[i] + 10;
+        } else if (is_client && strcmp(argv[i], "--tls-trust") == 0) {
+            tls_opts.trust_new = 1;
         } else if (is_client && argv[i][0] != '-' && connect_override == NULL) {
             connect_override = argv[i];
         } else {
             print_usage(argv[0]);
             return 1;
+        }
+    }
+
+    if (is_client) {
+        if (tls_opts.ca_file == NULL && g_cfg.tls_ca[0] != '\0') {
+            tls_opts.ca_file = g_cfg.tls_ca;
+        }
+        if (tls_opts.pin_hex == NULL && g_cfg.tls_pin[0] != '\0') {
+            tls_opts.pin_hex = g_cfg.tls_pin;
         }
     }
 
@@ -500,15 +534,23 @@ int main(int argc, char *argv[]) {
     char endpoint[CFG_PATH_MAX];
     ds_resolve_client_endpoint(&g_cfg, connect_override, endpoint, sizeof(endpoint));
 
-    DsClientConn *conn = ds_conn_connect(endpoint);
+    DsClientConn *conn = ds_conn_connect_tls(endpoint, 5000, &tls_opts);
     if (conn == NULL) {
-        if (errno == ENOENT || errno == ECONNREFUSED) {
+        if (tls_opts.err_buf[0] != '\0') {
+            fprintf(stderr, "connect (%s): %s\n", endpoint, tls_opts.err_buf);
+        } else if (errno == ENOENT || errno == ECONNREFUSED) {
             fprintf(stderr, "Cannot connect to arbiter (%s). Start '%s arbiter' or '%s daemon' first.\n",
                     endpoint, argv[0], argv[0]);
         } else {
             fprintf(stderr, "connect (%s): %s\n", endpoint, strerror(errno));
         }
         return 1;
+    }
+    if (ds_conn_is_tls(conn)) {
+        ds_printf(CLR_DIM "* TLS 1.3 connected (sha256=%.16s..., %s)\n" CLR_RESET,
+                  tls_opts.server_fp[0] ? tls_opts.server_fp : "?",
+                  (tls_opts.tofu_status == 2) ? "CA verified" :
+                  (tls_opts.tofu_status == 1) ? "new cert pinned (TOFU)" : "cert matched");
     }
 
     int rc = run_cli_lifecycle(conn);
