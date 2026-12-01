@@ -6,6 +6,7 @@
 #include "common/crypto.h"
 #include "common/log_util.h"
 #include "common/protocol.h"
+#include "common/wire.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -95,11 +96,11 @@ struct peer_conn {
     uid_t peer_uid;
     pid_t peer_pid;
     long client_id;
-    uint8_t hdr_buf[MSG_SIZE];
-    size_t hdr_have;
-    struct qmsg rx_hdr;
-    uint8_t *rx_payload;
-    size_t rx_pay_have;
+    uint8_t prefix_buf[DS_WIRE_PREFIX_SIZE];
+    size_t prefix_have;
+    uint8_t *rx_body;
+    uint32_t rx_body_len;
+    size_t rx_body_have;
     struct tx_chunk *tx_head;
     struct tx_chunk *tx_tail;
     size_t tx_queued_bytes;
@@ -328,10 +329,11 @@ static int salvage_conn_tx(DsArbiter *self, struct peer_conn *conn, const char *
     }
     int salvaged = 0;
     for (struct tx_chunk *ch = conn->tx_head; ch != NULL; ch = ch->next) {
-        if (ch->sent == 0 && ch->len >= MSG_SIZE) {
+        if (ch->sent == 0 && ch->len > DS_WIRE_PREFIX_SIZE) {
             struct qmsg tmp;
-            memcpy(&tmp, ch->data, MSG_SIZE);
-            if (tmp.cmd == CMD_CHAT) {
+            if (ds_wire_decode_body(ch->data + DS_WIRE_PREFIX_SIZE,
+                                    ch->len - DS_WIRE_PREFIX_SIZE, &tmp, NULL) == 0 &&
+                tmp.cmd == CMD_CHAT) {
                 tmp.sender_name[MAX_NAME - 1] = '\0';
                 tmp.text[MAX_TEXT - 1] = '\0';
                 if (is_debug_username(tmp.sender_name) || is_debug_username(target_name)) {
@@ -510,8 +512,11 @@ static void arbiter_drop_conn(DsArbiter *self, struct peer_conn *conn, const cha
     if (conn->fd >= 0) {
         close(conn->fd);
     }
-    free(conn->rx_payload);
-    conn->rx_payload = NULL;
+    free(conn->rx_body);
+    conn->rx_body = NULL;
+    conn->rx_body_len = 0;
+    conn->rx_body_have = 0;
+    conn->prefix_have = 0;
     conn_free_tx_queue(conn);
     conn->used = 0;
     conn->fd = -1;
@@ -563,12 +568,11 @@ static int conn_send(DsArbiter *self, struct peer_conn *conn,
     if (conn == NULL || !conn->used || conn->fd < 0 || msg == NULL) {
         return -1;
     }
-    uint32_t plen = msg->payload_len;
-    if (plen > MAX_WIRE_PAYLOAD || (plen > 0 && payload == NULL)) {
+    if (msg->payload_len > MAX_WIRE_PAYLOAD || (msg->payload_len > 0 && payload == NULL)) {
         return -1;
     }
-    size_t total = MSG_SIZE + (size_t)plen;
-    if (conn->tx_queued_bytes + total > MAX_TX_QUEUE_BYTES) {
+    size_t total = ds_wire_encoded_size(msg);
+    if (total == 0 || conn->tx_queued_bytes + total > MAX_TX_QUEUE_BYTES) {
         return -1;
     }
 
@@ -576,13 +580,14 @@ static int conn_send(DsArbiter *self, struct peer_conn *conn,
     if (ch == NULL) {
         return -1;
     }
-    ch->len = total;
+    size_t enc_len = 0;
+    if (ds_wire_encode_into(msg, payload, ch->data, total, &enc_len) != 0) {
+        free(ch);
+        return -1;
+    }
+    ch->len = enc_len;
     ch->sent = 0;
     ch->next = NULL;
-    memcpy(ch->data, msg, MSG_SIZE);
-    if (plen > 0) {
-        memcpy(ch->data + MSG_SIZE, payload, plen);
-    }
 
     if (conn->tx_tail != NULL) {
         conn->tx_tail->next = ch;
@@ -590,7 +595,7 @@ static int conn_send(DsArbiter *self, struct peer_conn *conn,
         conn->tx_head = ch;
     }
     conn->tx_tail = ch;
-    conn->tx_queued_bytes += total;
+    conn->tx_queued_bytes += enc_len;
 
     if (conn_flush_tx(self, conn) < 0) {
         arbiter_drop_conn(self, conn, "write error");
@@ -2328,31 +2333,24 @@ static void arbiter_handle_accept(DsArbiter *self) {
 
 static void arbiter_handle_conn_read(DsArbiter *self, struct peer_conn *conn) {
     while (conn->used && conn->fd >= 0) {
-        if (conn->hdr_have < MSG_SIZE) {
-            ssize_t n = recv(conn->fd, conn->hdr_buf + conn->hdr_have,
-                             MSG_SIZE - conn->hdr_have, MSG_DONTWAIT);
+        if (conn->prefix_have < DS_WIRE_PREFIX_SIZE) {
+            ssize_t n = recv(conn->fd, conn->prefix_buf + conn->prefix_have,
+                             DS_WIRE_PREFIX_SIZE - conn->prefix_have, MSG_DONTWAIT);
             if (n > 0) {
-                conn->hdr_have += (size_t)n;
-                if (conn->hdr_have < MSG_SIZE) {
+                conn->prefix_have += (size_t)n;
+                if (conn->prefix_have < DS_WIRE_PREFIX_SIZE) {
                     continue;
                 }
-                memcpy(&conn->rx_hdr, conn->hdr_buf, MSG_SIZE);
-                if (conn->rx_hdr.payload_len > MAX_WIRE_PAYLOAD) {
-                    arbiter_drop_conn(self, conn, "oversized payload");
+                if (ds_wire_parse_prefix(conn->prefix_buf, &conn->rx_body_len) != 0) {
+                    arbiter_drop_conn(self, conn, "invalid wire prefix");
                     return;
                 }
-                if (conn->rx_hdr.payload_len == 0) {
-                    struct qmsg msg = conn->rx_hdr;
-                    conn->hdr_have = 0;
-                    arbiter_dispatch(self, conn, &msg, NULL);
-                    continue;
-                }
-                conn->rx_payload = malloc(conn->rx_hdr.payload_len);
-                if (conn->rx_payload == NULL) {
+                conn->rx_body = malloc(conn->rx_body_len);
+                if (conn->rx_body == NULL) {
                     arbiter_drop_conn(self, conn, "oom");
                     return;
                 }
-                conn->rx_pay_have = 0;
+                conn->rx_body_have = 0;
             } else if (n == 0) {
                 arbiter_drop_conn(self, conn, "disconnected");
                 return;
@@ -2366,17 +2364,27 @@ static void arbiter_handle_conn_read(DsArbiter *self, struct peer_conn *conn) {
             }
         }
 
-        if (conn->hdr_have == MSG_SIZE && conn->rx_payload != NULL) {
-            size_t need = conn->rx_hdr.payload_len - conn->rx_pay_have;
-            ssize_t n = recv(conn->fd, conn->rx_payload + conn->rx_pay_have, need, MSG_DONTWAIT);
+        if (conn->prefix_have == DS_WIRE_PREFIX_SIZE && conn->rx_body != NULL) {
+            size_t need = (size_t)conn->rx_body_len - conn->rx_body_have;
+            ssize_t n = recv(conn->fd, conn->rx_body + conn->rx_body_have, need, MSG_DONTWAIT);
             if (n > 0) {
-                conn->rx_pay_have += (size_t)n;
-                if (conn->rx_pay_have == conn->rx_hdr.payload_len) {
-                    struct qmsg msg = conn->rx_hdr;
-                    uint8_t *payload = conn->rx_payload;
-                    conn->rx_payload = NULL;
-                    conn->rx_pay_have = 0;
-                    conn->hdr_have = 0;
+                conn->rx_body_have += (size_t)n;
+                if (conn->rx_body_have == (size_t)conn->rx_body_len) {
+                    uint8_t *body = conn->rx_body;
+                    uint32_t blen = conn->rx_body_len;
+                    conn->rx_body = NULL;
+                    conn->rx_body_len = 0;
+                    conn->rx_body_have = 0;
+                    conn->prefix_have = 0;
+
+                    struct qmsg msg;
+                    uint8_t *payload = NULL;
+                    int dec_rc = ds_wire_decode_body(body, blen, &msg, &payload);
+                    free(body);
+                    if (dec_rc != 0) {
+                        arbiter_drop_conn(self, conn, "malformed wire frame");
+                        return;
+                    }
                     arbiter_dispatch(self, conn, &msg, payload);
                     free(payload);
                 }

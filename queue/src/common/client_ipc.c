@@ -1,6 +1,7 @@
 #define _DEFAULT_SOURCE
 
 #include "common/client_ipc.h"
+#include "common/wire.h"
 
 #include <errno.h>
 #include <poll.h>
@@ -123,25 +124,30 @@ static void *conn_reader_thread(void *arg) {
             break;
         }
 
-        struct qmsg hdr;
-        if (recv_all_fd(conn->fd, &hdr, MSG_SIZE) < 0) {
+        uint8_t prefix[DS_WIRE_PREFIX_SIZE];
+        if (recv_all_fd(conn->fd, prefix, DS_WIRE_PREFIX_SIZE) < 0) {
             mark_conn_closed(conn);
             break;
         }
-        if (hdr.payload_len > MAX_WIRE_PAYLOAD) {
+        uint32_t body_len = 0;
+        if (ds_wire_parse_prefix(prefix, &body_len) != 0) {
+            mark_conn_closed(conn);
+            break;
+        }
+        uint8_t *body = malloc(body_len);
+        if (body == NULL || recv_all_fd(conn->fd, body, body_len) < 0) {
+            free(body);
             mark_conn_closed(conn);
             break;
         }
 
+        struct qmsg hdr;
         uint8_t *payload = NULL;
-        if (hdr.payload_len > 0) {
-            payload = malloc((size_t)hdr.payload_len + 1);
-            if (payload == NULL || recv_all_fd(conn->fd, payload, hdr.payload_len) < 0) {
-                free(payload);
-                mark_conn_closed(conn);
-                break;
-            }
-            payload[hdr.payload_len] = '\0';
+        int dec_rc = ds_wire_decode_body(body, body_len, &hdr, &payload);
+        free(body);
+        if (dec_rc != 0) {
+            mark_conn_closed(conn);
+            break;
         }
 
         if (hdr.cmd == CMD_REPLY && hdr.req_id != 0) {
@@ -302,6 +308,32 @@ int ds_conn_is_closed(DsClientConn *conn) {
     return c;
 }
 
+static int send_frame_locked(DsClientConn *conn, const struct qmsg *msg, const void *payload) {
+    size_t total = ds_wire_encoded_size(msg);
+    if (total == 0) {
+        return -1;
+    }
+
+    uint8_t stack_buf[1536];
+    uint8_t *heap_buf = NULL;
+    uint8_t *buf = stack_buf;
+    if (total > sizeof(stack_buf)) {
+        heap_buf = malloc(total);
+        if (heap_buf == NULL) {
+            return -1;
+        }
+        buf = heap_buf;
+    }
+
+    size_t enc_len = 0;
+    int rc = -1;
+    if (ds_wire_encode_into(msg, payload, buf, total, &enc_len) == 0) {
+        rc = send_all_fd(conn->fd, buf, enc_len);
+    }
+    free(heap_buf);
+    return rc;
+}
+
 int ds_conn_send(DsClientConn *conn, const struct qmsg *msg, const void *payload) {
     if (conn == NULL || msg == NULL || conn->fd < 0) {
         return -1;
@@ -313,10 +345,7 @@ int ds_conn_send(DsClientConn *conn, const struct qmsg *msg, const void *payload
     pthread_mutex_lock(&conn->send_mtx);
     int rc = -1;
     if (!ds_conn_is_closed(conn)) {
-        rc = send_all_fd(conn->fd, msg, MSG_SIZE);
-        if (rc == 0 && msg->payload_len > 0) {
-            rc = send_all_fd(conn->fd, payload, msg->payload_len);
-        }
+        rc = send_frame_locked(conn, msg, payload);
         if (rc < 0) {
             mark_conn_closed(conn);
         }
@@ -361,10 +390,7 @@ int ds_conn_request(DsClientConn *conn, struct qmsg *req, const void *send_paylo
     pthread_mutex_unlock(&conn->state_mtx);
 
     pthread_mutex_lock(&conn->send_mtx);
-    int s_rc = send_all_fd(conn->fd, req, MSG_SIZE);
-    if (s_rc == 0 && req->payload_len > 0) {
-        s_rc = send_all_fd(conn->fd, send_payload, req->payload_len);
-    }
+    int s_rc = send_frame_locked(conn, req, send_payload);
     pthread_mutex_unlock(&conn->send_mtx);
 
     if (s_rc < 0) {

@@ -4,6 +4,7 @@
 #include "common/crypto.h"
 #include "common/log_util.h"
 #include "common/protocol.h"
+#include "common/wire.h"
 #include "server/db.h"
 
 #include <stdio.h>
@@ -457,10 +458,90 @@ static void test_database_oop(void) {
     ds_log_set_color(old_color);
 }
 
+static void test_wire_framing(void) {
+    /* Compact heartbeat: 8-byte prefix + 64-byte fixed body = 72 bytes */
+    struct qmsg hb;
+    memset(&hb, 0, sizeof(hb));
+    hb.cmd = CMD_HEARTBEAT;
+    hb.sender_id = 42;
+    hb.session_token = 0x1122334455667788ULL;
+    size_t hb_sz = ds_wire_encoded_size(&hb);
+    ASSERT_EQ_INT(hb_sz, 72);
+
+    uint8_t small[128];
+    size_t enc_len = 0;
+    ASSERT_EQ_INT(ds_wire_encode_into(&hb, NULL, small, sizeof(small), &enc_len), 0);
+    ASSERT_EQ_INT(enc_len, 72);
+    ASSERT_TRUE(memcmp(small, "DSW1", 4) == 0);
+
+    uint32_t body_len = 0;
+    ASSERT_EQ_INT(ds_wire_parse_prefix(small, &body_len), 0);
+    ASSERT_EQ_INT(body_len, 64);
+
+    struct qmsg dec_hb;
+    uint8_t *dec_pay = (uint8_t *)(uintptr_t)0x1;
+    ASSERT_EQ_INT(ds_wire_decode_body(small + DS_WIRE_PREFIX_SIZE, body_len, &dec_hb, &dec_pay), 0);
+    ASSERT_TRUE(dec_pay == NULL);
+    ASSERT_EQ_INT(dec_hb.cmd, CMD_HEARTBEAT);
+    ASSERT_EQ_INT(dec_hb.sender_id, 42);
+    ASSERT_TRUE(dec_hb.session_token == 0x1122334455667788ULL);
+
+    /* Negative IDs, UTF-8 strings, and binary payload containing NUL bytes */
+    struct qmsg msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.cmd = CMD_CHAT;
+    msg.req_id = 9999999999ULL;
+    msg.sender_id = 7;
+    msg.session_token = 0xCAFEBABEDEADBEEFULL;
+    msg.target_id = -1;
+    msg.msg_id = -123456789L;
+    msg.timestamp = 1764600000L;
+    snprintf(msg.name, sizeof(msg.name), "bob");
+    snprintf(msg.sender_name, sizeof(msg.sender_name), "alice");
+    snprintf(msg.text, sizeof(msg.text), "\xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82!");
+    uint8_t raw_pay[6] = {0x00, 0x01, 'D', 'S', 0xFF, 0x00};
+    msg.payload_len = sizeof(raw_pay);
+
+    size_t tot = ds_wire_encoded_size(&msg);
+    uint8_t *frame = malloc(tot);
+    ASSERT_TRUE(frame != NULL);
+    ASSERT_EQ_INT(ds_wire_encode_into(&msg, raw_pay, frame, tot, &enc_len), 0);
+    ASSERT_EQ_INT(enc_len, tot);
+
+    ASSERT_EQ_INT(ds_wire_parse_prefix(frame, &body_len), 0);
+    struct qmsg out;
+    uint8_t *out_pay = NULL;
+    ASSERT_EQ_INT(ds_wire_decode_body(frame + DS_WIRE_PREFIX_SIZE, body_len, &out, &out_pay), 0);
+    ASSERT_EQ_INT(out.cmd, CMD_CHAT);
+    ASSERT_TRUE(out.req_id == 9999999999ULL);
+    ASSERT_EQ_INT(out.target_id, -1);
+    ASSERT_EQ_INT(out.msg_id, -123456789L);
+    ASSERT_EQ_INT(out.timestamp, 1764600000L);
+    ASSERT_STREQ(out.name, "bob");
+    ASSERT_STREQ(out.sender_name, "alice");
+    ASSERT_STREQ(out.text, "\xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82!");
+    ASSERT_EQ_INT(out.payload_len, 6);
+    ASSERT_TRUE(out_pay != NULL && memcmp(out_pay, raw_pay, 6) == 0 && out_pay[6] == '\0');
+    free(out_pay);
+
+    /* Reject corrupt magic, wrong version, truncated body */
+    uint8_t bad_prefix[DS_WIRE_PREFIX_SIZE];
+    memcpy(bad_prefix, frame, DS_WIRE_PREFIX_SIZE);
+    bad_prefix[0] = 'X';
+    ASSERT_EQ_INT(ds_wire_parse_prefix(bad_prefix, &body_len), -1);
+
+    frame[DS_WIRE_PREFIX_SIZE + 1] = 2; /* version = 2 */
+    ASSERT_EQ_INT(ds_wire_decode_body(frame + DS_WIRE_PREFIX_SIZE, body_len, &out, NULL), -1);
+    frame[DS_WIRE_PREFIX_SIZE + 1] = DS_WIRE_VERSION;
+    ASSERT_EQ_INT(ds_wire_decode_body(frame + DS_WIRE_PREFIX_SIZE, body_len - 1, &out, NULL), -1);
+    free(frame);
+}
+
 int main(void) {
     test_protocol_helpers();
     test_config_and_crypto();
     test_database_oop();
+    test_wire_framing();
 
     printf("DeepSpeak unit tests: %d assertions, %d failed.\n", g_tests_run, g_tests_failed);
     return (g_tests_failed == 0) ? 0 : 1;

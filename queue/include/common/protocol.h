@@ -67,8 +67,7 @@ enum msg_cmd {
 };
 
 /*
- * Framed packet header transferred over AF_UNIX SOCK_STREAM.
- * When payload_len > 0, exactly payload_len raw bytes follow immediately.
+ * In-memory message envelope serialized on the stream via common/wire.h (DSW1).
  * req_id > 0 correlates synchronous RPC requests to CMD_REPLY responses;
  * req_id == 0 denotes one-way notifications and server-initiated events.
  */
@@ -85,8 +84,6 @@ struct qmsg {
     char sender_name[MAX_NAME];
     char text[MAX_TEXT];
 };
-
-#define MSG_SIZE (sizeof(struct qmsg))
 
 static inline void copy_utf8_safe(char *dst, size_t dst_size, const char *src) {
     if (dst == NULL || dst_size == 0) {

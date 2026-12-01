@@ -14,7 +14,8 @@ COMMON_SRCS = \
 	src/common/config.c \
 	src/common/crypto.c \
 	src/common/client_ipc.c \
-	src/common/log_util.c
+	src/common/log_util.c \
+	src/common/wire.c
 
 SERVER_SRCS = \
 	src/server/db.c \
@@ -37,6 +38,7 @@ TEST_SRCS = \
 	src/common/config.c \
 	src/common/crypto.c \
 	src/common/log_util.c \
+	src/common/wire.c \
 	src/server/db.c \
 	tests/test_core.c
 
