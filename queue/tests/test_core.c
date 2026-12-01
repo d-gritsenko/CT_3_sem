@@ -2,6 +2,7 @@
 
 #include "common/config.h"
 #include "common/crypto.h"
+#include "common/log_util.h"
 #include "common/protocol.h"
 #include "server/db.h"
 
@@ -70,6 +71,9 @@ static void test_protocol_helpers(void) {
     ASSERT_EQ_INT(is_valid_ident("bad#user", MAX_NAME), 0);
     ASSERT_EQ_INT(is_valid_ident("bad,user", MAX_NAME), 0);
     ASSERT_EQ_INT(is_valid_ident("bad user", MAX_NAME), 0);
+    ASSERT_EQ_INT(is_valid_ident("bad/user", MAX_NAME), 0);
+    ASSERT_EQ_INT(is_valid_ident("bad\\user", MAX_NAME), 0);
+    ASSERT_EQ_INT(is_valid_ident("evil\033room", MAX_NAME), 0);
 
     ASSERT_EQ_INT(is_debug_username("user1"), 1);
     ASSERT_EQ_INT(is_debug_username("User42"), 1);
@@ -432,6 +436,25 @@ static void test_database_oop(void) {
     free(dyn_rms);
 
     ds_db_close(db);
+
+    /* Safe user filename & path builder checks */
+    ASSERT_EQ_INT(ds_is_safe_user_filename("alice_1"), 1);
+    ASSERT_EQ_INT(ds_is_safe_user_filename("../evil"), 0);
+    ASSERT_EQ_INT(ds_is_safe_user_filename("a/b"), 0);
+    ASSERT_EQ_INT(ds_is_safe_user_filename(""), 0);
+    char pbuf[256], tbuf[256], tiny[8];
+    ASSERT_EQ_INT(ds_build_user_data_paths("alice_1", "conf", 0, pbuf, sizeof(pbuf), tbuf, sizeof(tbuf)), 0);
+    ASSERT_TRUE(strstr(pbuf, ".deepspeak/alice_1.conf") != NULL);
+    ASSERT_TRUE(strstr(tbuf, ".deepspeak/alice_1.conf.tmp") != NULL);
+    ASSERT_EQ_INT(ds_build_user_data_paths("alice_1", "conf", 0, tiny, sizeof(tiny), NULL, 0), -1);
+
+    /* Log color toggle */
+    int old_color = ds_log_get_color();
+    ds_log_set_color(0);
+    ASSERT_EQ_INT(ds_log_get_color(), 0);
+    ds_log_set_color(1);
+    ASSERT_EQ_INT(ds_log_get_color(), 1);
+    ds_log_set_color(old_color);
 }
 
 int main(void) {

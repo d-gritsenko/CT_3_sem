@@ -87,6 +87,7 @@ struct dialog_entry {
     int has_peer_pk;
     unsigned char peer_pk[E2E_PK_BYTES];
     int pk_mismatch;
+    int history_mark_sent;
 };
 
 struct room_list_item {
@@ -96,7 +97,6 @@ struct room_list_item {
 };
 
 struct ui_theme {
-    const char *name;
     const char *win_bg;
     const char *fg;
     const char *entry_bg;

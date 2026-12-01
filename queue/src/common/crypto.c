@@ -1,6 +1,7 @@
 #define _DEFAULT_SOURCE
 
 #include "common/crypto.h"
+#include "common/config.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -44,21 +45,6 @@ static int write_exact(int fd, const unsigned char *buf, size_t len) {
     return 0;
 }
 
-static int is_safe_key_user(const char *username) {
-
-    if (username == NULL || username[0] == '\0') {
-
-        return 0;
-    }
-    for (size_t i = 0; username[i] != '\0'; i++) {
-        unsigned char c = (unsigned char)username[i];
-        if (c == '/' || c == '\\' || c == '.' || c <= 32 || c == 127) {
-            return 0;
-        }
-    }
-    return 1;
-}
-
 int e2e_init(void) {
     return (sodium_init() >= 0) ? 0 : -1;
 }
@@ -67,30 +53,20 @@ int e2e_load_or_create_keypair(const char *username,
                                unsigned char pk[E2E_PK_BYTES],
                                unsigned char sk[E2E_SK_BYTES],
                                int *was_created) {
-    if (!is_safe_key_user(username) || pk == NULL || sk == NULL) {
+    if (pk == NULL || sk == NULL) {
         return -1;
     }
     if (was_created != NULL) {
         *was_created = 0;
     }
 
-    const char *home = getenv("HOME");
-    char dir_path[512];
-    if (home != NULL && home[0] != '\0') {
-        snprintf(dir_path, sizeof(dir_path), "%s/.deepspeak", home);
-    } else {
-        snprintf(dir_path, sizeof(dir_path), ".deepspeak");
-    }
-
-    if (mkdir(dir_path, 0700) < 0 && errno != EEXIST) {
+    char key_path[1152];
+    char tmp_path[1168];
+    if (ds_build_user_data_paths(username, "key", 1,
+                                 key_path, sizeof(key_path),
+                                 tmp_path, sizeof(tmp_path)) != 0) {
         return -1;
     }
-    chmod(dir_path, 0700);
-
-    char key_path[600];
-    char tmp_path[620];
-    snprintf(key_path, sizeof(key_path), "%s/%s.key", dir_path, username);
-    snprintf(tmp_path, sizeof(tmp_path), "%s/%s.key.tmp", dir_path, username);
 
     int fd = open(key_path, O_RDONLY);
     if (fd >= 0) {
@@ -404,38 +380,13 @@ void e2e_fingerprint(const unsigned char pk_a[E2E_PK_BYTES],
 }
 
 
-static int build_tofu_paths(const char *my_user,
-                            char *dir_out, size_t dir_sz,
-                            char *path_out, size_t path_sz,
-                            char *tmp_out, size_t tmp_sz) {
-    if (!is_safe_key_user(my_user)) {
-        return -1;
-    }
-    const char *home = getenv("HOME");
-    if (home != NULL && home[0] != '\0') {
-        snprintf(dir_out, dir_sz, "%s/.deepspeak", home);
-    } else {
-        snprintf(dir_out, dir_sz, ".deepspeak");
-    }
-    snprintf(path_out, path_sz, "%s/%s.known_keys", dir_out, my_user);
-    if (tmp_out != NULL && tmp_sz > 0) {
-        snprintf(tmp_out, tmp_sz, "%s/%s.known_keys.tmp", dir_out, my_user);
-    }
-    return 0;
-}
-
 static int e2e_tofu_save_key(const char *my_user, const char *peer, const char *hex) {
-    char dir_path[512];
-    char path[600];
-    char tmp_path[620];
-    if (build_tofu_paths(my_user, dir_path, sizeof(dir_path),
-                         path, sizeof(path), tmp_path, sizeof(tmp_path)) != 0) {
+    char path[1152];
+    char tmp_path[1168];
+    if (ds_build_user_data_paths(my_user, "known_keys", 1,
+                                 path, sizeof(path), tmp_path, sizeof(tmp_path)) != 0) {
         return -1;
     }
-    if (mkdir(dir_path, 0700) < 0 && errno != EEXIST) {
-        return -1;
-    }
-    chmod(dir_path, 0700);
 
     int wfd = open(tmp_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
     if (wfd < 0) {
@@ -484,18 +435,16 @@ static int e2e_tofu_save_key(const char *my_user, const char *peer, const char *
 int e2e_tofu_verify(const char *my_user,
                     const char *peer,
                     const unsigned char peer_pk[E2E_PK_BYTES]) {
-    if (!is_safe_key_user(my_user) || !is_safe_key_user(peer) || peer_pk == NULL) {
+    if (!ds_is_safe_user_filename(peer) || peer_pk == NULL) {
+        return -1;
+    }
+    char path[1152];
+    if (ds_build_user_data_paths(my_user, "known_keys", 0,
+                                 path, sizeof(path), NULL, 0) != 0) {
         return -1;
     }
     char hex[E2E_PK_HEX_SIZE];
     e2e_pk_to_hex(peer_pk, hex);
-
-    char dir_path[512];
-    char path[600];
-    if (build_tofu_paths(my_user, dir_path, sizeof(dir_path),
-                         path, sizeof(path), NULL, 0) != 0) {
-        return -1;
-    }
 
     FILE *fp = fopen(path, "r");
     if (fp != NULL) {
@@ -525,7 +474,7 @@ int e2e_tofu_verify(const char *my_user,
 int e2e_tofu_trust(const char *my_user,
                    const char *peer,
                    const unsigned char peer_pk[E2E_PK_BYTES]) {
-    if (!is_safe_key_user(my_user) || !is_safe_key_user(peer) || peer_pk == NULL) {
+    if (!ds_is_safe_user_filename(my_user) || !ds_is_safe_user_filename(peer) || peer_pk == NULL) {
         return -1;
     }
     char hex[E2E_PK_HEX_SIZE];

@@ -215,15 +215,32 @@ DsDatabase *ds_db_open(const char *path, int seed_demo) {
         return NULL;
     }
 
-    sqlite3_exec(db->conn, "ALTER TABLE messages ADD COLUMN is_read INTEGER NOT NULL DEFAULT 0;", NULL, NULL, NULL);
-    sqlite3_exec(db->conn, "ALTER TABLE messages ADD COLUMN is_edited INTEGER NOT NULL DEFAULT 0;", NULL, NULL, NULL);
-    sqlite3_exec(db->conn, "ALTER TABLE room_messages ADD COLUMN is_edited INTEGER NOT NULL DEFAULT 0;", NULL, NULL, NULL);
-    sqlite3_exec(db->conn, "ALTER TABLE users ADD COLUMN pubkey TEXT NOT NULL DEFAULT '';", NULL, NULL, NULL);
-    sqlite3_exec(db->conn, "ALTER TABLE users ADD COLUMN win_x_rel REAL NOT NULL DEFAULT -1.0;", NULL, NULL, NULL);
-    sqlite3_exec(db->conn, "ALTER TABLE users ADD COLUMN win_y_rel REAL NOT NULL DEFAULT -1.0;", NULL, NULL, NULL);
-    sqlite3_exec(db->conn, "ALTER TABLE users ADD COLUMN win_w_rel REAL NOT NULL DEFAULT -1.0;", NULL, NULL, NULL);
-    sqlite3_exec(db->conn, "ALTER TABLE users ADD COLUMN win_h_rel REAL NOT NULL DEFAULT -1.0;", NULL, NULL, NULL);
-    sqlite3_exec(db->conn, "ALTER TABLE users ADD COLUMN win_font_size INTEGER NOT NULL DEFAULT 0;", NULL, NULL, NULL);
+    int schema_ver = 0;
+    sqlite3_stmt *vstmt = NULL;
+    if (sqlite3_prepare_v2(db->conn, "PRAGMA user_version;", -1, &vstmt, NULL) == SQLITE_OK) {
+        if (sqlite3_step(vstmt) == SQLITE_ROW) {
+            schema_ver = sqlite3_column_int(vstmt, 0);
+        }
+        sqlite3_finalize(vstmt);
+    }
+
+    if (schema_ver < 1) {
+        static const char * const legacy_alters[] = {
+            "ALTER TABLE messages ADD COLUMN is_read INTEGER NOT NULL DEFAULT 0;",
+            "ALTER TABLE messages ADD COLUMN is_edited INTEGER NOT NULL DEFAULT 0;",
+            "ALTER TABLE room_messages ADD COLUMN is_edited INTEGER NOT NULL DEFAULT 0;",
+            "ALTER TABLE users ADD COLUMN pubkey TEXT NOT NULL DEFAULT '';",
+            "ALTER TABLE users ADD COLUMN win_x_rel REAL NOT NULL DEFAULT -1.0;",
+            "ALTER TABLE users ADD COLUMN win_y_rel REAL NOT NULL DEFAULT -1.0;",
+            "ALTER TABLE users ADD COLUMN win_w_rel REAL NOT NULL DEFAULT -1.0;",
+            "ALTER TABLE users ADD COLUMN win_h_rel REAL NOT NULL DEFAULT -1.0;",
+            "ALTER TABLE users ADD COLUMN win_font_size INTEGER NOT NULL DEFAULT 0;"
+        };
+        for (size_t i = 0; i < sizeof(legacy_alters) / sizeof(legacy_alters[0]); i++) {
+            sqlite3_exec(db->conn, legacy_alters[i], NULL, NULL, NULL);
+        }
+        sqlite3_exec(db->conn, "PRAGMA user_version = 1;", NULL, NULL, NULL);
+    }
 
     if (seed_demo) {
         seed_default_users_if_empty(db);
@@ -329,7 +346,7 @@ int ds_db_verify_user(DsDatabase *db, const char *username, const char *password
     int rc = sqlite3_step(stmt);
     if (rc != SQLITE_ROW) {
         sqlite3_finalize(stmt);
-        snprintf(err_buf, err_size, "user not found");
+        snprintf(err_buf, err_size, "invalid username or password");
         return -1;
     }
 
@@ -353,7 +370,7 @@ int ds_db_verify_user(DsDatabase *db, const char *username, const char *password
     sqlite3_finalize(stmt);
 
     if (!ok) {
-        snprintf(err_buf, err_size, "wrong password");
+        snprintf(err_buf, err_size, "invalid username or password");
         return -1;
     }
 

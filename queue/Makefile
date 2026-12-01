@@ -36,6 +36,7 @@ GUI_ALL_SRCS = $(COMMON_SRCS) $(GUI_SRCS)
 TEST_SRCS = \
 	src/common/config.c \
 	src/common/crypto.c \
+	src/common/log_util.c \
 	src/server/db.c \
 	tests/test_core.c
 

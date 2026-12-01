@@ -1151,10 +1151,10 @@ static void handle_login(DsArbiter *self, struct peer_conn *conn, struct qmsg *m
         send_auth_reply(self, conn, msg->req_id, -1, 0, 0, 0, "invalid username");
     } else if (strcasecmp(msg->name, "arbiter") == 0) {
         send_auth_reply(self, conn, msg->req_id, -1, 0, 0, 0, "reserved name");
-    } else if (match_idx >= 0 && self->clients[match_idx].active) {
-        send_auth_reply(self, conn, msg->req_id, -1, 0, 0, 0, "already online");
     } else if (auth_is_locked(self, msg->name, lock_err, sizeof(lock_err))) {
         send_auth_reply(self, conn, msg->req_id, -1, 0, 0, 0, lock_err);
+    } else if (match_idx >= 0 && self->clients[match_idx].active) {
+        send_auth_reply(self, conn, msg->req_id, -1, 0, 0, 0, "already online");
     } else if (is_debug_username(msg->name)) {
         if (!self->cfg->allow_debug_users) {
             send_auth_reply(self, conn, msg->req_id, -1, 0, 0, 0, "debug accounts disabled");
@@ -1267,7 +1267,7 @@ static void handle_chat(DsArbiter *self, struct peer_conn *conn, struct qmsg *ms
         }
     } else {
         if (self->clients[cidx].is_debug || is_debug_username(msg->name)) {
-            store_pending(self, msg->msg_id, self->clients[cidx].name, msg->name, msg->text);
+            store_pending(self, eff_id, self->clients[cidx].name, msg->name, msg->text);
             save_backlog(self);
         }
         send_reply_id(self, conn, msg->req_id, 0, eff_id, "offline");
@@ -1733,7 +1733,7 @@ static void handle_file_send(DsArbiter *self, struct peer_conn *conn,
             send_reply_id(self, conn, msg->req_id, self->clients[tidx].id, eff_id, marker);
         } else {
             if (self->clients[cidx].is_debug || is_debug_username(target)) {
-                store_pending(self, msg->msg_id, self->clients[cidx].name, target, marker);
+                store_pending(self, eff_id, self->clients[cidx].name, target, marker);
                 save_backlog(self);
             }
             send_reply_id(self, conn, msg->req_id, 0, eff_id, marker);
@@ -1787,7 +1787,7 @@ static void handle_file_get(DsArbiter *self, struct peer_conn *conn, struct qmsg
     uint8_t *file_buf = NULL;
     long fsize = 0;
     char err[64] = "";
-    if (ds_read_file_bytes(disk_path, &file_buf, &fsize, err, sizeof(err)) != 0) {
+    if (ds_read_file_bytes_limited(disk_path, MAX_WIRE_PAYLOAD, &file_buf, &fsize, err, sizeof(err)) != 0) {
         send_reply(self, conn, msg->req_id, -1, err);
         return;
     }
@@ -1809,9 +1809,7 @@ static void handle_room_cmd(DsArbiter *self, struct peer_conn *conn, struct qmsg
         int cidx = find_authed_client(self, conn, msg->sender_id, msg->session_token, msg->cmd);
         if (cidx < 0) {
             send_reply(self, conn, msg->req_id, -1, "not logged in");
-        } else if (msg->name[0] == '\0' || strchr(msg->name, '#') != NULL ||
-                   strchr(msg->name, ',') != NULL || strchr(msg->name, ' ') != NULL ||
-                   strlen(msg->name) >= MAX_NAME - 1) {
+        } else if (!is_valid_ident(msg->name, MAX_NAME - 1)) {
             send_reply(self, conn, msg->req_id, -1, "invalid room name");
         } else {
             self->clients[cidx].last_seen = time(NULL);

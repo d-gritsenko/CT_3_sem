@@ -466,8 +466,9 @@ static void build_ui(DsGuiApp *app) {
     gtk_box_pack_start(GTK_BOX(pop_box), theme_lbl, FALSE, FALSE, 0);
 
     app->w.theme_combo = gtk_combo_box_text_new();
-    for (int i = 0; i < g_theme_count; i++) {
-        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app->w.theme_combo), g_themes[i].name);
+    int nthemes = (g_theme_count < ds_theme_name_count) ? g_theme_count : ds_theme_name_count;
+    for (int i = 0; i < nthemes; i++) {
+        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app->w.theme_combo), ds_theme_names[i]);
     }
     gtk_combo_box_set_active(GTK_COMBO_BOX(app->w.theme_combo), app->theme_idx);
     g_signal_connect(app->w.theme_combo, "changed", G_CALLBACK(on_theme_changed), app);

@@ -7,7 +7,6 @@
 
 const struct ui_theme g_themes[] = {
     {
-        "Catppuccin Mocha",
         "#1e1e2e", "#cdd6f4", "#313244", "#45475a",
         "#89b4fa", "#b4befe", "#11111b", "#313244",
         "#7f849c", "#181825", "#313244", "#45475a", "#ffffff",
@@ -16,7 +15,6 @@ const struct ui_theme g_themes[] = {
         "#a6e3a1", "#f9e2af"
     },
     {
-        "Nord Dark",
         "#2e3440", "#eceff4", "#3b4252", "#4c566a",
         "#88c0d0", "#8fbcbb", "#2e3440", "#3b4252",
         "#7b88a1", "#242933", "#3b4252", "#4c566a", "#ffffff",
@@ -25,7 +23,6 @@ const struct ui_theme g_themes[] = {
         "#a3be8c", "#ebcb8b"
     },
     {
-        "Gruvbox Dark",
         "#282828", "#ebdbb2", "#3c3836", "#504945",
         "#fabd2f", "#fe8019", "#1d2021", "#3c3836",
         "#928374", "#1d2021", "#3c3836", "#504945", "#fbf1c7",
@@ -34,7 +31,6 @@ const struct ui_theme g_themes[] = {
         "#b8bb26", "#fabd2f"
     },
     {
-        "Tokyo Night",
         "#1a1b26", "#c0caf5", "#24283b", "#414868",
         "#7aa2f7", "#bb9af7", "#15161e", "#24283b",
         "#787c99", "#16161e", "#24283b", "#414868", "#ffffff",
@@ -43,7 +39,6 @@ const struct ui_theme g_themes[] = {
         "#9ece6a", "#e0af68"
     },
     {
-        "Cyber Dark",
         "#222426", "#f8f8f2", "#2e3236", "#494d52",
         "#a6e22e", "#66d9ef", "#1b1d1e", "#2e3236",
         "#75715e", "#1a1c1d", "#2e3236", "#494d52", "#ffffff",

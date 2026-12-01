@@ -265,11 +265,18 @@ gboolean ui_handle_event(gpointer user_data) {
 
                 if (ev->is_unread) {
                     if (app->active_is_room == ev->is_room && strcmp(app->active_peer, d->peer) == 0) {
-                        send_read_ack(app, ev->msg_id, ev->sender);
-                        send_mark_read(app, d->peer, ev->is_room);
+                        if (!ev->is_room) {
+                            send_read_ack(app, ev->msg_id, ev->sender);
+                        }
+                        if (!d->history_mark_sent) {
+                            d->history_mark_sent = 1;
+                            send_mark_read(app, d->peer, ev->is_room);
+                        }
                     } else {
                         d->unread++;
-                        queue_dialog_ack(app, d, ev->msg_id, ev->sender);
+                        if (!ev->is_room) {
+                            queue_dialog_ack(app, d, ev->msg_id, ev->sender);
+                        }
                     }
                 }
             }
@@ -297,11 +304,9 @@ gboolean ui_handle_event(gpointer user_data) {
                 }
 
                 if (app->active_is_room && strcmp(app->active_peer, d->peer) == 0) {
-                    send_read_ack(app, ev->msg_id, ev->sender);
                     send_mark_read(app, d->peer, 1);
                 } else {
                     d->unread++;
-                    queue_dialog_ack(app, d, ev->msg_id, ev->sender);
                     ui_rebuild_rooms_list(app);
                     ui_update_tab_labels(app);
                 }

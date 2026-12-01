@@ -47,6 +47,12 @@ int client_config_save(const char *username, const struct client_config *cfg);
 int client_config_pack_geom(const struct client_config *cfg, char *buf, size_t sz);
 int client_config_unpack_geom(const char *buf, struct client_config *cfg);
 
+int ds_is_safe_user_filename(const char *username);
+int ds_build_user_data_paths(const char *username, const char *ext,
+                             int ensure_dir,
+                             char *path_out, size_t path_sz,
+                             char *tmp_out, size_t tmp_sz);
+
 extern const char * const ds_theme_names[];
 extern const int ds_theme_name_count;
 int ds_theme_find_by_name(const char *name_or_idx);

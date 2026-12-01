@@ -139,7 +139,7 @@ static int parse_rel_coord(const char *s, double *out) {
     return 0;
 }
 
-static int is_safe_cfg_user(const char *username) {
+int ds_is_safe_user_filename(const char *username) {
     if (username == NULL || username[0] == '\0') {
         return 0;
     }
@@ -150,6 +150,41 @@ static int is_safe_cfg_user(const char *username) {
         }
     }
     return 1;
+}
+
+int ds_build_user_data_paths(const char *username, const char *ext,
+                             int ensure_dir,
+                             char *path_out, size_t path_sz,
+                             char *tmp_out, size_t tmp_sz) {
+    if (!ds_is_safe_user_filename(username) || ext == NULL || ext[0] == '\0' ||
+        path_out == NULL || path_sz == 0) {
+        return -1;
+    }
+    char dir_path[1024];
+    const char *home = getenv("HOME");
+    int dn = (home != NULL && home[0] != '\0')
+                 ? snprintf(dir_path, sizeof(dir_path), "%s/.deepspeak", home)
+                 : snprintf(dir_path, sizeof(dir_path), ".deepspeak");
+    if (dn < 0 || (size_t)dn >= sizeof(dir_path)) {
+        return -1;
+    }
+    if (ensure_dir) {
+        if (mkdir(dir_path, 0700) < 0 && errno != EEXIST) {
+            return -1;
+        }
+        chmod(dir_path, 0700);
+    }
+    int pn = snprintf(path_out, path_sz, "%s/%s.%s", dir_path, username, ext);
+    if (pn < 0 || (size_t)pn >= path_sz) {
+        return -1;
+    }
+    if (tmp_out != NULL && tmp_sz > 0) {
+        int tn = snprintf(tmp_out, tmp_sz, "%s/%s.%s.tmp", dir_path, username, ext);
+        if (tn < 0 || (size_t)tn >= tmp_sz) {
+            return -1;
+        }
+    }
+    return 0;
 }
 
 void server_config_defaults(struct server_config *cfg) {
@@ -273,35 +308,14 @@ void client_config_defaults(struct client_config *cfg) {
     cfg->manual_font_size = 0;
 }
 
-static int build_client_cfg_paths(const char *username, char *dir_out, size_t dir_sz,
-                                  char *path_out, size_t path_sz,
-                                  char *tmp_out, size_t tmp_sz) {
-    if (!is_safe_cfg_user(username)) {
-        return -1;
-    }
-    const char *home = getenv("HOME");
-    if (home != NULL && home[0] != '\0') {
-        snprintf(dir_out, dir_sz, "%s/.deepspeak", home);
-    } else {
-        snprintf(dir_out, dir_sz, ".deepspeak");
-    }
-    snprintf(path_out, path_sz, "%s/%s.conf", dir_out, username);
-    if (tmp_out != NULL && tmp_sz > 0) {
-        snprintf(tmp_out, tmp_sz, "%s/%s.conf.tmp", dir_out, username);
-    }
-    return 0;
-}
-
 int client_config_load(const char *username, struct client_config *cfg) {
     if (cfg == NULL) {
         return -1;
     }
     client_config_defaults(cfg);
 
-    char dir_path[512];
-    char cfg_path[600];
-    if (build_client_cfg_paths(username, dir_path, sizeof(dir_path),
-                               cfg_path, sizeof(cfg_path), NULL, 0) != 0) {
+    char cfg_path[1152];
+    if (ds_build_user_data_paths(username, "conf", 0, cfg_path, sizeof(cfg_path), NULL, 0) != 0) {
         return -1;
     }
 
@@ -365,19 +379,13 @@ int client_config_save(const char *username, const struct client_config *cfg) {
         return -1;
     }
 
-    char dir_path[512];
-    char cfg_path[600];
-    char tmp_path[620];
-    if (build_client_cfg_paths(username, dir_path, sizeof(dir_path),
-                               cfg_path, sizeof(cfg_path),
-                               tmp_path, sizeof(tmp_path)) != 0) {
+    char cfg_path[1152];
+    char tmp_path[1168];
+    if (ds_build_user_data_paths(username, "conf", 1,
+                                 cfg_path, sizeof(cfg_path),
+                                 tmp_path, sizeof(tmp_path)) != 0) {
         return -1;
     }
-
-    if (mkdir(dir_path, 0700) < 0 && errno != EEXIST) {
-        return -1;
-    }
-    chmod(dir_path, 0700);
 
     int fd = open(tmp_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
     if (fd < 0) {

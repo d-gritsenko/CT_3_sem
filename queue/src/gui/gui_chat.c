@@ -1265,7 +1265,10 @@ void ui_switch_dialog(DsGuiApp *app, const char *peer, int is_room, int set_targ
     snprintf(app->active_peer, sizeof(app->active_peer), "%.*s", MAX_NAME - 1, d->peer);
     app->active_is_room = is_room;
     d->unread = 0;
-    flush_dialog_acks(app, d);
+    d->history_mark_sent = 0;
+    if (!is_room) {
+        flush_dialog_acks(app, d);
+    }
     send_mark_read(app, d->peer, is_room);
 
     if (!is_room && !d->has_peer_pk) {

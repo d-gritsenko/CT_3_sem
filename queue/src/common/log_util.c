@@ -4,26 +4,46 @@
 #include "common/protocol.h"
 
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 
-static int g_use_color = 1;
+static atomic_int g_use_color = 1;
 
 void ds_log_set_color(int enabled) {
-    g_use_color = enabled ? 1 : 0;
+    atomic_store_explicit(&g_use_color, enabled ? 1 : 0, memory_order_relaxed);
 }
 
 int ds_log_get_color(void) {
-    return g_use_color;
+    return atomic_load_explicit(&g_use_color, memory_order_relaxed);
 }
 
 static void print_colored_v(FILE *fp, const char *fmt, va_list ap) {
-    if (g_use_color) {
+    if (atomic_load_explicit(&g_use_color, memory_order_relaxed)) {
         vfprintf(fp, fmt, ap);
         return;
     }
-    char buf[MAX_TEXT + 512];
-    vsnprintf(buf, sizeof(buf), fmt, ap);
-    for (const char *p = buf; *p != '\0'; ) {
+    char stack_buf[MAX_TEXT + 512];
+    va_list ap_copy;
+    va_copy(ap_copy, ap);
+    int needed = vsnprintf(stack_buf, sizeof(stack_buf), fmt, ap);
+    if (needed < 0) {
+        va_end(ap_copy);
+        return;
+    }
+
+    const char *src = stack_buf;
+    char *heap_buf = NULL;
+    if ((size_t)needed >= sizeof(stack_buf)) {
+        heap_buf = malloc((size_t)needed + 1);
+        if (heap_buf != NULL) {
+            vsnprintf(heap_buf, (size_t)needed + 1, fmt, ap_copy);
+            src = heap_buf;
+        }
+    }
+    va_end(ap_copy);
+
+    for (const char *p = src; *p != '\0'; ) {
         if (*p == '\033' && p[1] == '[') {
             p += 2;
             while (*p != '\0' && !(*p >= '@' && *p <= '~')) {
@@ -36,6 +56,7 @@ static void print_colored_v(FILE *fp, const char *fmt, va_list ap) {
             fputc(*p++, fp);
         }
     }
+    free(heap_buf);
 }
 
 void ds_printf(const char *fmt, ...) {

@@ -493,6 +493,9 @@ static void cli_send_mark_read_pkt(DsCliClient *self, long my_id, uint64_t my_to
 static void *recv_worker(void *arg) {
     DsCliClient *self = (DsCliClient *)arg;
     struct qmsg msg;
+    char last_mark_peer[MAX_NAME] = "";
+    int last_mark_is_room = -1;
+    time_t last_mark_ts = 0;
 
     while (*self->running) {
         int rrc = ds_conn_recv_event(self->conn, &msg, NULL, 100);
@@ -589,12 +592,15 @@ static void *recv_worker(void *arg) {
             print_prompt_unlocked(cur_name);
             pthread_mutex_unlock(&self->io_mtx);
 
-            if (!is_out && is_unread && !is_dbg) {
-                if (!is_room) {
-                    client_ipc_send_ack(self->conn, my_id, my_tok, msg.msg_id, msg.sender_name, cur_name);
-                    cli_send_mark_read_pkt(self, my_id, my_tok, msg.name, 0);
-                } else {
-                    cli_send_mark_read_pkt(self, my_id, my_tok, msg.name, 1);
+            if (!is_out && is_unread && !is_dbg && msg.name[0] != '\0') {
+                time_t now_ts = time(NULL);
+                if (is_room != last_mark_is_room ||
+                    strcmp(last_mark_peer, msg.name) != 0 ||
+                    (now_ts - last_mark_ts) > 2) {
+                    cli_send_mark_read_pkt(self, my_id, my_tok, msg.name, is_room ? 1 : 0);
+                    snprintf(last_mark_peer, sizeof(last_mark_peer), "%.*s", MAX_NAME - 1, msg.name);
+                    last_mark_is_room = is_room ? 1 : 0;
+                    last_mark_ts = now_ts;
                 }
             }
         } else if (msg.cmd == CMD_ACK) {
@@ -631,8 +637,8 @@ static void *recv_worker(void *arg) {
             print_prompt_unlocked(cur_name);
             pthread_mutex_unlock(&self->io_mtx);
 
-            if (!is_sys) {
-                client_ipc_send_ack(self->conn, my_id, my_tok, msg.msg_id, msg.sender_name, cur_name);
+            if (!is_sys && !is_dbg && msg.name[0] != '\0') {
+                cli_send_mark_read_pkt(self, my_id, my_tok, msg.name, 1);
             }
         } else if (msg.cmd == CMD_MSG_EDIT) {
             msg.name[MAX_NAME - 1] = '\0';
@@ -1254,11 +1260,26 @@ static int cli_handle_sendfile(DsCliClient *self, const char *args) {
     if (!cli_require_login(self, &cur_id, &cur_tok, cur_name, &is_dbg)) {
         return 0;
     }
-    char target[MAX_NAME + 2];
+    char target_tok[MAX_NAME + 2];
     const char *fpath = NULL;
-    if (split_token(args, target, sizeof(target), &fpath) != 0 || fpath == NULL || fpath[0] == '\0') {
+    if (split_token(args, target_tok, sizeof(target_tok), &fpath) != 0 || fpath == NULL || fpath[0] == '\0') {
         pthread_mutex_lock(&self->io_mtx);
         ds_printf(CLR_YELLOW "! Format: /sendfile <user|#room> <filepath>\n" CLR_RESET);
+        pthread_mutex_unlock(&self->io_mtx);
+        return 0;
+    }
+
+    char target[MAX_NAME];
+    int is_room = 0;
+    if (parse_target_arg(target_tok, target, sizeof(target), &is_room) != 0) {
+        pthread_mutex_lock(&self->io_mtx);
+        ds_printf(CLR_RED "! Invalid target\n" CLR_RESET);
+        pthread_mutex_unlock(&self->io_mtx);
+        return 0;
+    }
+    if (!is_room && (strcmp(target, cur_name) == 0 || strcasecmp(target, "arbiter") == 0)) {
+        pthread_mutex_lock(&self->io_mtx);
+        ds_printf(CLR_RED "! Invalid recipient '%s'\n" CLR_RESET, target);
         pthread_mutex_unlock(&self->io_mtx);
         return 0;
     }
@@ -1285,7 +1306,7 @@ static int cli_handle_sendfile(DsCliClient *self, const char *args) {
     }
     pthread_mutex_unlock(&self->mtx);
 
-    int use_e2e = (target[0] != '#' && !is_dbg && !is_debug_username(target));
+    int use_e2e = (!is_room && !is_dbg && !is_debug_username(target));
     unsigned char peer_pk[E2E_PK_BYTES];
     uint8_t *upload_buf = file_buf;
     size_t upload_len = (size_t)fsize;
@@ -1338,7 +1359,8 @@ static int cli_handle_sendfile(DsCliClient *self, const char *args) {
     req.session_token = cur_tok;
     req.timestamp = (long)upload_len;
     req.payload_len = (uint32_t)upload_len;
-    snprintf(req.name, sizeof(req.name), "%.*s", MAX_NAME - 1, target);
+    snprintf(req.name, sizeof(req.name), is_room ? "#%.*s" : "%.*s",
+             MAX_NAME - (is_room ? 2 : 1), target);
     snprintf(req.sender_name, sizeof(req.sender_name), "%.*s", MAX_NAME - 1, cur_name);
     snprintf(req.text, sizeof(req.text), "%.*s", MAX_TEXT - 1, use_e2e ? "encrypted.bin" : fname);
 
@@ -1397,15 +1419,14 @@ static int cli_handle_sendfile(DsCliClient *self, const char *args) {
         cli_track_msg(self, eff_id, 0, 1, target, cur_name, marker);
     } else {
         e2e_zero(my_sk, sizeof(my_sk));
-        int is_rm = (target[0] == '#');
-        cli_track_msg(self, eff_id, is_rm, 1, is_rm ? (target + 1) : target, cur_name, rep.text);
+        cli_track_msg(self, eff_id, is_room, 1, target, cur_name, rep.text);
     }
 
     pthread_mutex_lock(&self->io_mtx);
     char sz_str[32];
     format_file_size(fsize, sz_str, sizeof(sz_str));
-    ds_printf(CLR_GREEN "* %sFile sent to %s (#%ld): %s (%s)\n" CLR_RESET,
-              use_e2e ? "[E2EE] " : "", target, eff_id, fname, sz_str);
+    ds_printf(CLR_GREEN "* %sFile sent to %s%s (#%ld): %s (%s)\n" CLR_RESET,
+              use_e2e ? "[E2EE] " : "", is_room ? "#" : "", target, eff_id, fname, sz_str);
     pthread_mutex_unlock(&self->io_mtx);
     return 0;
 }
@@ -1439,7 +1460,12 @@ static int cli_handle_getfile(DsCliClient *self, const char *args) {
     } else {
         mkdir(DOWNLOADS_DIR, 0755);
         const char *save_name = (tracked_orig[0] != '\0') ? tracked_orig : file_id;
-        snprintf(dest_path, sizeof(dest_path), "%s/%s", DOWNLOADS_DIR, save_name);
+        char safe_save[96];
+        sanitize_filename(save_name, safe_save, sizeof(safe_save));
+        if (safe_save[0] == '.') {
+            safe_save[0] = '_';
+        }
+        snprintf(dest_path, sizeof(dest_path), "%s/%s", DOWNLOADS_DIR, safe_save);
     }
 
     struct qmsg req;
@@ -2255,13 +2281,13 @@ static int cli_handle_settings(DsCliClient *self, const char *args) {
         }
     } else if (strcasecmp(sub, "color") == 0) {
         if (rest != NULL && strcasecmp(rest, "on") == 0) {
-            ds_log_set_color(1);
             pthread_mutex_lock(&self->io_mtx);
+            ds_log_set_color(1);
             ds_printf(CLR_GREEN "* CLI colors enabled\n" CLR_RESET);
             pthread_mutex_unlock(&self->io_mtx);
         } else if (rest != NULL && strcasecmp(rest, "off") == 0) {
-            ds_log_set_color(0);
             pthread_mutex_lock(&self->io_mtx);
+            ds_log_set_color(0);
             ds_printf("* CLI colors disabled\n");
             pthread_mutex_unlock(&self->io_mtx);
         } else {
@@ -2311,7 +2337,7 @@ static int cli_handle_auth(DsCliClient *self, const char *line) {
     name[nlen] = '\0';
 
     const char *pass = sp + 1;
-    if (strchr(name, '#') != NULL || strchr(name, ',') != NULL || strlen(pass) >= MAX_PASS) {
+    if (!is_valid_ident(name, MAX_NAME) || strlen(pass) >= MAX_PASS) {
         pthread_mutex_lock(&self->io_mtx);
         ds_printf(CLR_RED "! Invalid username or password\n" CLR_RESET);
         pthread_mutex_unlock(&self->io_mtx);
@@ -2326,6 +2352,7 @@ static int cli_handle_auth(DsCliClient *self, const char *line) {
 
     struct qmsg rep;
     int wrc = cli_send_and_wait(self, &req, &rep);
+    e2e_zero(&req, sizeof(req));
     if (wrc < 0) return -1;
     if (wrc > 0) return 0;
 
@@ -2576,6 +2603,7 @@ int ds_cli_client_run(DsCliClient *self) {
             }
         } else if (line[0] == '#' || line[0] == '@') {
             rc = cli_handle_auth(self, line);
+            e2e_zero(line, sizeof(line));
         } else {
             char *sep = strchr(line, '#');
             if (sep != NULL && sep != line) {

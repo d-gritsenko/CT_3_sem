@@ -150,7 +150,7 @@ static inline int is_valid_ident(const char *s, size_t max_len) {
     }
     for (size_t i = 0; s[i] != '\0'; i++) {
         unsigned char c = (unsigned char)s[i];
-        if (c <= 32 || c == 127 || c == '#' || c == ',') {
+        if (c <= 32 || c == 127 || c == '#' || c == ',' || c == '/' || c == '\\') {
             return 0;
         }
     }
