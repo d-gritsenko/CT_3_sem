@@ -279,6 +279,32 @@ static int is_image_filename(const char *name) {
            strcasecmp(dot, ".webp") == 0;
 }
 
+struct pixbuf_load_ctx {
+    int max_w;
+    int max_h;
+    int rejected;
+};
+
+static void on_pixbuf_size_prepared(GdkPixbufLoader *loader, gint width, gint height, gpointer data) {
+    struct pixbuf_load_ctx *ctx = (struct pixbuf_load_ctx *)data;
+    if (width <= 0 || height <= 0 || width > 8192 || height > 8192 ||
+        (int64_t)width * (int64_t)height > 16777216LL) {
+        ctx->rejected = 1;
+        gdk_pixbuf_loader_set_size(loader, 1, 1);
+        return;
+    }
+    if (width > ctx->max_w || height > ctx->max_h) {
+        double sx = (double)ctx->max_w / (double)width;
+        double sy = (double)ctx->max_h / (double)height;
+        double sc = (sx < sy) ? sx : sy;
+        int nw = (int)(width * sc);
+        int nh = (int)(height * sc);
+        if (nw < 1) nw = 1;
+        if (nh < 1) nh = 1;
+        gdk_pixbuf_loader_set_size(loader, nw, nh);
+    }
+}
+
 static GdkPixbuf *conn_fetch_pixbuf(DsGuiApp *app, const char *stored, int is_e2e, const char *peer) {
     uint8_t *file_buf = NULL;
     size_t fsize = 0;
@@ -286,7 +312,9 @@ static GdkPixbuf *conn_fetch_pixbuf(DsGuiApp *app, const char *stored, int is_e2
         return NULL;
     }
 
+    struct pixbuf_load_ctx ctx = { 260, 220, 0 };
     GdkPixbufLoader *loader = gdk_pixbuf_loader_new();
+    g_signal_connect(loader, "size-prepared", G_CALLBACK(on_pixbuf_size_prepared), &ctx);
     gboolean ok = gdk_pixbuf_loader_write(loader, (const guchar *)file_buf, (gsize)fsize, NULL);
     if (!gdk_pixbuf_loader_close(loader, NULL)) {
         ok = FALSE;
@@ -295,25 +323,10 @@ static GdkPixbuf *conn_fetch_pixbuf(DsGuiApp *app, const char *stored, int is_e2
     free(file_buf);
 
     GdkPixbuf *result = NULL;
-    if (ok) {
+    if (ok && !ctx.rejected) {
         GdkPixbuf *raw = gdk_pixbuf_loader_get_pixbuf(loader);
         if (raw != NULL) {
-            int w = gdk_pixbuf_get_width(raw);
-            int h = gdk_pixbuf_get_height(raw);
-            int max_w = 260;
-            int max_h = 220;
-            if (w > max_w || h > max_h) {
-                double sx = (double)max_w / (double)w;
-                double sy = (double)max_h / (double)h;
-                double sc = (sx < sy) ? sx : sy;
-                int nw = (int)(w * sc);
-                int nh = (int)(h * sc);
-                if (nw < 1) nw = 1;
-                if (nh < 1) nh = 1;
-                result = gdk_pixbuf_scale_simple(raw, nw, nh, GDK_INTERP_BILINEAR);
-            } else {
-                result = g_object_ref(raw);
-            }
+            result = g_object_ref(raw);
         }
     }
 

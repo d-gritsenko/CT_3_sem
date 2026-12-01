@@ -59,6 +59,7 @@ int client_config_pack_geom(const struct client_config *cfg, char *buf, size_t s
 int client_config_unpack_geom(const char *buf, struct client_config *cfg);
 
 int ds_is_safe_user_filename(const char *username);
+int ds_ensure_parent_dir(const char *file_path, unsigned int mode);
 int ds_build_user_data_paths(const char *username, const char *ext,
                              int ensure_dir,
                              char *path_out, size_t path_sz,

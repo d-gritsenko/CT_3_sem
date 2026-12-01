@@ -151,9 +151,12 @@ static void test_config_and_crypto(void) {
     ASSERT_TRUE(tmp_home != NULL);
     setenv("HOME", tmp_home, 1);
 
+    unsetenv("XDG_RUNTIME_DIR");
     struct server_config scfg;
     server_config_defaults(&scfg);
-    ASSERT_STREQ(scfg.socket_path, "/tmp/deepspeak_arbiter.sock");
+    char exp_sock[512];
+    snprintf(exp_sock, sizeof(exp_sock), "%s/.deepspeak/arbiter.sock", tmp_home);
+    ASSERT_STREQ(scfg.socket_path, exp_sock);
     ASSERT_EQ_INT(scfg.ipc_mode, 0600);
     ASSERT_TRUE(scfg.heartbeat_interval > 0);
 
@@ -582,6 +585,10 @@ static void test_wire_framing(void) {
     ASSERT_EQ_INT(ds_wire_decode_body(frame + DS_WIRE_PREFIX_SIZE, body_len, &out, NULL), -1);
     frame[DS_WIRE_PREFIX_SIZE + 1] = DS_WIRE_VERSION;
     ASSERT_EQ_INT(ds_wire_decode_body(frame + DS_WIRE_PREFIX_SIZE, body_len - 1, &out, NULL), -1);
+
+    /* Reject embedded NUL inside name field */
+    frame[DS_WIRE_PREFIX_SIZE + DS_WIRE_MIN_BODY_SIZE + 1] = '\0';
+    ASSERT_EQ_INT(ds_wire_decode_body(frame + DS_WIRE_PREFIX_SIZE, body_len, &out, NULL), -1);
     free(frame);
 }
 

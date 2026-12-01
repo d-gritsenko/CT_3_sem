@@ -12,8 +12,8 @@
 #include <sys/types.h>
 #include <time.h>
 
-#define ARBITER_SOCK_DEFAULT "/tmp/deepspeak_arbiter.sock"
-#define ARBITER_LOCK_PATH "/tmp/queue_arbiter.lock"
+#define ARBITER_SOCK_DEFAULT ".deepspeak/arbiter.sock"
+#define ARBITER_LOCK_PATH ".deepspeak/arbiter.lock"
 #define USERS_DB_PATH "users.db"
 #define DEBUG_PASS_DEFAULT "debug123"
 #define UPLOADS_DIR "uploads"

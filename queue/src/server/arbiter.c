@@ -1228,6 +1228,21 @@ static void handle_login(DsArbiter *self, struct peer_conn *conn, struct qmsg *m
     e2e_zero(msg->text, sizeof(msg->text));
 }
 
+static int has_forged_file_marker(const char *text) {
+    if (text == NULL || text[0] == '\0') {
+        return 0;
+    }
+    const char *body = text;
+    char ra[MAX_NAME];
+    char rs[64];
+    if (parse_reply_prefix(body, ra, sizeof(ra), rs, sizeof(rs), &body)) {
+        /* inspect inner body */
+    }
+    char stored[96];
+    char orig[96];
+    return parse_file_marker(body, stored, sizeof(stored), NULL, orig, sizeof(orig));
+}
+
 static void handle_chat(DsArbiter *self, struct peer_conn *conn, struct qmsg *msg) {
     msg->name[MAX_NAME - 1] = '\0';
     msg->text[MAX_TEXT - 1] = '\0';
@@ -1235,6 +1250,10 @@ static void handle_chat(DsArbiter *self, struct peer_conn *conn, struct qmsg *ms
     int cidx = find_authed_client(self, conn, msg->sender_id, msg->session_token, msg->cmd);
     if (cidx < 0) {
         send_reply(self, conn, msg->req_id, -1, "not logged in");
+        return;
+    }
+    if (has_forged_file_marker(msg->text)) {
+        send_reply(self, conn, msg->req_id, -1, "forbidden attachment marker");
         return;
     }
     if (msg->name[0] == '\0' || strcmp(msg->name, self->clients[cidx].name) == 0 ||
@@ -1484,6 +1503,10 @@ static void handle_msg_edit(DsArbiter *self, struct peer_conn *conn, struct qmsg
         send_reply(self, conn, msg->req_id, -1, "cannot edit message");
         return;
     }
+    if (has_forged_file_marker(msg->text)) {
+        send_reply(self, conn, msg->req_id, -1, "forbidden attachment marker");
+        return;
+    }
 
     self->clients[cidx].last_seen = time(NULL);
     int changed = ds_db_edit_message(self->db, is_room, msg->msg_id, self->clients[cidx].name, msg->text);
@@ -1528,6 +1551,31 @@ static void handle_msg_edit(DsArbiter *self, struct peer_conn *conn, struct qmsg
     }
 }
 
+static int arbiter_unlink_if_owned_file(DsArbiter *self, const char *caller, const char *target,
+                                        int is_room, const char *stored_name) {
+    if (caller == NULL || target == NULL || stored_name == NULL ||
+        stored_name[0] == '\0' || !is_safe_stored_name(stored_name)) {
+        return 0;
+    }
+    int f_is_room = 0;
+    char f_owner[MAX_NAME];
+    char f_target[MAX_NAME];
+    if (ds_db_get_file_acl(self->db, stored_name, &f_is_room,
+                           f_owner, sizeof(f_owner), f_target, sizeof(f_target)) != 0) {
+        return 0;
+    }
+    if (f_is_room != is_room ||
+        strcmp(f_owner, caller) != 0 ||
+        strcmp(f_target, target) != 0) {
+        return 0;
+    }
+    char disk_path[CFG_PATH_MAX + 128];
+    snprintf(disk_path, sizeof(disk_path), "%s/%.95s", self->cfg->uploads_dir, stored_name);
+    unlink(disk_path);
+    ds_db_delete_file_acl(self->db, stored_name);
+    return 1;
+}
+
 static void handle_msg_delete(DsArbiter *self, struct peer_conn *conn, struct qmsg *msg) {
     msg->name[MAX_NAME - 1] = '\0';
     msg->text[MAX_TEXT - 1] = '\0';
@@ -1553,32 +1601,22 @@ static void handle_msg_delete(DsArbiter *self, struct peer_conn *conn, struct qm
         return;
     }
 
-    char unlink_stored[96] = "";
+    int unlinked = 0;
     if (has_del_text) {
+        const char *del_body = del_text;
+        char ra[MAX_NAME];
+        char rs[64];
+        if (parse_reply_prefix(del_body, ra, sizeof(ra), rs, sizeof(rs), &del_body)) {
+            /* check inner file marker if any */
+        }
         char stored[96];
         char orig[96];
-        if (parse_file_marker(del_text, stored, sizeof(stored), NULL, orig, sizeof(orig)) &&
-            is_safe_stored_name(stored)) {
-            snprintf(unlink_stored, sizeof(unlink_stored), "%.*s", (int)sizeof(unlink_stored) - 1, stored);
+        if (parse_file_marker(del_body, stored, sizeof(stored), NULL, orig, sizeof(orig))) {
+            unlinked = arbiter_unlink_if_owned_file(self, self->clients[cidx].name, msg->name, is_room, stored);
         }
     }
-    if (unlink_stored[0] == '\0' && msg->text[0] != '\0' && is_safe_stored_name(msg->text)) {
-        int f_is_room = 0;
-        char f_owner[MAX_NAME];
-        char f_target[MAX_NAME];
-        if (ds_db_get_file_acl(self->db, msg->text, &f_is_room,
-                               f_owner, sizeof(f_owner), f_target, sizeof(f_target)) == 0 &&
-            f_is_room == is_room &&
-            strcmp(f_owner, self->clients[cidx].name) == 0 &&
-            strcmp(f_target, msg->name) == 0) {
-            snprintf(unlink_stored, sizeof(unlink_stored), "%.*s", (int)sizeof(unlink_stored) - 1, msg->text);
-        }
-    }
-    if (unlink_stored[0] != '\0') {
-        char disk_path[CFG_PATH_MAX + 128];
-        snprintf(disk_path, sizeof(disk_path), "%s/%.95s", self->cfg->uploads_dir, unlink_stored);
-        unlink(disk_path);
-        ds_db_delete_file_acl(self->db, unlink_stored);
+    if (!unlinked && msg->text[0] != '\0') {
+        arbiter_unlink_if_owned_file(self, self->clients[cidx].name, msg->name, is_room, msg->text);
     }
     send_reply(self, conn, msg->req_id, 1, "ok");
 
@@ -1627,7 +1665,8 @@ static void handle_file_send(DsArbiter *self, struct peer_conn *conn,
         return;
     }
     int blob_only = (msg->target_id == 1);
-    if (payload == NULL || fsize <= 0 || fsize > MAX_WIRE_PAYLOAD) {
+    long max_allowed = blob_only ? MAX_WIRE_PAYLOAD : MAX_FILE_SIZE;
+    if (payload == NULL || fsize <= 0 || fsize > max_allowed) {
         send_reply(self, conn, msg->req_id, -1, "invalid file size or payload");
         return;
     }
@@ -1926,6 +1965,8 @@ static void handle_room_cmd(DsArbiter *self, struct peer_conn *conn, struct qmsg
             send_reply(self, conn, msg->req_id, -1, "not logged in");
         } else if (ridx < 0) {
             send_reply(self, conn, msg->req_id, -1, "room not found");
+        } else if (has_forged_file_marker(msg->text)) {
+            send_reply(self, conn, msg->req_id, -1, "forbidden attachment marker");
         } else {
             self->clients[cidx].last_seen = time(NULL);
             if (find_room_member_pos(&self->rooms[ridx], msg->sender_id) < 0) {

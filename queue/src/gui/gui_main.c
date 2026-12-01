@@ -774,7 +774,10 @@ int ds_gui_app_run(DsGuiApp *app, int argc, char *argv[]) {
 
     const char *cli_ep = NULL;
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--connect") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            printf("Usage: %s [--connect <host:port|unix:///path>]\n", argv[0]);
+            return 0;
+        } else if (strcmp(argv[i], "--connect") == 0 && i + 1 < argc) {
             cli_ep = argv[++i];
         } else if (strncmp(argv[i], "--connect=", 10) == 0 && argv[i][10] != '\0') {
             cli_ep = argv[i] + 10;

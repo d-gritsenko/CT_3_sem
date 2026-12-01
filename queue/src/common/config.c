@@ -187,12 +187,56 @@ int ds_build_user_data_paths(const char *username, const char *ext,
     return 0;
 }
 
+static void resolve_default_runtime_dir(char *out, size_t out_sz) {
+    /* sun_path on Linux is 108 bytes; leave room for "/arbiter.sock" + NUL */
+    const size_t max_dir = 90;
+    const char *xdg = getenv("XDG_RUNTIME_DIR");
+    if (xdg != NULL && xdg[0] == '/') {
+        int n = snprintf(out, out_sz, "%s/deepspeak", xdg);
+        if (n > 0 && (size_t)n < out_sz && (size_t)n <= max_dir) {
+            return;
+        }
+    }
+    const char *home = getenv("HOME");
+    if (home != NULL && home[0] != '\0') {
+        int n = snprintf(out, out_sz, "%s/.deepspeak", home);
+        if (n > 0 && (size_t)n < out_sz && (size_t)n <= max_dir) {
+            return;
+        }
+    }
+    snprintf(out, out_sz, ".deepspeak");
+}
+
+int ds_ensure_parent_dir(const char *file_path, unsigned int mode) {
+    if (file_path == NULL || file_path[0] == '\0') {
+        return -1;
+    }
+    const char *slash = strrchr(file_path, '/');
+    if (slash == NULL || slash == file_path) {
+        return 0;
+    }
+    size_t dlen = (size_t)(slash - file_path);
+    char dir[CFG_PATH_MAX];
+    if (dlen >= sizeof(dir)) {
+        return -1;
+    }
+    memcpy(dir, file_path, dlen);
+    dir[dlen] = '\0';
+    if (mkdir(dir, (mode_t)mode) < 0 && errno != EEXIST) {
+        return -1;
+    }
+    chmod(dir, (mode_t)mode);
+    return 0;
+}
+
 void server_config_defaults(struct server_config *cfg) {
     if (cfg == NULL) {
         return;
     }
     memset(cfg, 0, sizeof(*cfg));
-    snprintf(cfg->socket_path, sizeof(cfg->socket_path), "/tmp/deepspeak_arbiter.sock");
+    char rt_dir[CFG_PATH_MAX - 32];
+    resolve_default_runtime_dir(rt_dir, sizeof(rt_dir));
+    snprintf(cfg->socket_path, sizeof(cfg->socket_path), "%s/arbiter.sock", rt_dir);
     cfg->ipc_mode = 0600;
     cfg->tcp_bind[0] = '\0';
     cfg->tcp_port = DS_DEFAULT_TCP_PORT;
@@ -200,7 +244,7 @@ void server_config_defaults(struct server_config *cfg) {
     snprintf(cfg->db_path, sizeof(cfg->db_path), "users.db");
     snprintf(cfg->uploads_dir, sizeof(cfg->uploads_dir), "uploads");
     snprintf(cfg->backlog_file, sizeof(cfg->backlog_file), "chat_backlog.dat");
-    snprintf(cfg->lock_path, sizeof(cfg->lock_path), "/tmp/queue_arbiter.lock");
+    snprintf(cfg->lock_path, sizeof(cfg->lock_path), "%s/arbiter.lock", rt_dir);
     snprintf(cfg->log_path, sizeof(cfg->log_path), "arbiter.log");
     cfg->heartbeat_timeout = 10;
     cfg->heartbeat_interval = 4;
@@ -547,7 +591,6 @@ int ds_parse_endpoint(const char *spec, int default_port,
         default_port = DS_DEFAULT_TCP_PORT;
     }
 
-    int force_tcp = 0;
     const char *p = spec;
     if (strncmp(p, "unix://", 7) == 0) {
         p += 7;
@@ -560,7 +603,6 @@ int ds_parse_endpoint(const char *spec, int default_port,
         return 0;
     }
     if (strncmp(p, "tcp://", 6) == 0) {
-        force_tcp = 1;
         p += 6;
     } else if (strstr(p, "://") != NULL) {
         return -1;
@@ -623,7 +665,6 @@ int ds_parse_endpoint(const char *spec, int default_port,
         }
     }
 
-    (void)force_tcp;
     memcpy(host_out, host_start, host_len);
     host_out[host_len] = '\0';
     if (port_out != NULL) *port_out = port;
@@ -662,5 +703,7 @@ void ds_resolve_client_endpoint(const struct server_config *cfg,
             return;
         }
     }
-    snprintf(out, out_sz, "/tmp/deepspeak_arbiter.sock");
+    char rt_dir[CFG_PATH_MAX - 32];
+    resolve_default_runtime_dir(rt_dir, sizeof(rt_dir));
+    snprintf(out, out_sz, "%s/arbiter.sock", rt_dir);
 }

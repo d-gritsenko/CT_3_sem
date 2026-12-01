@@ -50,30 +50,44 @@ static size_t bounded_cstr_len(const char *s, size_t max_bytes) {
     return max_bytes > 0 ? (max_bytes - 1U) : 0U;
 }
 
-size_t ds_wire_encoded_size(const struct qmsg *msg) {
+static int wire_measure(const struct qmsg *msg, size_t *nlen, size_t *snlen,
+                        size_t *tlen, size_t *body_len) {
     if (msg == NULL || msg->payload_len > MAX_WIRE_PAYLOAD) {
+        return -1;
+    }
+    size_t nl = bounded_cstr_len(msg->name, MAX_NAME);
+    size_t snl = bounded_cstr_len(msg->sender_name, MAX_NAME);
+    size_t tl = bounded_cstr_len(msg->text, MAX_TEXT);
+    size_t bl = DS_WIRE_MIN_BODY_SIZE + nl + snl + tl + (size_t)msg->payload_len;
+    if (bl > DS_WIRE_MAX_BODY_SIZE) {
+        return -1;
+    }
+    if (nlen != NULL) *nlen = nl;
+    if (snlen != NULL) *snlen = snl;
+    if (tlen != NULL) *tlen = tl;
+    if (body_len != NULL) *body_len = bl;
+    return 0;
+}
+
+size_t ds_wire_encoded_size(const struct qmsg *msg) {
+    size_t body_len = 0;
+    if (wire_measure(msg, NULL, NULL, NULL, &body_len) != 0) {
         return 0;
     }
-    size_t nlen = bounded_cstr_len(msg->name, MAX_NAME);
-    size_t snlen = bounded_cstr_len(msg->sender_name, MAX_NAME);
-    size_t tlen = bounded_cstr_len(msg->text, MAX_TEXT);
-    return DS_WIRE_PREFIX_SIZE + DS_WIRE_MIN_BODY_SIZE + nlen + snlen + tlen + (size_t)msg->payload_len;
+    return DS_WIRE_PREFIX_SIZE + body_len;
 }
 
 int ds_wire_encode_into(const struct qmsg *msg, const void *payload,
                         uint8_t *dst, size_t dst_cap, size_t *out_len) {
-    if (msg == NULL || dst == NULL || msg->payload_len > MAX_WIRE_PAYLOAD ||
-        (msg->payload_len > 0 && payload == NULL)) {
+    if (dst == NULL || (msg != NULL && msg->payload_len > 0 && payload == NULL)) {
         return -1;
     }
-
-    size_t nlen = bounded_cstr_len(msg->name, MAX_NAME);
-    size_t snlen = bounded_cstr_len(msg->sender_name, MAX_NAME);
-    size_t tlen = bounded_cstr_len(msg->text, MAX_TEXT);
-    size_t body_len = DS_WIRE_MIN_BODY_SIZE + nlen + snlen + tlen + (size_t)msg->payload_len;
+    size_t nlen = 0, snlen = 0, tlen = 0, body_len = 0;
+    if (wire_measure(msg, &nlen, &snlen, &tlen, &body_len) != 0) {
+        return -1;
+    }
     size_t total = DS_WIRE_PREFIX_SIZE + body_len;
-
-    if (body_len > DS_WIRE_MAX_BODY_SIZE || dst_cap < total) {
+    if (dst_cap < total) {
         return -1;
     }
 
@@ -181,16 +195,19 @@ int ds_wire_decode_body(const uint8_t *body, size_t body_len,
 
     size_t pos = DS_WIRE_MIN_BODY_SIZE;
     if (nlen > 0) {
+        if (memchr(body + pos, '\0', nlen) != NULL) return -1;
         memcpy(out_msg->name, body + pos, nlen);
         out_msg->name[nlen] = '\0';
         pos += nlen;
     }
     if (snlen > 0) {
+        if (memchr(body + pos, '\0', snlen) != NULL) return -1;
         memcpy(out_msg->sender_name, body + pos, snlen);
         out_msg->sender_name[snlen] = '\0';
         pos += snlen;
     }
     if (tlen > 0) {
+        if (memchr(body + pos, '\0', tlen) != NULL) return -1;
         memcpy(out_msg->text, body + pos, tlen);
         out_msg->text[tlen] = '\0';
         pos += tlen;

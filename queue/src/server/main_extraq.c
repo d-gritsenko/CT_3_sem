@@ -65,6 +65,9 @@ static int bind_unix_socket(void) {
         fprintf(stderr, "Socket path too long: %s\n", g_cfg.socket_path);
         return -1;
     }
+    if (ds_ensure_parent_dir(g_cfg.socket_path, 0700) < 0) {
+        return -1;
+    }
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) {
         return -1;
@@ -93,10 +96,16 @@ static int bind_tcp_socket(void) {
     if (g_cfg.tcp_bind[0] == '\0') {
         return -1;
     }
+    char bind_spec[CFG_PATH_MAX + 16];
+    if (g_cfg.tcp_bind[0] == ':' && g_cfg.tcp_bind[1] >= '0' && g_cfg.tcp_bind[1] <= '9') {
+        snprintf(bind_spec, sizeof(bind_spec), "0.0.0.0%s", g_cfg.tcp_bind);
+    } else {
+        snprintf(bind_spec, sizeof(bind_spec), "%s", g_cfg.tcp_bind);
+    }
     char host[CFG_PATH_MAX];
     int port = (g_cfg.tcp_port > 0) ? g_cfg.tcp_port : DS_DEFAULT_TCP_PORT;
     int is_tcp = 0;
-    if (ds_parse_endpoint(g_cfg.tcp_bind, port, host, sizeof(host), &port, &is_tcp) != 0 || !is_tcp) {
+    if (ds_parse_endpoint(bind_spec, port, host, sizeof(host), &port, &is_tcp) != 0 || !is_tcp) {
         fprintf(stderr, "Invalid tcp_bind specification: %s\n", g_cfg.tcp_bind);
         return -1;
     }
@@ -323,6 +332,13 @@ static int daemonize_and_run(void) {
 
     umask(0077);
 
+    if (ds_ensure_parent_dir(g_cfg.lock_path, 0700) < 0) {
+        long fail = -1;
+        ssize_t w = write(pfd[1], &fail, sizeof(fail));
+        (void)w;
+        close(pfd[1]);
+        _exit(1);
+    }
     int lock_fd = open(g_cfg.lock_path, O_CREAT | O_RDWR, 0644);
     if (lock_fd < 0 || flock(lock_fd, LOCK_EX | LOCK_NB) < 0) {
         if (lock_fd >= 0) {
@@ -443,6 +459,10 @@ int main(int argc, char *argv[]) {
     }
 
     if (is_arbiter) {
+        if (ds_ensure_parent_dir(g_cfg.lock_path, 0700) < 0) {
+            fprintf(stderr, "prepare lock dir (%s): %s\n", g_cfg.lock_path, strerror(errno));
+            return 1;
+        }
         int lock_fd = open(g_cfg.lock_path, O_CREAT | O_RDWR, 0644);
         if (lock_fd < 0) {
             fprintf(stderr, "open lock file (%s): %s\n", g_cfg.lock_path, strerror(errno));
