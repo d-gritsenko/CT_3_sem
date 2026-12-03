@@ -655,9 +655,8 @@ void on_delete_clicked(GtkWidget *widget, gpointer data) {
                            "_Cancel", GTK_RESPONSE_CANCEL,
                            "_Delete", GTK_RESPONSE_ACCEPT,
                            NULL);
-    gint cresp = gtk_dialog_run(GTK_DIALOG(confirm));
-    gtk_widget_destroy(confirm);
-    if (cresp != GTK_RESPONSE_ACCEPT) {
+    gint cresp = ds_run_modal_dialog(confirm);
+    if (!app->running || cresp != GTK_RESPONSE_ACCEPT) {
         return;
     }
 
@@ -896,7 +895,10 @@ void on_room_info_activate(GtkMenuItem *item, gpointer data) {
     gtk_box_pack_start(GTK_BOX(content), box, TRUE, TRUE, 0);
     gtk_widget_show_all(dlg);
 
-    gint resp = gtk_dialog_run(GTK_DIALOG(dlg));
+    gint resp = ds_run_modal_dialog(dlg);
+    if (!app->running) {
+        return;
+    }
     if (resp == GTK_RESPONSE_APPLY && is_owner && topic_entry != NULL) {
         const char *new_topic = gtk_entry_get_text(GTK_ENTRY(topic_entry));
         struct qmsg treq;
@@ -910,13 +912,13 @@ void on_room_info_activate(GtkMenuItem *item, gpointer data) {
         }
         struct qmsg trep;
         if (ds_conn_request(app->conn, &treq, NULL, &trep, NULL, 2000) == 0 && trep.target_id > 0) {
-            if (d != NULL) {
-                copy_utf8_safe(d->topic, sizeof(d->topic), new_topic != NULL ? new_topic : "");
+            struct dialog_entry *cur_d = find_dialog(app, rname, 1);
+            if (cur_d != NULL) {
+                copy_utf8_safe(cur_d->topic, sizeof(cur_d->topic), new_topic != NULL ? new_topic : "");
                 ui_update_chat_header(app);
             }
         }
     }
-    gtk_widget_destroy(dlg);
 }
 
 void on_new_chat_clicked(GtkWidget *widget, gpointer data) {
@@ -965,13 +967,15 @@ void on_new_chat_clicked(GtkWidget *widget, gpointer data) {
     gtk_widget_show_all(dlg);
 
     char input[MAX_NAME + 2] = "";
-    if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_ACCEPT) {
+    if (ds_run_modal_dialog(dlg) == GTK_RESPONSE_ACCEPT) {
         const char *txt = gtk_entry_get_text(GTK_ENTRY(entry));
         if (txt != NULL) {
             snprintf(input, sizeof(input), "%.*s", MAX_NAME, txt);
         }
     }
-    gtk_widget_destroy(dlg);
+    if (!app->running) {
+        return;
+    }
 
     const char *p = input;
     while (*p == ' ') {

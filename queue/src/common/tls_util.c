@@ -16,11 +16,15 @@
 #include <openssl/rand.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+static pthread_mutex_t g_tls_tofu_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 static void tls_err_str(char *err_buf, size_t err_sz, const char *prefix) {
     if (err_buf == NULL || err_sz == 0) {
@@ -85,13 +89,13 @@ static int write_bio_atomic(BIO *bio, const char *dest_path, unsigned int mode) 
     if (ds_ensure_parent_dir(dest_path, 0700) < 0) {
         return -1;
     }
-    char tmp_path[1168];
-    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", dest_path);
-    if (tn < 0 || (size_t)tn >= sizeof(tmp_path)) {
+    char tmpl[1176];
+    int tn = snprintf(tmpl, sizeof(tmpl), "%s.tmp.XXXXXX", dest_path);
+    if (tn < 0 || (size_t)tn >= sizeof(tmpl)) {
         return -1;
     }
 
-    int fd = open(tmp_path, O_CREAT | O_WRONLY | O_TRUNC, (mode_t)mode);
+    int fd = mkstemp(tmpl);
     if (fd < 0) {
         return -1;
     }
@@ -113,8 +117,8 @@ static int write_bio_atomic(BIO *bio, const char *dest_path, unsigned int mode) 
     if (close(fd) != 0) {
         ok = 0;
     }
-    if (!ok || rename(tmp_path, dest_path) != 0) {
-        unlink(tmp_path);
+    if (!ok || rename(tmpl, dest_path) != 0) {
+        unlink(tmpl);
         return -1;
     }
     return 0;
@@ -222,7 +226,14 @@ int ds_tls_ensure_self_signed_cert(const char *cert_path, const char *key_path,
         tls_err_str(err_buf, err_sz, "X509 generate");
     }
 
-    if (kbio != NULL) BIO_set_close(kbio, BIO_CLOSE);
+    if (kbio != NULL) {
+        BUF_MEM *kbptr = NULL;
+        BIO_get_mem_ptr(kbio, &kbptr);
+        if (kbptr != NULL && kbptr->data != NULL && kbptr->length > 0) {
+            OPENSSL_cleanse(kbptr->data, kbptr->length);
+        }
+        BIO_set_close(kbio, BIO_CLOSE);
+    }
     BIO_free(kbio);
     BIO_free(cbio);
     X509_free(cert);
@@ -340,10 +351,22 @@ static int normalize_hex_pin(const char *pin_in, char out[DS_TLS_FP_HEX_SIZE]) {
 
 static int cert_tofu_check_and_save(const char *key, const char *fp_hex, int trust_new) {
     char path[1152];
-    char tmp_path[1168];
     if (ds_build_user_data_paths("server", "known_certs", 1,
-                                 path, sizeof(path), tmp_path, sizeof(tmp_path)) != 0) {
+                                 path, sizeof(path), NULL, 0) != 0) {
         return -1;
+    }
+
+    char lock_path[1176];
+    int ln = snprintf(lock_path, sizeof(lock_path), "%s.lock", path);
+    if (ln < 0 || (size_t)ln >= sizeof(lock_path)) {
+        return -1;
+    }
+
+    pthread_mutex_lock(&g_tls_tofu_mtx);
+    int lfd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (lfd >= 0) {
+        fchmod(lfd, 0600);
+        while (flock(lfd, LOCK_EX) < 0 && errno == EINTR) {}
     }
 
     int status = E2E_TOFU_NEW;
@@ -373,18 +396,35 @@ static int cert_tofu_check_and_save(const char *key, const char *fp_hex, int tru
     }
 
     if (status == E2E_TOFU_MATCH || (status == E2E_TOFU_MISMATCH && !trust_new)) {
+        if (lfd >= 0) {
+            flock(lfd, LOCK_UN);
+            close(lfd);
+        }
+        pthread_mutex_unlock(&g_tls_tofu_mtx);
         return status;
     }
 
-    int wfd = open(tmp_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    char tmpl[1176];
+    int tn = snprintf(tmpl, sizeof(tmpl), "%s.tmp.XXXXXX", path);
+    int wfd = (tn > 0 && (size_t)tn < sizeof(tmpl)) ? mkstemp(tmpl) : -1;
     if (wfd < 0) {
+        if (lfd >= 0) {
+            flock(lfd, LOCK_UN);
+            close(lfd);
+        }
+        pthread_mutex_unlock(&g_tls_tofu_mtx);
         return -1;
     }
     fchmod(wfd, 0600);
     FILE *out = fdopen(wfd, "w");
     if (out == NULL) {
         close(wfd);
-        unlink(tmp_path);
+        unlink(tmpl);
+        if (lfd >= 0) {
+            flock(lfd, LOCK_UN);
+            close(lfd);
+        }
+        pthread_mutex_unlock(&g_tls_tofu_mtx);
         return -1;
     }
 
@@ -416,11 +456,18 @@ static int cert_tofu_check_and_save(const char *key, const char *fp_hex, int tru
     if (fclose(out) != 0) {
         ok = 0;
     }
-    if (!ok || rename(tmp_path, path) != 0) {
-        unlink(tmp_path);
-        return -1;
+    int ret = E2E_TOFU_NEW;
+    if (!ok || rename(tmpl, path) != 0) {
+        unlink(tmpl);
+        ret = -1;
     }
-    return E2E_TOFU_NEW;
+
+    if (lfd >= 0) {
+        flock(lfd, LOCK_UN);
+        close(lfd);
+    }
+    pthread_mutex_unlock(&g_tls_tofu_mtx);
+    return ret;
 }
 
 int ds_tls_verify_peer_cert(SSL *ssl, const char *host, int port,

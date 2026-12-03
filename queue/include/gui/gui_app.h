@@ -189,6 +189,8 @@ struct DsGuiWidgets {
 
 struct DsGuiApp {
     _Atomic int running;
+    _Atomic int conn_lost;
+    _Atomic int auth_gen;
     _Atomic int who_force;
 
     struct server_config srv_cfg;
@@ -272,6 +274,19 @@ DsGuiApp *ds_gui_app_create(void);
 int ds_gui_app_run(DsGuiApp *app, int argc, char *argv[]);
 void ds_gui_app_destroy(DsGuiApp *app);
 void ui_set_connected_state(DsGuiApp *app, int connected, const char *name, long id, int is_debug);
+
+static inline gint ds_run_modal_dialog(GtkWidget *dlg) {
+    if (dlg == NULL) {
+        return GTK_RESPONSE_NONE;
+    }
+    g_object_ref(dlg);
+    gint resp = gtk_dialog_run(GTK_DIALOG(dlg));
+    if (GTK_IS_WIDGET(dlg) && !gtk_widget_in_destruction(dlg)) {
+        gtk_widget_destroy(dlg);
+    }
+    g_object_unref(dlg);
+    return resp;
+}
 
 /* gui_theme.c */
 const struct ui_theme *current_theme(const DsGuiApp *app);

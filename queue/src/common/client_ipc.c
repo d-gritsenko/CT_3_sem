@@ -11,6 +11,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <openssl/err.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -35,8 +36,16 @@ struct ev_node {
     struct ev_node *next;
 };
 
+struct client_tx_chunk {
+    size_t len;
+    size_t sent;
+    struct client_tx_chunk *next;
+    uint8_t data[];
+};
+
 struct DsClientConn {
     int fd;
+    int wake_pipe[2];
     int is_tcp;
     int is_tls;
     int closed;
@@ -47,10 +56,11 @@ struct DsClientConn {
     pthread_t reader_tid;
     uint64_t next_req_id;
     pthread_mutex_t send_mtx;
-    pthread_mutex_t ssl_mtx;
     pthread_mutex_t state_mtx;
     pthread_cond_t wait_cv;
     pthread_cond_t ev_cv;
+    struct client_tx_chunk *tx_head;
+    struct client_tx_chunk *tx_tail;
     struct pending_rpc *pending_head;
     struct ev_node *ev_head;
     struct ev_node *ev_tail;
@@ -90,80 +100,12 @@ static int recv_all_fd(int fd, void *buf, size_t len) {
     return 0;
 }
 
-static int send_all_conn(DsClientConn *conn, const void *buf, size_t len) {
-    if (!conn->is_tls) {
-        return send_all_fd(conn->fd, buf, len);
+static void wakeup_io_thread(DsClientConn *conn) {
+    if (conn != NULL && conn->wake_pipe[1] >= 0) {
+        uint8_t b = 1;
+        ssize_t r = write(conn->wake_pipe[1], &b, 1);
+        (void)r;
     }
-    const uint8_t *p = (const uint8_t *)buf;
-    size_t sent = 0;
-    while (sent < len) {
-        if (ds_conn_is_closed(conn)) {
-            return -1;
-        }
-        size_t rem = len - sent;
-        int chunk = (rem > 65536U) ? 65536 : (int)rem;
-        pthread_mutex_lock(&conn->ssl_mtx);
-        int n = SSL_write(conn->ssl, p + sent, chunk);
-        int serr = (n <= 0) ? SSL_get_error(conn->ssl, n) : SSL_ERROR_NONE;
-        pthread_mutex_unlock(&conn->ssl_mtx);
-        if (n > 0) {
-            sent += (size_t)n;
-        } else if (serr == SSL_ERROR_WANT_READ || serr == SSL_ERROR_WANT_WRITE) {
-            struct pollfd pfd;
-            pfd.fd = conn->fd;
-            pfd.events = (short)((serr == SSL_ERROR_WANT_READ) ? POLLIN : POLLOUT);
-            pfd.revents = 0;
-            int prc = poll(&pfd, 1, 50);
-            if (prc < 0 && errno != EINTR) {
-                return -1;
-            }
-            if (prc > 0 && (pfd.revents & (POLLERR | POLLNVAL)) != 0 &&
-                (pfd.revents & (POLLIN | POLLOUT)) == 0) {
-                return -1;
-            }
-        } else {
-            return -1;
-        }
-    }
-    return 0;
-}
-
-static int recv_all_conn(DsClientConn *conn, void *buf, size_t len) {
-    if (!conn->is_tls) {
-        return recv_all_fd(conn->fd, buf, len);
-    }
-    uint8_t *p = (uint8_t *)buf;
-    size_t got = 0;
-    while (got < len) {
-        if (ds_conn_is_closed(conn)) {
-            return -1;
-        }
-        size_t rem = len - got;
-        int chunk = (rem > 65536U) ? 65536 : (int)rem;
-        pthread_mutex_lock(&conn->ssl_mtx);
-        int n = SSL_read(conn->ssl, p + got, chunk);
-        int serr = (n <= 0) ? SSL_get_error(conn->ssl, n) : SSL_ERROR_NONE;
-        pthread_mutex_unlock(&conn->ssl_mtx);
-        if (n > 0) {
-            got += (size_t)n;
-        } else if (serr == SSL_ERROR_WANT_READ || serr == SSL_ERROR_WANT_WRITE) {
-            struct pollfd pfd;
-            pfd.fd = conn->fd;
-            pfd.events = (short)((serr == SSL_ERROR_WANT_WRITE) ? POLLOUT : POLLIN);
-            pfd.revents = 0;
-            int prc = poll(&pfd, 1, 50);
-            if (prc < 0 && errno != EINTR) {
-                return -1;
-            }
-            if (prc > 0 && (pfd.revents & (POLLERR | POLLNVAL)) != 0 &&
-                (pfd.revents & (POLLIN | POLLOUT)) == 0) {
-                return -1;
-            }
-        } else {
-            return -1;
-        }
-    }
-    return 0;
 }
 
 static void mark_conn_closed(DsClientConn *conn) {
@@ -172,9 +114,13 @@ static void mark_conn_closed(DsClientConn *conn) {
     pthread_cond_broadcast(&conn->wait_cv);
     pthread_cond_broadcast(&conn->ev_cv);
     pthread_mutex_unlock(&conn->state_mtx);
+    wakeup_io_thread(conn);
 }
 
 static void calc_deadline(struct timespec *dl, int timeout_ms) {
+    if (timeout_ms < 0) {
+        timeout_ms = 0;
+    }
     clock_gettime(CLOCK_MONOTONIC, dl);
     dl->tv_sec += timeout_ms / 1000;
     dl->tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
@@ -184,39 +130,287 @@ static void calc_deadline(struct timespec *dl, int timeout_ms) {
     }
 }
 
-static void *conn_reader_thread(void *arg) {
-    DsClientConn *conn = (DsClientConn *)arg;
+static int deliver_decoded_frame(DsClientConn *conn, const uint8_t *body, uint32_t body_len) {
+    struct qmsg hdr;
+    uint8_t *payload = NULL;
+    if (ds_wire_decode_body(body, body_len, &hdr, &payload) != 0) {
+        return -1;
+    }
+
+    if (hdr.cmd == CMD_REPLY && hdr.req_id != 0) {
+        pthread_mutex_lock(&conn->state_mtx);
+        int matched = 0;
+        for (struct pending_rpc *r = conn->pending_head; r != NULL; r = r->next) {
+            if (!r->done && r->req_id == hdr.req_id) {
+                r->rep = hdr;
+                r->payload = payload;
+                r->done = 1;
+                matched = 1;
+                break;
+            }
+        }
+        if (matched) {
+            pthread_cond_broadcast(&conn->wait_cv);
+        } else {
+            free(payload);
+        }
+        pthread_mutex_unlock(&conn->state_mtx);
+        return 0;
+    }
+
+    struct ev_node *node = malloc(sizeof(*node));
+    if (node == NULL) {
+        free(payload);
+        return -1;
+    }
+    node->msg = hdr;
+    node->payload = payload;
+    node->next = NULL;
+
+    pthread_mutex_lock(&conn->state_mtx);
+    if (conn->ev_tail != NULL) {
+        conn->ev_tail->next = node;
+    } else {
+        conn->ev_head = node;
+    }
+    conn->ev_tail = node;
+    pthread_cond_signal(&conn->ev_cv);
+    pthread_mutex_unlock(&conn->state_mtx);
+    return 0;
+}
+
+static void free_tx_list(struct client_tx_chunk *head) {
+    while (head != NULL) {
+        struct client_tx_chunk *nx = head->next;
+        free(head);
+        head = nx;
+    }
+}
+
+static void *conn_tls_io_thread(DsClientConn *conn) {
+    struct client_tx_chunk *local_tx_head = NULL;
+    struct client_tx_chunk *local_tx_tail = NULL;
+    uint8_t prefix[DS_WIRE_PREFIX_SIZE];
+    size_t prefix_have = 0;
+    uint8_t *rx_body = NULL;
+    uint32_t rx_body_len = 0;
+    size_t rx_body_have = 0;
+    int tx_want_write = 0;
+    int tx_want_read = 0;
+    int rx_want_write = 0;
 
     for (;;) {
         if (ds_conn_is_closed(conn)) {
             break;
         }
 
-        if (!conn->is_tls) {
-            struct pollfd pfd;
-            pfd.fd = conn->fd;
-            pfd.events = POLLIN;
-            pfd.revents = 0;
+        /* Splice any newly queued outbound chunks owned by send_mtx */
+        pthread_mutex_lock(&conn->send_mtx);
+        if (conn->tx_head != NULL) {
+            if (local_tx_tail != NULL) {
+                local_tx_tail->next = conn->tx_head;
+            } else {
+                local_tx_head = conn->tx_head;
+            }
+            local_tx_tail = conn->tx_tail;
+            conn->tx_head = NULL;
+            conn->tx_tail = NULL;
+        }
+        pthread_mutex_unlock(&conn->send_mtx);
 
-            int prc = poll(&pfd, 1, 200);
-            if (prc == 0) {
-                continue;
-            }
-            if (prc < 0) {
-                if (errno == EINTR) {
-                    continue;
+        /* Flush outbound TLS chunks exclusively from this I/O owner thread */
+        while (local_tx_head != NULL) {
+            struct client_tx_chunk *ch = local_tx_head;
+            size_t rem = ch->len - ch->sent;
+            int chunk = (rem > 65536U) ? 65536 : (int)rem;
+            ERR_clear_error();
+            int n = SSL_write(conn->ssl, ch->data + ch->sent, chunk);
+            if (n > 0) {
+                ch->sent += (size_t)n;
+                tx_want_write = 0;
+                tx_want_read = 0;
+                if (ch->sent == ch->len) {
+                    local_tx_head = ch->next;
+                    if (local_tx_head == NULL) {
+                        local_tx_tail = NULL;
+                    }
+                    free(ch);
                 }
-                mark_conn_closed(conn);
-                break;
-            }
-            if ((pfd.revents & (POLLERR | POLLNVAL)) != 0 && (pfd.revents & POLLIN) == 0) {
-                mark_conn_closed(conn);
-                break;
+            } else {
+                int serr = SSL_get_error(conn->ssl, n);
+                if (serr == SSL_ERROR_WANT_WRITE) {
+                    tx_want_write = 1;
+                    tx_want_read = 0;
+                    break;
+                } else if (serr == SSL_ERROR_WANT_READ) {
+                    tx_want_read = 1;
+                    tx_want_write = 0;
+                    break;
+                } else {
+                    mark_conn_closed(conn);
+                    goto done;
+                }
             }
         }
 
+        /* Drain inbound TLS records exclusively from this I/O owner thread */
+        rx_want_write = 0;
+        for (;;) {
+            if (prefix_have < DS_WIRE_PREFIX_SIZE) {
+                ERR_clear_error();
+                int n = SSL_read(conn->ssl, prefix + prefix_have,
+                                 (int)(DS_WIRE_PREFIX_SIZE - prefix_have));
+                if (n > 0) {
+                    prefix_have += (size_t)n;
+                    if (prefix_have < DS_WIRE_PREFIX_SIZE) {
+                        continue;
+                    }
+                    if (ds_wire_parse_prefix(prefix, &rx_body_len) != 0) {
+                        mark_conn_closed(conn);
+                        goto done;
+                    }
+                    rx_body = malloc(rx_body_len);
+                    if (rx_body == NULL) {
+                        mark_conn_closed(conn);
+                        goto done;
+                    }
+                    rx_body_have = 0;
+                } else {
+                    int serr = SSL_get_error(conn->ssl, n);
+                    if (serr == SSL_ERROR_WANT_READ) {
+                        break;
+                    }
+                    if (serr == SSL_ERROR_WANT_WRITE) {
+                        rx_want_write = 1;
+                        break;
+                    }
+                    mark_conn_closed(conn);
+                    goto done;
+                }
+            }
+
+            if (prefix_have == DS_WIRE_PREFIX_SIZE && rx_body != NULL) {
+                size_t need = (size_t)rx_body_len - rx_body_have;
+                int chunk = (need > 65536U) ? 65536 : (int)need;
+                ERR_clear_error();
+                int n = SSL_read(conn->ssl, rx_body + rx_body_have, chunk);
+                if (n > 0) {
+                    rx_body_have += (size_t)n;
+                    if (rx_body_have == (size_t)rx_body_len) {
+                        uint8_t *done_body = rx_body;
+                        uint32_t done_len = rx_body_len;
+                        rx_body = NULL;
+                        rx_body_len = 0;
+                        rx_body_have = 0;
+                        prefix_have = 0;
+                        if (deliver_decoded_frame(conn, done_body, done_len) != 0) {
+                            free(done_body);
+                            mark_conn_closed(conn);
+                            goto done;
+                        }
+                        free(done_body);
+                    }
+                } else {
+                    int serr = SSL_get_error(conn->ssl, n);
+                    if (serr == SSL_ERROR_WANT_READ) {
+                        break;
+                    }
+                    if (serr == SSL_ERROR_WANT_WRITE) {
+                        rx_want_write = 1;
+                        break;
+                    }
+                    mark_conn_closed(conn);
+                    goto done;
+                }
+            }
+        }
+
+        if (ds_conn_is_closed(conn)) {
+            break;
+        }
+
+        pthread_mutex_lock(&conn->send_mtx);
+        int more_tx = (conn->tx_head != NULL);
+        pthread_mutex_unlock(&conn->send_mtx);
+        if (more_tx && !tx_want_write && !tx_want_read) {
+            continue;
+        }
+
+        struct pollfd pfds[2];
+        pfds[0].fd = conn->fd;
+        pfds[0].events = 0;
+        if (!rx_want_write || tx_want_read) {
+            pfds[0].events |= POLLIN;
+        }
+        if ((local_tx_head != NULL && !tx_want_read) || rx_want_write) {
+            pfds[0].events |= POLLOUT;
+        }
+        pfds[0].revents = 0;
+
+        pfds[1].fd = conn->wake_pipe[0];
+        pfds[1].events = POLLIN;
+        pfds[1].revents = 0;
+
+        nfds_t nfds = (conn->wake_pipe[0] >= 0) ? 2 : 1;
+        int prc = poll(pfds, nfds, 1000);
+        if (prc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            mark_conn_closed(conn);
+            break;
+        }
+        if (nfds == 2 && (pfds[1].revents & POLLIN) != 0) {
+            uint8_t drain[64];
+            while (read(conn->wake_pipe[0], drain, sizeof(drain)) > 0) {}
+        }
+        if ((pfds[0].revents & (POLLERR | POLLNVAL)) != 0 &&
+            (pfds[0].revents & (POLLIN | POLLOUT)) == 0) {
+            mark_conn_closed(conn);
+            break;
+        }
+    }
+
+done:
+    free(rx_body);
+    free_tx_list(local_tx_head);
+    return NULL;
+}
+
+static void *conn_reader_thread(void *arg) {
+    DsClientConn *conn = (DsClientConn *)arg;
+    if (conn->is_tls) {
+        return conn_tls_io_thread(conn);
+    }
+
+    for (;;) {
+        if (ds_conn_is_closed(conn)) {
+            break;
+        }
+
+        struct pollfd pfd;
+        pfd.fd = conn->fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+
+        int prc = poll(&pfd, 1, 200);
+        if (prc == 0) {
+            continue;
+        }
+        if (prc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            mark_conn_closed(conn);
+            break;
+        }
+        if ((pfd.revents & (POLLERR | POLLNVAL)) != 0 && (pfd.revents & POLLIN) == 0) {
+            mark_conn_closed(conn);
+            break;
+        }
+
         uint8_t prefix[DS_WIRE_PREFIX_SIZE];
-        if (recv_all_conn(conn, prefix, DS_WIRE_PREFIX_SIZE) < 0) {
+        if (recv_all_fd(conn->fd, prefix, DS_WIRE_PREFIX_SIZE) < 0) {
             mark_conn_closed(conn);
             break;
         }
@@ -226,59 +420,17 @@ static void *conn_reader_thread(void *arg) {
             break;
         }
         uint8_t *body = malloc(body_len);
-        if (body == NULL || recv_all_conn(conn, body, body_len) < 0) {
+        if (body == NULL || recv_all_fd(conn->fd, body, body_len) < 0) {
             free(body);
             mark_conn_closed(conn);
             break;
         }
 
-        struct qmsg hdr;
-        uint8_t *payload = NULL;
-        int dec_rc = ds_wire_decode_body(body, body_len, &hdr, &payload);
+        int dec_rc = deliver_decoded_frame(conn, body, body_len);
         free(body);
         if (dec_rc != 0) {
             mark_conn_closed(conn);
             break;
-        }
-
-        if (hdr.cmd == CMD_REPLY && hdr.req_id != 0) {
-            pthread_mutex_lock(&conn->state_mtx);
-            int matched = 0;
-            for (struct pending_rpc *r = conn->pending_head; r != NULL; r = r->next) {
-                if (!r->done && r->req_id == hdr.req_id) {
-                    r->rep = hdr;
-                    r->payload = payload;
-                    r->done = 1;
-                    matched = 1;
-                    break;
-                }
-            }
-            if (matched) {
-                pthread_cond_broadcast(&conn->wait_cv);
-            } else {
-                free(payload);
-            }
-            pthread_mutex_unlock(&conn->state_mtx);
-        } else {
-            struct ev_node *node = malloc(sizeof(*node));
-            if (node == NULL) {
-                free(payload);
-                mark_conn_closed(conn);
-                break;
-            }
-            node->msg = hdr;
-            node->payload = payload;
-            node->next = NULL;
-
-            pthread_mutex_lock(&conn->state_mtx);
-            if (conn->ev_tail != NULL) {
-                conn->ev_tail->next = node;
-            } else {
-                conn->ev_head = node;
-            }
-            conn->ev_tail = node;
-            pthread_cond_signal(&conn->ev_cv);
-            pthread_mutex_unlock(&conn->state_mtx);
         }
     }
 
@@ -338,24 +490,42 @@ static int connect_tcp_endpoint(const char *host, int port, int timeout_ms, int 
             break;
         }
         if (errno == EINPROGRESS) {
-            struct pollfd pfd;
-            pfd.fd = sfd;
-            pfd.events = POLLOUT;
-            pfd.revents = 0;
-            int wait_ms = (timeout_ms > 0) ? timeout_ms : 5000;
-            int prc = poll(&pfd, 1, wait_ms);
-            if (prc > 0) {
-                int so_err = 0;
-                socklen_t slen = sizeof(so_err);
-                if (getsockopt(sfd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
-                    fd = sfd;
+            struct timespec dl;
+            calc_deadline(&dl, (timeout_ms > 0) ? timeout_ms : 5000);
+            int connected = 0;
+            for (;;) {
+                struct timespec now;
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                long rem = (dl.tv_sec - now.tv_sec) * 1000L +
+                           (dl.tv_nsec - now.tv_nsec) / 1000000L;
+                if (rem <= 0) {
+                    last_err = ETIMEDOUT;
                     break;
                 }
-                last_err = (so_err != 0) ? so_err : ECONNREFUSED;
-            } else if (prc == 0) {
-                last_err = ETIMEDOUT;
-            } else {
-                last_err = errno;
+                struct pollfd pfd;
+                pfd.fd = sfd;
+                pfd.events = POLLOUT;
+                pfd.revents = 0;
+                int prc = poll(&pfd, 1, (int)rem);
+                if (prc < 0 && errno == EINTR) {
+                    continue;
+                }
+                if (prc > 0) {
+                    int so_err = 0;
+                    socklen_t slen = sizeof(so_err);
+                    if (getsockopt(sfd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
+                        connected = 1;
+                    } else {
+                        last_err = (so_err != 0) ? so_err : ECONNREFUSED;
+                    }
+                } else {
+                    last_err = (prc == 0) ? ETIMEDOUT : errno;
+                }
+                break;
+            }
+            if (connected) {
+                fd = sfd;
+                break;
             }
         } else {
             last_err = errno;
@@ -540,6 +710,15 @@ DsClientConn *ds_conn_connect_tls(const char *endpoint, int timeout_ms,
     }
 
     conn->fd = fd;
+    conn->wake_pipe[0] = -1;
+    conn->wake_pipe[1] = -1;
+    if (use_tls && pipe(conn->wake_pipe) == 0) {
+        for (int k = 0; k < 2; k++) {
+            int wf = fcntl(conn->wake_pipe[k], F_GETFL, 0);
+            if (wf >= 0) fcntl(conn->wake_pipe[k], F_SETFL, wf | O_NONBLOCK);
+            fcntl(conn->wake_pipe[k], F_SETFD, FD_CLOEXEC);
+        }
+    }
     conn->is_tcp = is_tcp;
     conn->is_tls = use_tls;
     conn->ssl_ctx = ssl_ctx;
@@ -547,7 +726,6 @@ DsClientConn *ds_conn_connect_tls(const char *endpoint, int timeout_ms,
     snprintf(conn->endpoint, sizeof(conn->endpoint), "%.*s", CFG_PATH_MAX - 1, endpoint);
     conn->next_req_id = 1;
     pthread_mutex_init(&conn->send_mtx, NULL);
-    pthread_mutex_init(&conn->ssl_mtx, NULL);
     pthread_mutex_init(&conn->state_mtx, NULL);
 
     pthread_condattr_t attr;
@@ -561,8 +739,9 @@ DsClientConn *ds_conn_connect_tls(const char *endpoint, int timeout_ms,
         pthread_cond_destroy(&conn->ev_cv);
         pthread_cond_destroy(&conn->wait_cv);
         pthread_mutex_destroy(&conn->state_mtx);
-        pthread_mutex_destroy(&conn->ssl_mtx);
         pthread_mutex_destroy(&conn->send_mtx);
+        if (conn->wake_pipe[0] >= 0) close(conn->wake_pipe[0]);
+        if (conn->wake_pipe[1] >= 0) close(conn->wake_pipe[1]);
         if (ssl != NULL) {
             SSL_free(ssl);
             SSL_CTX_free(ssl_ctx);
@@ -635,6 +814,17 @@ void ds_conn_destroy(DsClientConn *conn) {
         close(conn->fd);
         conn->fd = -1;
     }
+    if (conn->wake_pipe[0] >= 0) {
+        close(conn->wake_pipe[0]);
+        conn->wake_pipe[0] = -1;
+    }
+    if (conn->wake_pipe[1] >= 0) {
+        close(conn->wake_pipe[1]);
+        conn->wake_pipe[1] = -1;
+    }
+    free_tx_list(conn->tx_head);
+    conn->tx_head = NULL;
+    conn->tx_tail = NULL;
     struct pending_rpc *pr = conn->pending_head;
     while (pr != NULL) {
         struct pending_rpc *next = pr->next;
@@ -656,7 +846,6 @@ void ds_conn_destroy(DsClientConn *conn) {
     pthread_cond_destroy(&conn->ev_cv);
     pthread_cond_destroy(&conn->wait_cv);
     pthread_mutex_destroy(&conn->state_mtx);
-    pthread_mutex_destroy(&conn->ssl_mtx);
     pthread_mutex_destroy(&conn->send_mtx);
     free(conn);
 }
@@ -676,6 +865,28 @@ static int send_frame_locked(DsClientConn *conn, const struct qmsg *msg, const v
     if (total == 0) {
         return -1;
     }
+    if (conn->is_tls) {
+        struct client_tx_chunk *ch = malloc(sizeof(*ch) + total);
+        if (ch == NULL) {
+            return -1;
+        }
+        size_t enc_len = 0;
+        if (ds_wire_encode_into(msg, payload, ch->data, total, &enc_len) != 0) {
+            free(ch);
+            return -1;
+        }
+        ch->len = enc_len;
+        ch->sent = 0;
+        ch->next = NULL;
+        if (conn->tx_tail != NULL) {
+            conn->tx_tail->next = ch;
+        } else {
+            conn->tx_head = ch;
+        }
+        conn->tx_tail = ch;
+        wakeup_io_thread(conn);
+        return 0;
+    }
 
     uint8_t stack_buf[1536];
     uint8_t *heap_buf = NULL;
@@ -691,7 +902,7 @@ static int send_frame_locked(DsClientConn *conn, const struct qmsg *msg, const v
     size_t enc_len = 0;
     int rc = -1;
     if (ds_wire_encode_into(msg, payload, buf, total, &enc_len) == 0) {
-        rc = send_all_conn(conn, buf, enc_len);
+        rc = send_all_fd(conn->fd, buf, enc_len);
     }
     free(heap_buf);
     return rc;
@@ -753,7 +964,7 @@ int ds_conn_request(DsClientConn *conn, struct qmsg *req, const void *send_paylo
     pthread_mutex_unlock(&conn->state_mtx);
 
     pthread_mutex_lock(&conn->send_mtx);
-    int s_rc = send_frame_locked(conn, req, send_payload);
+    int s_rc = ds_conn_is_closed(conn) ? -1 : send_frame_locked(conn, req, send_payload);
     pthread_mutex_unlock(&conn->send_mtx);
 
     if (s_rc < 0) {
@@ -781,7 +992,7 @@ int ds_conn_request(DsClientConn *conn, struct qmsg *req, const void *send_paylo
     pthread_mutex_lock(&conn->state_mtx);
     while (!rpc->done && !conn->closed) {
         int rc = pthread_cond_timedwait(&conn->wait_cv, &conn->state_mtx, &deadline);
-        if (rc == ETIMEDOUT) {
+        if (rc == ETIMEDOUT || (rc != 0 && rc != EINTR)) {
             break;
         }
     }
@@ -829,7 +1040,7 @@ int ds_conn_recv_event(DsClientConn *conn, struct qmsg *out_msg,
     pthread_mutex_lock(&conn->state_mtx);
     while (conn->ev_head == NULL && !conn->closed) {
         int rc = pthread_cond_timedwait(&conn->ev_cv, &conn->state_mtx, &deadline);
-        if (rc == ETIMEDOUT) {
+        if (rc == ETIMEDOUT || (rc != 0 && rc != EINTR)) {
             break;
         }
     }

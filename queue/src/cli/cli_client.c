@@ -7,6 +7,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -61,6 +62,8 @@ struct DsCliClient {
     struct cli_room_meta *rooms;
     int room_count;
     int room_cap;
+    uint64_t session_gen;
+    _Atomic int conn_lost;
     pthread_mutex_t mtx;
     pthread_mutex_t io_mtx;
     int interactive;
@@ -116,6 +119,10 @@ static void cli_track_file(DsCliClient *self, const char *stored, const char *or
         return;
     }
     pthread_mutex_lock(&self->mtx);
+    if (self->my_id <= 0) {
+        pthread_mutex_unlock(&self->mtx);
+        return;
+    }
     int idx = -1;
     for (int i = 0; i < self->file_count; i++) {
         if (strcmp(self->files[i].stored, stored) == 0) {
@@ -178,6 +185,10 @@ static void cli_track_msg(DsCliClient *self, long msg_id, int is_room, int is_ou
         return;
     }
     pthread_mutex_lock(&self->mtx);
+    if (self->my_id <= 0) {
+        pthread_mutex_unlock(&self->mtx);
+        return;
+    }
     int idx = -1;
     for (int i = 0; i < self->msg_count; i++) {
         if (self->msgs[i].msg_id == msg_id && self->msgs[i].is_room == is_room &&
@@ -234,6 +245,10 @@ static void cli_update_tracked_msg_text(DsCliClient *self, const char *peer, int
         return;
     }
     pthread_mutex_lock(&self->mtx);
+    if (self->my_id <= 0) {
+        pthread_mutex_unlock(&self->mtx);
+        return;
+    }
     for (int i = 0; i < self->msg_count; i++) {
         if (self->msgs[i].msg_id == msg_id && self->msgs[i].is_room == is_room &&
             strcmp(self->msgs[i].peer, peer) == 0) {
@@ -249,6 +264,10 @@ static void cli_remove_tracked_msg(DsCliClient *self, const char *peer, int is_r
         return;
     }
     pthread_mutex_lock(&self->mtx);
+    if (self->my_id <= 0) {
+        pthread_mutex_unlock(&self->mtx);
+        return;
+    }
     for (int i = 0; i < self->msg_count; i++) {
         if (self->msgs[i].msg_id == msg_id && self->msgs[i].is_room == is_room &&
             strcmp(self->msgs[i].peer, peer) == 0) {
@@ -266,6 +285,10 @@ static int cli_update_room_meta(DsCliClient *self, const char *room, const char 
     }
     int changed = 0;
     pthread_mutex_lock(&self->mtx);
+    if (self->my_id <= 0) {
+        pthread_mutex_unlock(&self->mtx);
+        return 0;
+    }
     int idx = -1;
     for (int i = 0; i < self->room_count; i++) {
         if (strcmp(self->rooms[i].name, room) == 0) {
@@ -328,6 +351,10 @@ static void cli_remove_room_meta(DsCliClient *self, const char *room) {
         return;
     }
     pthread_mutex_lock(&self->mtx);
+    if (self->my_id <= 0) {
+        pthread_mutex_unlock(&self->mtx);
+        return;
+    }
     for (int i = 0; i < self->room_count; i++) {
         if (strcmp(self->rooms[i].name, room) == 0) {
             self->rooms[i] = self->rooms[--self->room_count];
@@ -491,6 +518,19 @@ static void cli_send_mark_read_pkt(DsCliClient *self, long my_id, uint64_t my_to
     ds_conn_send(self->conn, &req, NULL);
 }
 
+static void cli_report_conn_lost(DsCliClient *self) {
+    if (self == NULL) {
+        return;
+    }
+    if (__atomic_exchange_n(&self->conn_lost, 1, __ATOMIC_SEQ_CST) == 0 && *self->running) {
+        pthread_mutex_lock(&self->io_mtx);
+        ds_printf("\r\033[K" CLR_RED "Connection lost (arbiter stopped).\n" CLR_RESET);
+        fflush(stdout);
+        pthread_mutex_unlock(&self->io_mtx);
+        *self->running = 0;
+    }
+}
+
 static void *recv_worker(void *arg) {
     DsCliClient *self = (DsCliClient *)arg;
     struct qmsg msg;
@@ -504,13 +544,7 @@ static void *recv_worker(void *arg) {
             continue;
         }
         if (rrc < 0) {
-            if (*self->running) {
-                pthread_mutex_lock(&self->io_mtx);
-                ds_printf("\r\033[K" CLR_RED "Connection lost (arbiter stopped).\n" CLR_RESET);
-                fflush(stdout);
-                pthread_mutex_unlock(&self->io_mtx);
-                *self->running = 0;
-            }
+            cli_report_conn_lost(self);
             break;
         }
 
@@ -731,9 +765,13 @@ static void *heartbeat_worker(void *arg) {
         uint64_t my_tok = self->session_token;
         pthread_mutex_unlock(&self->mtx);
 
+        if (ds_conn_is_closed(self->conn)) {
+            cli_report_conn_lost(self);
+            break;
+        }
         if (my_id > 0) {
             if (client_ipc_send_heartbeat(self->conn, my_id, my_tok) < 0) {
-                *self->running = 0;
+                cli_report_conn_lost(self);
                 break;
             }
         }
@@ -746,6 +784,7 @@ static void send_logout(DsCliClient *self) {
     pthread_mutex_lock(&self->mtx);
     long my_id = self->my_id;
     uint64_t my_tok = self->session_token;
+    self->session_gen++;
     self->session_token = 0;
     self->my_id = 0;
     self->is_debug = 0;
@@ -1457,9 +1496,16 @@ static int cli_handle_getfile(DsCliClient *self, const char *args) {
     cli_find_tracked_file(self, file_id, tracked_orig, sizeof(tracked_orig),
                           tracked_peer, sizeof(tracked_peer), &tracked_e2e);
 
-    char dest_path[256];
+    char dest_path[1024];
     if (dp != NULL && *dp != '\0') {
-        snprintf(dest_path, sizeof(dest_path), "%.*s", (int)sizeof(dest_path) - 1, dp);
+        if (strlen(dp) >= sizeof(dest_path)) {
+            pthread_mutex_lock(&self->io_mtx);
+            ds_printf(CLR_RED "! Destination path too long (max %zu bytes)\n" CLR_RESET,
+                      sizeof(dest_path) - 1);
+            pthread_mutex_unlock(&self->io_mtx);
+            return 0;
+        }
+        snprintf(dest_path, sizeof(dest_path), "%s", dp);
     } else {
         mkdir(DOWNLOADS_DIR, 0755);
         const char *save_name = (tracked_orig[0] != '\0') ? tracked_orig : file_id;
@@ -1492,7 +1538,7 @@ static int cli_handle_getfile(DsCliClient *self, const char *args) {
             ds_printf(CLR_RED "! Download failed: %s\n" CLR_RESET,
                       rep.text[0] != '\0' ? rep.text : "empty payload");
             pthread_mutex_unlock(&self->io_mtx);
-        } else if (tracked_e2e || e2e_is_encrypted_blob(file_buf, (size_t)fsize)) {
+        } else if (tracked_e2e) {
             int e2e_ok = 0;
             unsigned char my_sk[E2E_SK_BYTES];
             pthread_mutex_lock(&self->mtx);
@@ -2370,30 +2416,44 @@ static int cli_handle_auth(DsCliClient *self, const char *line) {
             theme_id = 0;
         }
 
+        unsigned char pk[E2E_PK_BYTES];
+        unsigned char sk[E2E_SK_BYTES];
+        int e2e_ok = 0;
+        int e2e_failed = 0;
+        if (!is_dbg) {
+            if (e2e_load_or_create_keypair(name, pk, sk, NULL) == 0) {
+                e2e_ok = 1;
+            } else {
+                e2e_failed = 1;
+            }
+        }
+
         pthread_mutex_lock(&self->mtx);
+        self->session_gen++;
         self->my_id = rep.target_id;
         self->is_debug = is_dbg;
         self->theme_idx = theme_id;
         self->next_msg_id = 1;
+        self->file_count = 0;
+        self->msg_count = 0;
+        self->room_count = 0;
         snprintf(self->my_name, sizeof(self->my_name), "%.*s", MAX_NAME - 1, name);
         self->session_token = rep.session_token;
+        self->e2e_ready = e2e_ok;
+        if (e2e_ok) {
+            memcpy(self->my_pk, pk, E2E_PK_BYTES);
+            memcpy(self->my_sk, sk, E2E_SK_BYTES);
+        } else {
+            e2e_zero(self->my_pk, sizeof(self->my_pk));
+            e2e_zero(self->my_sk, sizeof(self->my_sk));
+        }
         pthread_mutex_unlock(&self->mtx);
 
-        if (!is_dbg) {
-            unsigned char pk[E2E_PK_BYTES];
-            unsigned char sk[E2E_SK_BYTES];
-            if (e2e_load_or_create_keypair(name, pk, sk, NULL) == 0) {
-                pthread_mutex_lock(&self->mtx);
-                memcpy(self->my_pk, pk, E2E_PK_BYTES);
-                memcpy(self->my_sk, sk, E2E_SK_BYTES);
-                self->e2e_ready = 1;
-                pthread_mutex_unlock(&self->mtx);
-
-                client_ipc_send_pubkey_set(self->conn, rep.target_id, rep.session_token, pk);
-            }
-            e2e_zero(pk, sizeof(pk));
-            e2e_zero(sk, sizeof(sk));
+        if (e2e_ok) {
+            client_ipc_send_pubkey_set(self->conn, rep.target_id, rep.session_token, pk);
         }
+        e2e_zero(pk, sizeof(pk));
+        e2e_zero(sk, sizeof(sk));
 
         pthread_mutex_lock(&self->io_mtx);
         ds_printf(CLR_GREEN "* %s as %s%s (id=%ld)\n" CLR_RESET,
@@ -2401,6 +2461,9 @@ static int cli_handle_auth(DsCliClient *self, const char *line) {
                   name,
                   is_dbg ? " [DEBUG]" : "",
                   rep.target_id);
+        if (e2e_failed) {
+            ds_printf(CLR_RED "! Warning: could not load/create E2EE keypair; E2EE disabled.\n" CLR_RESET);
+        }
         pthread_mutex_unlock(&self->io_mtx);
     } else {
         pthread_mutex_lock(&self->io_mtx);
@@ -2423,6 +2486,19 @@ static int cli_handle_dm(DsCliClient *self, char *line, char *sep) {
     *sep = '\0';
     const char *target_name = line;
     const char *text = sep + 1;
+
+    if (!is_valid_ident(target_name, MAX_NAME)) {
+        pthread_mutex_lock(&self->io_mtx);
+        ds_printf(CLR_RED "! Invalid recipient name\n" CLR_RESET);
+        pthread_mutex_unlock(&self->io_mtx);
+        return 0;
+    }
+    if (text[0] == '\0') {
+        pthread_mutex_lock(&self->io_mtx);
+        ds_printf(CLR_RED "! Message text cannot be empty\n" CLR_RESET);
+        pthread_mutex_unlock(&self->io_mtx);
+        return 0;
+    }
 
     if (strcmp(target_name, cur_name) == 0) {
         pthread_mutex_lock(&self->io_mtx);
@@ -2517,6 +2593,92 @@ DsCliClient *ds_cli_client_create(DsClientConn *conn, const struct server_config
     return self;
 }
 
+static int cli_read_line_poll(DsCliClient *self, char *inbuf, size_t inbuf_sz,
+                              size_t *inlen, int *stdin_eof,
+                              char *out, size_t out_sz, int *oversized_out) {
+    int skipping_long = 0;
+    *oversized_out = 0;
+
+    while (*self->running &&
+           !ds_conn_is_closed(self->conn) &&
+           !__atomic_load_n(&self->conn_lost, __ATOMIC_ACQUIRE)) {
+        char *nl = (*inlen > 0) ? memchr(inbuf, '\n', *inlen) : NULL;
+        if (nl != NULL) {
+            size_t linelen = (size_t)(nl - inbuf);
+            size_t consume = linelen + 1;
+            int was_oversized = skipping_long || (linelen >= out_sz);
+            if (!was_oversized) {
+                memcpy(out, inbuf, linelen);
+                out[linelen] = '\0';
+            }
+            size_t rem = *inlen - consume;
+            if (rem > 0) {
+                memmove(inbuf, nl + 1, rem);
+            }
+            e2e_zero(inbuf + rem, inbuf_sz - rem);
+            *inlen = rem;
+            if (was_oversized) {
+                *oversized_out = 1;
+            }
+            return 1;
+        }
+
+        if (*inlen >= inbuf_sz) {
+            skipping_long = 1;
+            e2e_zero(inbuf, inbuf_sz);
+            *inlen = 0;
+        }
+
+        if (*stdin_eof) {
+            if (skipping_long || *inlen >= out_sz) {
+                e2e_zero(inbuf, inbuf_sz);
+                *inlen = 0;
+                *oversized_out = 1;
+                return 1;
+            }
+            if (*inlen > 0) {
+                memcpy(out, inbuf, *inlen);
+                out[*inlen] = '\0';
+                e2e_zero(inbuf, inbuf_sz);
+                *inlen = 0;
+                return 1;
+            }
+            return 0;
+        }
+
+        struct pollfd pfd;
+        pfd.fd = STDIN_FILENO;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int prc = poll(&pfd, 1, 100);
+        if (prc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return 0;
+        }
+        if (prc == 0) {
+            continue;
+        }
+        if ((pfd.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) == 0) {
+            continue;
+        }
+        ssize_t n = read(STDIN_FILENO, inbuf + *inlen, inbuf_sz - *inlen);
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                continue;
+            }
+            return 0;
+        }
+        if (n == 0) {
+            *stdin_eof = 1;
+            continue;
+        }
+        *inlen += (size_t)n;
+    }
+    return 0;
+}
+
 int ds_cli_client_run(DsCliClient *self) {
     if (self == NULL) {
         return 1;
@@ -2537,9 +2699,23 @@ int ds_cli_client_run(DsCliClient *self) {
     print_client_banner(self);
     print_prompt(self);
 
+    char inbuf[8192];
+    memset(inbuf, 0, sizeof(inbuf));
+    size_t inlen = 0;
+    int stdin_eof = 0;
     char line[MAX_NAME + MAX_TEXT + 4];
-    while (*self->running && fgets(line, sizeof(line), stdin) != NULL) {
-        line[strcspn(line, "\n")] = '\0';
+    int oversized = 0;
+    while (cli_read_line_poll(self, inbuf, sizeof(inbuf), &inlen, &stdin_eof,
+                              line, sizeof(line), &oversized)) {
+        if (oversized) {
+            e2e_zero(line, sizeof(line));
+            pthread_mutex_lock(&self->io_mtx);
+            ds_printf(CLR_RED "! Input line too long (max %zu bytes)\n" CLR_RESET,
+                      sizeof(line) - 2);
+            pthread_mutex_unlock(&self->io_mtx);
+            print_prompt(self);
+            continue;
+        }
         if (line[0] == '\0') {
             print_prompt(self);
             continue;
@@ -2599,7 +2775,9 @@ int ds_cli_client_run(DsCliClient *self) {
             long cur_id = self->my_id;
             pthread_mutex_unlock(&self->mtx);
             if (cur_id > 0) {
-                send_logout(self);
+                e2e_zero(line, sizeof(line));
+    e2e_zero(inbuf, sizeof(inbuf));
+    send_logout(self);
                 pthread_mutex_lock(&self->io_mtx);
                 ds_printf(CLR_YELLOW "* Logged out\n" CLR_RESET);
                 pthread_mutex_unlock(&self->io_mtx);
@@ -2628,6 +2806,8 @@ int ds_cli_client_run(DsCliClient *self) {
         print_prompt(self);
     }
 
+    e2e_zero(line, sizeof(line));
+    e2e_zero(inbuf, sizeof(inbuf));
     send_logout(self);
     *self->running = 0;
     ds_conn_close(self->conn);

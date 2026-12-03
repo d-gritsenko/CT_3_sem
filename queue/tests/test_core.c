@@ -8,6 +8,7 @@
 #include "common/wire.h"
 #include "server/db.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -716,12 +717,131 @@ static void test_tls_helpers(void) {
     }
 }
 
+struct tofu_race_arg {
+    int tid;
+    unsigned char pk[E2E_PK_BYTES];
+    int failed;
+};
+
+static void *tofu_race_worker(void *arg) {
+    struct tofu_race_arg *a = (struct tofu_race_arg *)arg;
+    for (int iter = 0; iter < 15; iter++) {
+        char peer[32];
+        snprintf(peer, sizeof(peer), "rpeer_%d_%d", a->tid, iter % 5);
+        int st = e2e_tofu_verify_for("tofu-race.example:9444", "alice", peer, a->pk);
+        if (st == E2E_TOFU_MISMATCH) {
+            if (e2e_tofu_trust_for("tofu-race.example:9444", "alice", peer, a->pk) != 0) {
+                a->failed = 1;
+                return NULL;
+            }
+        } else if (st < 0) {
+            a->failed = 1;
+            return NULL;
+        }
+        if (e2e_tofu_trust_for("tofu-race.example:9444", "alice", peer, a->pk) != 0) {
+            a->failed = 1;
+            return NULL;
+        }
+        if (e2e_tofu_verify_for("tofu-race.example:9444", "alice", peer, a->pk) != E2E_TOFU_MATCH) {
+            a->failed = 1;
+            return NULL;
+        }
+    }
+    return NULL;
+}
+
+static void test_concurrent_tofu_and_keyfile_guard(void) {
+    ASSERT_EQ_INT(e2e_init(), 0);
+    const char *prev_home = getenv("HOME");
+    char *saved_home = (prev_home != NULL) ? strdup(prev_home) : NULL;
+
+    char home_tmpl[] = "/tmp/ds_tofu_home_XXXXXX";
+    char *tmp_home = mkdtemp(home_tmpl);
+    ASSERT_TRUE(tmp_home != NULL);
+    if (tmp_home == NULL) {
+        free(saved_home);
+        return;
+    }
+    setenv("HOME", tmp_home, 1);
+
+    /* Corrupted existing keyfile must fail without being overwritten */
+    char ds_dir[256];
+    char key_path[1152];
+    snprintf(ds_dir, sizeof(ds_dir), "%s/.deepspeak", tmp_home);
+    ASSERT_EQ_INT(ds_build_user_data_paths("corrupt_user", "key", 1,
+                                           key_path, sizeof(key_path), NULL, 0), 0);
+    FILE *kf = fopen(key_path, "wb");
+    ASSERT_TRUE(kf != NULL);
+    if (kf != NULL) {
+        fputs("corrupt-key-material", kf);
+        fclose(kf);
+        chmod(key_path, 0600);
+    }
+
+    unsigned char pk[E2E_PK_BYTES], sk[E2E_SK_BYTES];
+    int created = 1;
+    ASSERT_EQ_INT(e2e_load_or_create_keypair("corrupt_user", pk, sk, &created), -1);
+    ASSERT_EQ_INT(created, 0);
+
+    char check_buf[64] = "";
+    FILE *rf = fopen(key_path, "rb");
+    ASSERT_TRUE(rf != NULL);
+    if (rf != NULL) {
+        size_t nr = fread(check_buf, 1, sizeof(check_buf) - 1, rf);
+        check_buf[nr] = '\0';
+        fclose(rf);
+    }
+    ASSERT_STREQ(check_buf, "corrupt-key-material");
+    unlink(key_path);
+
+    /* Concurrent TOFU verify/trust calls across 4 threads must stay consistent */
+    struct tofu_race_arg args[4];
+    pthread_t th[4];
+    for (int t = 0; t < 4; t++) {
+        memset(&args[t], 0, sizeof(args[t]));
+        args[t].tid = t;
+        for (int b = 0; b < E2E_PK_BYTES; b++) {
+            args[t].pk[b] = (unsigned char)(0x20 + t * 13 + b);
+        }
+        ASSERT_EQ_INT(pthread_create(&th[t], NULL, tofu_race_worker, &args[t]), 0);
+    }
+    for (int t = 0; t < 4; t++) {
+        pthread_join(th[t], NULL);
+        ASSERT_EQ_INT(args[t].failed, 0);
+    }
+    for (int t = 0; t < 4; t++) {
+        for (int p = 0; p < 5; p++) {
+            char peer[32];
+            snprintf(peer, sizeof(peer), "rpeer_%d_%d", t, p);
+            ASSERT_EQ_INT(e2e_tofu_verify_for("tofu-race.example:9444", "alice", peer, args[t].pk),
+                          E2E_TOFU_MATCH);
+        }
+    }
+
+    char tofu_file[320];
+    char lock_file[320];
+    snprintf(tofu_file, sizeof(tofu_file), "%s/tofu.db", ds_dir);
+    snprintf(lock_file, sizeof(lock_file), "%s/tofu.db.lock", ds_dir);
+    unlink(tofu_file);
+    unlink(lock_file);
+    rmdir(ds_dir);
+    rmdir(tmp_home);
+
+    if (saved_home != NULL) {
+        setenv("HOME", saved_home, 1);
+        free(saved_home);
+    } else {
+        unsetenv("HOME");
+    }
+}
+
 int main(void) {
     test_protocol_helpers();
     test_config_and_crypto();
     test_database_oop();
     test_wire_framing();
     test_tls_helpers();
+    test_concurrent_tofu_and_keyfile_guard();
 
     printf("DeepSpeak unit tests: %d assertions, %d failed.\n", g_tests_run, g_tests_failed);
     return (g_tests_failed == 0) ? 0 : 1;

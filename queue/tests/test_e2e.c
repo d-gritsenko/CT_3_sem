@@ -8,7 +8,9 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -91,6 +93,32 @@ static int auth_user(DsClientConn *conn, int32_t cmd, const char *name, const ch
     *out_id = rep.target_id;
     *out_tok = rep.session_token;
     return 0;
+}
+
+struct tls_req_stress_arg {
+    DsClientConn *conn;
+    long user_id;
+    uint64_t tok;
+    int failed;
+};
+
+static void *tls_req_stress_worker(void *arg) {
+    struct tls_req_stress_arg *a = (struct tls_req_stress_arg *)arg;
+    for (int i = 0; i < 15; i++) {
+        struct qmsg req, rep;
+        memset(&req, 0, sizeof(req));
+        req.cmd = CMD_WHO;
+        req.sender_id = a->user_id;
+        req.session_token = a->tok;
+        uint8_t *pay = NULL;
+        if (ds_conn_request(a->conn, &req, NULL, &rep, &pay, 3000) < 0 || rep.target_id < 0) {
+            free(pay);
+            a->failed = 1;
+            return NULL;
+        }
+        free(pay);
+    }
+    return NULL;
 }
 
 int main(void) {
@@ -552,7 +580,37 @@ int main(void) {
     free(tpay);
     g_checks++;
 
-    /* 17. Malformed short fingerprint in known_certs must trigger mismatch safely without OOB read */
+    /* 17b. Concurrent multi-thread requests over single-owner TLS connection */
+    {
+        struct tls_req_stress_arg sargs[2];
+        pthread_t sth[2];
+        for (int i = 0; i < 2; i++) {
+            sargs[i].conn = c_alice;
+            sargs[i].user_id = id_a;
+            sargs[i].tok = tok_a;
+            sargs[i].failed = 0;
+            if (pthread_create(&sth[i], NULL, tls_req_stress_worker, &sargs[i]) != 0) {
+                fprintf(stderr, "FAIL: pthread_create tls stress\n");
+                goto cleanup;
+            }
+        }
+        struct tls_req_stress_arg m_arg = { c_alice, id_a, tok_a, 0 };
+        tls_req_stress_worker(&m_arg);
+        for (int i = 0; i < 2; i++) {
+            pthread_join(sth[i], NULL);
+            if (sargs[i].failed) {
+                fprintf(stderr, "FAIL: concurrent TLS worker request failed\n");
+                goto cleanup;
+            }
+        }
+        if (m_arg.failed) {
+            fprintf(stderr, "FAIL: main thread concurrent TLS request failed\n");
+            goto cleanup;
+        }
+    }
+    g_checks++;
+
+    /* 18. Malformed short fingerprint in known_certs must trigger mismatch safely without OOB read */
     char kc_path[512];
     snprintf(kc_path, sizeof(kc_path), "%s/.deepspeak/server.known_certs", home_dir);
     FILE *kcf = fopen(kc_path, "w");
@@ -573,6 +631,105 @@ int main(void) {
     }
     g_checks++;
 
+    /* 19. CLI client rejects oversized input line and exits quickly on arbiter shutdown even with stdin open */
+    int cli_in[2] = { -1, -1 };
+    int cli_out[2] = { -1, -1 };
+    if (pipe(cli_in) == 0 && pipe(cli_out) == 0) {
+        pid_t cli_pid = fork();
+        if (cli_pid == 0) {
+            dup2(cli_in[0], STDIN_FILENO);
+            dup2(cli_out[1], STDOUT_FILENO);
+            dup2(cli_out[1], STDERR_FILENO);
+            close(cli_in[0]);
+            close(cli_in[1]);
+            close(cli_out[0]);
+            close(cli_out[1]);
+            execl("./bin/extraq", "extraq", "client", (char *)NULL);
+            _exit(127);
+        }
+        close(cli_in[0]);
+        close(cli_out[1]);
+
+        if (cli_pid > 0) {
+            int fl = fcntl(cli_out[0], F_GETFL, 0);
+            if (fl >= 0) {
+                fcntl(cli_out[0], F_SETFL, fl | O_NONBLOCK);
+            }
+
+            char long_line[1400];
+            memset(long_line, 'x', sizeof(long_line) - 2);
+            long_line[sizeof(long_line) - 2] = '\n';
+            long_line[sizeof(long_line) - 1] = '\0';
+            ssize_t wr = write(cli_in[1], long_line, sizeof(long_line) - 1);
+            (void)wr;
+
+            char out_acc[4096];
+            size_t out_len = 0;
+            int saw_long_err = 0;
+            for (int i = 0; i < 40; i++) {
+                char buf[512];
+                ssize_t nr = read(cli_out[0], buf, sizeof(buf));
+                if (nr > 0) {
+                    size_t cp = (size_t)nr;
+                    if (out_len + cp >= sizeof(out_acc)) {
+                        cp = sizeof(out_acc) - 1 - out_len;
+                    }
+                    if (cp > 0) {
+                        memcpy(out_acc + out_len, buf, cp);
+                        out_len += cp;
+                        out_acc[out_len] = '\0';
+                    }
+                    if (strstr(out_acc, "Input line too long") != NULL) {
+                        saw_long_err = 1;
+                        break;
+                    }
+                }
+                struct timespec ts = { 0, 50000000L };
+                nanosleep(&ts, NULL);
+            }
+            if (!saw_long_err) {
+                kill(cli_pid, SIGKILL);
+                waitpid(cli_pid, NULL, 0);
+                close(cli_in[1]);
+                close(cli_out[0]);
+                fprintf(stderr, "FAIL: CLI did not report oversized line guard\n");
+                goto cleanup;
+            }
+
+            /* Close connections cleanly, stop arbiter while keeping CLI stdin open */
+            ds_conn_destroy(c_eve); c_eve = NULL;
+            ds_conn_destroy(c_bob); c_bob = NULL;
+            ds_conn_destroy(c_alice); c_alice = NULL;
+            kill(srv_pid, SIGTERM);
+            waitpid(srv_pid, NULL, 0);
+            srv_pid = -1;
+
+            int cli_exited = 0;
+            for (int i = 0; i < 40; i++) {
+                int st = 0;
+                pid_t wp = waitpid(cli_pid, &st, WNOHANG);
+                if (wp == cli_pid) {
+                    cli_exited = 1;
+                    break;
+                }
+                struct timespec ts = { 0, 50000000L };
+                nanosleep(&ts, NULL);
+            }
+            close(cli_in[1]);
+            close(cli_out[0]);
+            if (!cli_exited) {
+                kill(cli_pid, SIGKILL);
+                waitpid(cli_pid, NULL, 0);
+                fprintf(stderr, "FAIL: CLI hung on open stdin after arbiter stopped\n");
+                goto cleanup;
+            }
+            g_checks++;
+        } else {
+            close(cli_in[1]);
+            close(cli_out[0]);
+        }
+    }
+
     rc = 0;
     printf("DeepSpeak E2E integration tests: %d checks passed.\n", g_checks);
 
@@ -581,8 +738,10 @@ cleanup:
     if (c_eve) ds_conn_destroy(c_eve);
     if (c_bob) ds_conn_destroy(c_bob);
     if (c_alice) ds_conn_destroy(c_alice);
-    kill(srv_pid, SIGTERM);
-    waitpid(srv_pid, NULL, 0);
+    if (srv_pid > 0) {
+        kill(srv_pid, SIGTERM);
+        waitpid(srv_pid, NULL, 0);
+    }
     rm_tree_best_effort(tmp);
     return rc;
 }

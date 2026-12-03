@@ -418,18 +418,18 @@ void *recv_worker(void *arg) {
     DsGuiApp *app = (DsGuiApp *)arg;
     struct qmsg msg;
 
-    while (app->running) {
+    while (app->running && !app->conn_lost) {
         int rrc = ds_conn_recv_event(app->conn, &msg, NULL, 100);
         if (rrc == 0) {
             continue;
         }
         if (rrc < 0) {
-            if (app->running) {
+            if (app->running &&
+                !__atomic_exchange_n(&app->conn_lost, 1, __ATOMIC_SEQ_CST)) {
                 struct ui_event *ev = ui_event_new(app, EV_LOST);
                 if (ev != NULL) {
                     g_idle_add(ui_handle_event, ev);
                 }
-                app->running = 0;
             }
             break;
         }
@@ -577,7 +577,7 @@ void *heartbeat_worker(void *arg) {
     long last_room_count = -1;
     char *last_room_list = NULL;
 
-    while (app->running) {
+    while (app->running && !app->conn_lost) {
         usleep(100000);
         hb_ticks++;
         poll_ticks++;
@@ -600,7 +600,14 @@ void *heartbeat_worker(void *arg) {
         if (hb_ticks >= app->srv_cfg.heartbeat_interval * 10) {
             hb_ticks = 0;
             if (client_ipc_send_heartbeat(app->conn, my_id, my_tok) < 0) {
-                app->running = 0;
+                if (app->running &&
+                    !__atomic_exchange_n(&app->conn_lost, 1, __ATOMIC_SEQ_CST)) {
+                    struct ui_event *ev = ui_event_new(app, EV_LOST);
+                    if (ev != NULL) {
+                        g_idle_add(ui_handle_event, ev);
+                    }
+                }
+                ds_conn_close(app->conn);
                 break;
             }
         }

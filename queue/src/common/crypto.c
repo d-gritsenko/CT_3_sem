@@ -5,12 +5,16 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <sodium.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+static pthread_mutex_t g_e2e_tofu_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 static int read_exact(int fd, unsigned char *buf, size_t len) {
     size_t got = 0;
@@ -68,12 +72,16 @@ int e2e_load_or_create_keypair(const char *username,
         return -1;
     }
 
-    int fd = open(key_path, O_RDONLY);
-    if (fd >= 0) {
+    int fd = open(key_path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) {
+        if (errno != ENOENT) {
+            return -1;
+        }
+    } else {
         struct stat st;
         unsigned char raw[E2E_PK_BYTES + E2E_SK_BYTES];
         int ok = 0;
-        if (fstat(fd, &st) == 0 &&
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
             st.st_size == (off_t)(E2E_PK_BYTES + E2E_SK_BYTES) &&
             read_exact(fd, raw, sizeof(raw)) == 0) {
             unsigned char derived[E2E_PK_BYTES];
@@ -86,11 +94,11 @@ int e2e_load_or_create_keypair(const char *username,
             sodium_memzero(derived, sizeof(derived));
         }
         sodium_memzero(raw, sizeof(raw));
-        close(fd);
         if (ok) {
-            chmod(key_path, 0600);
-            return 0;
+            fchmod(fd, 0600);
         }
+        close(fd);
+        return ok ? 0 : -1;
     }
 
     crypto_box_keypair(pk, sk);
@@ -99,7 +107,13 @@ int e2e_load_or_create_keypair(const char *username,
     memcpy(out_raw, pk, E2E_PK_BYTES);
     memcpy(out_raw + E2E_PK_BYTES, sk, E2E_SK_BYTES);
 
-    int wfd = open(tmp_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    char tmpl[1176];
+    int tn = snprintf(tmpl, sizeof(tmpl), "%s.tmp.XXXXXX", key_path);
+    if (tn < 0 || (size_t)tn >= sizeof(tmpl)) {
+        sodium_memzero(out_raw, sizeof(out_raw));
+        return -1;
+    }
+    int wfd = mkstemp(tmpl);
     if (wfd < 0) {
         sodium_memzero(out_raw, sizeof(out_raw));
         return -1;
@@ -109,8 +123,8 @@ int e2e_load_or_create_keypair(const char *username,
     int cr = close(wfd);
     sodium_memzero(out_raw, sizeof(out_raw));
 
-    if (wr != 0 || cr != 0 || rename(tmp_path, key_path) != 0) {
-        unlink(tmp_path);
+    if (wr != 0 || cr != 0 || rename(tmpl, key_path) != 0) {
+        unlink(tmpl);
         return -1;
     }
     if (was_created != NULL) {
@@ -396,19 +410,66 @@ static void build_tofu_ext(const char *server_id, char *ext_out, size_t ext_sz) 
     sodium_memzero(hash, sizeof(hash));
 }
 
-static int e2e_tofu_save_key(const char *server_id, const char *my_user,
-                             const char *peer, const char *hex) {
+static int e2e_tofu_op(const char *server_id, const char *my_user,
+                       const char *peer, const char *hex, int force_replace) {
     char ext[64];
     build_tofu_ext(server_id, ext, sizeof(ext));
     char path[1152];
-    char tmp_path[1168];
-    if (ds_build_user_data_paths(my_user, ext, 1,
-                                 path, sizeof(path), tmp_path, sizeof(tmp_path)) != 0) {
+    if (ds_build_user_data_paths(my_user, ext, 1, path, sizeof(path), NULL, 0) != 0) {
         return -1;
     }
 
-    int wfd = open(tmp_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    char lock_path[1176];
+    int ln = snprintf(lock_path, sizeof(lock_path), "%s.lock", path);
+    if (ln < 0 || (size_t)ln >= sizeof(lock_path)) {
+        return -1;
+    }
+
+    pthread_mutex_lock(&g_e2e_tofu_mtx);
+    int lfd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (lfd >= 0) {
+        fchmod(lfd, 0600);
+        while (flock(lfd, LOCK_EX) < 0 && errno == EINTR) {}
+    }
+
+    int status = E2E_TOFU_NEW;
+    if (!force_replace) {
+        FILE *fp = fopen(path, "r");
+        if (fp != NULL) {
+            char line[256];
+            while (fgets(line, sizeof(line), fp) != NULL) {
+                line[strcspn(line, "\r\n")] = '\0';
+                char *eq = strchr(line, '=');
+                if (eq == NULL) {
+                    continue;
+                }
+                *eq = '\0';
+                if (strcmp(line, peer) == 0) {
+                    status = (strcmp(eq + 1, hex) == 0) ? E2E_TOFU_MATCH : E2E_TOFU_MISMATCH;
+                    break;
+                }
+            }
+            fclose(fp);
+        }
+        if (status == E2E_TOFU_MATCH || status == E2E_TOFU_MISMATCH) {
+            if (lfd >= 0) {
+                flock(lfd, LOCK_UN);
+                close(lfd);
+            }
+            pthread_mutex_unlock(&g_e2e_tofu_mtx);
+            return status;
+        }
+    }
+
+    char tmpl[1176];
+    int tn = snprintf(tmpl, sizeof(tmpl), "%s.tmp.XXXXXX", path);
+    int wfd = (tn > 0 && (size_t)tn < sizeof(tmpl)) ? mkstemp(tmpl) : -1;
     if (wfd < 0) {
+        if (lfd >= 0) {
+            flock(lfd, LOCK_UN);
+            close(lfd);
+        }
+        pthread_mutex_unlock(&g_e2e_tofu_mtx);
         return -1;
     }
     fchmod(wfd, 0600);
@@ -416,7 +477,12 @@ static int e2e_tofu_save_key(const char *server_id, const char *my_user,
     FILE *out = fdopen(wfd, "w");
     if (out == NULL) {
         close(wfd);
-        unlink(tmp_path);
+        unlink(tmpl);
+        if (lfd >= 0) {
+            flock(lfd, LOCK_UN);
+            close(lfd);
+        }
+        pthread_mutex_unlock(&g_e2e_tofu_mtx);
         return -1;
     }
 
@@ -444,11 +510,19 @@ static int e2e_tofu_save_key(const char *server_id, const char *my_user,
     if (fclose(out) != 0) {
         ok = 0;
     }
-    if (!ok || rename(tmp_path, path) != 0) {
-        unlink(tmp_path);
-        return -1;
+    if (!ok || rename(tmpl, path) != 0) {
+        unlink(tmpl);
+        status = -1;
+    } else {
+        status = force_replace ? 0 : E2E_TOFU_NEW;
     }
-    return 0;
+
+    if (lfd >= 0) {
+        flock(lfd, LOCK_UN);
+        close(lfd);
+    }
+    pthread_mutex_unlock(&g_e2e_tofu_mtx);
+    return status;
 }
 
 int e2e_tofu_verify_for(const char *server_id,
@@ -458,39 +532,9 @@ int e2e_tofu_verify_for(const char *server_id,
     if (!ds_is_safe_user_filename(peer) || peer_pk == NULL) {
         return -1;
     }
-    char ext[64];
-    build_tofu_ext(server_id, ext, sizeof(ext));
-    char path[1152];
-    if (ds_build_user_data_paths(my_user, ext, 0,
-                                 path, sizeof(path), NULL, 0) != 0) {
-        return -1;
-    }
     char hex[E2E_PK_HEX_SIZE];
     e2e_pk_to_hex(peer_pk, hex);
-
-    FILE *fp = fopen(path, "r");
-    if (fp != NULL) {
-        char line[256];
-        while (fgets(line, sizeof(line), fp) != NULL) {
-            line[strcspn(line, "\r\n")] = '\0';
-            char *eq = strchr(line, '=');
-            if (eq == NULL) {
-                continue;
-            }
-            *eq = '\0';
-            if (strcmp(line, peer) == 0) {
-                int match = (strcmp(eq + 1, hex) == 0);
-                fclose(fp);
-                return match ? E2E_TOFU_MATCH : E2E_TOFU_MISMATCH;
-            }
-        }
-        fclose(fp);
-    }
-
-    if (e2e_tofu_save_key(server_id, my_user, peer, hex) != 0) {
-        return -1;
-    }
-    return E2E_TOFU_NEW;
+    return e2e_tofu_op(server_id, my_user, peer, hex, 0);
 }
 
 int e2e_tofu_trust_for(const char *server_id,
@@ -502,7 +546,7 @@ int e2e_tofu_trust_for(const char *server_id,
     }
     char hex[E2E_PK_HEX_SIZE];
     e2e_pk_to_hex(peer_pk, hex);
-    return e2e_tofu_save_key(server_id, my_user, peer, hex);
+    return e2e_tofu_op(server_id, my_user, peer, hex, 1);
 }
 
 int e2e_tofu_verify(const char *my_user,

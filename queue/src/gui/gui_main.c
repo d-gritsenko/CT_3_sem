@@ -43,6 +43,8 @@ void ui_set_connected_state(DsGuiApp *app, int connected, const char *name, long
         }
         ui_switch_dialog(app, "", 0, 0);
     } else {
+        __atomic_fetch_add(&app->auth_gen, 1, __ATOMIC_SEQ_CST);
+        ds_gui_img_queue_clear(app);
         if (app->w.menu_popover != NULL) {
             gtk_popover_popdown(GTK_POPOVER(app->w.menu_popover));
         }
@@ -142,6 +144,7 @@ static void do_auth(DsGuiApp *app, int is_login) {
             saved_theme = 0;
         }
 
+        __atomic_fetch_add(&app->auth_gen, 1, __ATOMIC_SEQ_CST);
         pthread_mutex_lock(&app->mtx);
         app->my_id = rep.target_id;
         app->is_debug = is_dbg;
@@ -175,6 +178,8 @@ static void do_auth(DsGuiApp *app, int is_login) {
                 pthread_mutex_unlock(&app->mtx);
 
                 client_ipc_send_pubkey_set(app->conn, rep.target_id, rep.session_token, pk);
+            } else {
+                ui_append_error(app, "Failed to load/create E2EE keypair; encrypted messages cannot be decrypted.");
             }
             e2e_zero(pk, sizeof(pk));
             e2e_zero(sk, sizeof(sk));
