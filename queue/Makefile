@@ -10,6 +10,7 @@ BIN_DIR = bin
 EXTRAQ_BIN = $(BIN_DIR)/extraq
 GUI_BIN = $(BIN_DIR)/gui_client
 TEST_BIN = $(BUILD_DIR)/test_core
+TEST_E2E_BIN = $(BUILD_DIR)/test_e2e
 
 COMMON_SRCS = \
 	src/common/config.c \
@@ -45,12 +46,24 @@ TEST_SRCS = \
 	src/server/db.c \
 	tests/test_core.c
 
+TEST_E2E_SRCS = \
+	src/common/config.c \
+	src/common/crypto.c \
+	src/common/client_ipc.c \
+	src/common/log_util.c \
+	src/common/tls_util.c \
+	src/common/wire.c \
+	tests/test_e2e.c
+
 EXTRAQ_OBJS = $(patsubst src/%.c,$(BUILD_DIR)/extraq/%.o,$(EXTRAQ_SRCS))
 GUI_OBJS = $(patsubst src/%.c,$(BUILD_DIR)/gui/%.o,$(GUI_ALL_SRCS))
 TEST_OBJS = \
 	$(patsubst src/%.c,$(BUILD_DIR)/test/%.o,$(filter src/%,$(TEST_SRCS))) \
 	$(patsubst tests/%.c,$(BUILD_DIR)/test/%.o,$(filter tests/%,$(TEST_SRCS)))
-DEPS = $(EXTRAQ_OBJS:.o=.d) $(GUI_OBJS:.o=.d) $(TEST_OBJS:.o=.d)
+TEST_E2E_OBJS = \
+	$(patsubst src/%.c,$(BUILD_DIR)/e2e/%.o,$(filter src/%,$(TEST_E2E_SRCS))) \
+	$(patsubst tests/%.c,$(BUILD_DIR)/e2e/%.o,$(filter tests/%,$(TEST_E2E_SRCS)))
+DEPS = $(EXTRAQ_OBJS:.o=.d) $(GUI_OBJS:.o=.d) $(TEST_OBJS:.o=.d) $(TEST_E2E_OBJS:.o=.d)
 
 PREFIX ?= /usr/local
 BINDIR = $(PREFIX)/bin
@@ -58,7 +71,7 @@ SYSCONFDIR = /etc/deepspeak
 STATEDIR = /var/lib/deepspeak
 UNITDIR = /etc/systemd/system
 
-.PHONY: all extraq gui test sanitize clean install uninstall
+.PHONY: all extraq gui test test-e2e sanitize clean install uninstall
 
 all: $(EXTRAQ_BIN) $(GUI_BIN)
 
@@ -69,21 +82,32 @@ gui: $(GUI_BIN)
 test: $(TEST_BIN)
 	./$(TEST_BIN)
 
+test-e2e: $(EXTRAQ_BIN) $(TEST_E2E_BIN)
+	./$(TEST_E2E_BIN)
+
 sanitize:
 	$(CC) -O1 -g -Wall -Wextra -std=c11 -pthread -Iinclude -fsanitize=address,undefined $(TEST_SRCS) -o $(BUILD_DIR)/test_asan -lsqlite3 -lsodium -lssl -lcrypto
 	./$(BUILD_DIR)/test_asan
 
 $(EXTRAQ_BIN): $(EXTRAQ_OBJS)
 	@mkdir -p $(dir $@)
+	@chmod 0755 $(BUILD_DIR) $(BIN_DIR)
 	$(CC) $(CFLAGS) $(LDFLAGS) $(EXTRAQ_OBJS) -o $@ -lsqlite3 -lsodium -lssl -lcrypto
+	@chmod 0755 $@
 
 $(GUI_BIN): $(GUI_OBJS)
 	@mkdir -p $(dir $@)
+	@chmod 0755 $(BUILD_DIR) $(BIN_DIR)
 	$(CC) $(CFLAGS) $(LDFLAGS) $(GUI_OBJS) -o $@ $(GTK_LIBS) -lsodium -lssl -lcrypto
+	@chmod 0755 $@
 
 $(TEST_BIN): $(TEST_OBJS)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(LDFLAGS) $(TEST_OBJS) -o $@ -lsqlite3 -lsodium -lssl -lcrypto
+
+$(TEST_E2E_BIN): $(TEST_E2E_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(LDFLAGS) $(TEST_E2E_OBJS) -o $@ -lsodium -lssl -lcrypto
 
 $(BUILD_DIR)/extraq/%.o: src/%.c
 	@mkdir -p $(dir $@)
@@ -98,6 +122,14 @@ $(BUILD_DIR)/test/%.o: src/%.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/test/%.o: tests/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/e2e/%.o: src/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/e2e/%.o: tests/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 

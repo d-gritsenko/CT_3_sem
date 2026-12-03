@@ -1,6 +1,7 @@
 [Unit]
-Description=DeepSpeak Local AF_UNIX Messenger Arbiter
-After=local-fs.target
+Description=DeepSpeak Messenger Arbiter (AF_UNIX & TLS 1.3 TCP)
+After=network-online.target local-fs.target
+Wants=network-online.target
 
 [Service]
 Type=simple

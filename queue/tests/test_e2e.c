@@ -1,0 +1,446 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "common/client_ipc.h"
+#include "common/config.h"
+#include "common/crypto.h"
+#include "common/protocol.h"
+#include "common/tls_util.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int g_checks = 0;
+static int g_fails = 0;
+
+#define E2E_ASSERT(cond)                                                       \
+    do {                                                                       \
+        g_checks++;                                                            \
+        if (!(cond)) {                                                         \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);    \
+            g_fails++;                                                         \
+            return 1;                                                          \
+        }                                                                      \
+    } while (0)
+
+static int pick_ephemeral_port(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return -1;
+    }
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    socklen_t len = sizeof(addr);
+    if (getsockname(fd, (struct sockaddr *)&addr, &len) != 0) {
+        close(fd);
+        return -1;
+    }
+    int port = (int)ntohs(addr.sin_port);
+    close(fd);
+    return port;
+}
+
+static int file_exists(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0;
+}
+
+static void rm_tree_best_effort(const char *dir) {
+    char cmd[512];
+    int n = snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+    if (n > 0 && (size_t)n < sizeof(cmd)) {
+        int rc = system(cmd);
+        (void)rc;
+    }
+}
+
+static int auth_user(DsClientConn *conn, int32_t cmd, const char *name, const char *pass,
+                     long *out_id, uint64_t *out_tok) {
+    struct qmsg req;
+    memset(&req, 0, sizeof(req));
+    req.cmd = cmd;
+    snprintf(req.name, sizeof(req.name), "%.*s", MAX_NAME - 1, name);
+    snprintf(req.text, sizeof(req.text), "%.*s", MAX_PASS - 1, pass);
+
+    struct qmsg rep;
+    uint8_t *pay = NULL;
+    if (ds_conn_request(conn, &req, NULL, &rep, &pay, 5000) < 0) {
+        free(pay);
+        return -1;
+    }
+    free(pay);
+    if (rep.target_id <= 0) {
+        return -1;
+    }
+    *out_id = rep.target_id;
+    *out_tok = rep.session_token;
+    return 0;
+}
+
+int main(void) {
+    signal(SIGPIPE, SIG_IGN);
+    if (e2e_init() != 0 || ds_tls_init() != 0) {
+        fprintf(stderr, "crypto/tls init failed\n");
+        return 1;
+    }
+
+    int port = pick_ephemeral_port();
+    E2E_ASSERT(port > 0);
+
+    char tmpl[] = "/tmp/ds_test_e2e_XXXXXX";
+    char *tmp = mkdtemp(tmpl);
+    E2E_ASSERT(tmp != NULL);
+
+    char srv_dir[256];
+    char home_dir[256];
+    char conf_path[512];
+    char sock_path[512];
+    char lock_path[512];
+    char crt_path[512];
+    char key_path[512];
+    snprintf(srv_dir, sizeof(srv_dir), "%s/srv", tmp);
+    snprintf(home_dir, sizeof(home_dir), "%s/home", tmp);
+    snprintf(conf_path, sizeof(conf_path), "%s/ds.conf", tmp);
+    snprintf(sock_path, sizeof(sock_path), "%s/ds.sock", srv_dir);
+    snprintf(lock_path, sizeof(lock_path), "%s/ds.lock", srv_dir);
+    snprintf(crt_path, sizeof(crt_path), "%s/server.crt", srv_dir);
+    snprintf(key_path, sizeof(key_path), "%s/server.key", srv_dir);
+
+    E2E_ASSERT(mkdir(srv_dir, 0700) == 0);
+    E2E_ASSERT(mkdir(home_dir, 0700) == 0);
+
+    FILE *cf = fopen(conf_path, "w");
+    E2E_ASSERT(cf != NULL);
+    fprintf(cf,
+            "socket_path = %s\n"
+            "lock_path = %s\n"
+            "db_path = %s/ds.db\n"
+            "log_path = %s/ds.log\n"
+            "uploads_dir = %s/uploads\n"
+            "backlog_file = %s/backlog.bin\n"
+            "tcp_bind = 127.0.0.1\n"
+            "tcp_port = %d\n"
+            "tcp_tls = 1\n"
+            "allow_debug_users = 0\n"
+            "seed_demo_users = 0\n",
+            sock_path, lock_path, srv_dir, srv_dir, srv_dir, srv_dir, port);
+    fclose(cf);
+
+    setenv("HOME", home_dir, 1);
+    setenv("DEEPSPEAK_CONF", conf_path, 1);
+
+    pid_t srv_pid = fork();
+    E2E_ASSERT(srv_pid >= 0);
+    if (srv_pid == 0) {
+        execl("./bin/extraq", "extraq", "arbiter", (char *)NULL);
+        _exit(127);
+    }
+
+    int ready = 0;
+    for (int i = 0; i < 60; i++) {
+        if (file_exists(lock_path) && file_exists(sock_path) && file_exists(crt_path)) {
+            ready = 1;
+            break;
+        }
+        struct timespec ts = { 0, 50000000L };
+        nanosleep(&ts, NULL);
+    }
+    if (!ready) {
+        kill(srv_pid, SIGTERM);
+        waitpid(srv_pid, NULL, 0);
+        rm_tree_best_effort(tmp);
+        fprintf(stderr, "arbiter did not become ready\n");
+        return 1;
+    }
+
+    int rc = 1;
+    DsClientConn *c_alice = NULL;
+    DsClientConn *c_bob = NULL;
+    DsClientConn *c_eve = NULL;
+    DsClientConn *c_plain = NULL;
+
+    char tls_ep[128];
+    char plain_ep[128];
+    char unix_ep[540];
+    snprintf(tls_ep, sizeof(tls_ep), "tls://127.0.0.1:%d", port);
+    snprintf(plain_ep, sizeof(plain_ep), "tcp://127.0.0.1:%d", port);
+    snprintf(unix_ep, sizeof(unix_ep), "unix://%s", sock_path);
+
+    struct stat key_st;
+    if (stat(key_path, &key_st) != 0 || (key_st.st_mode & 0777) != 0600) {
+        fprintf(stderr, "FAIL: server.key mode expected 0600\n");
+        goto cleanup;
+    }
+
+    /* 1. Wrong TLS pin must fail */
+    struct ds_tls_client_opts bad_opts;
+    memset(&bad_opts, 0, sizeof(bad_opts));
+    bad_opts.pin_hex = "0000000000000000000000000000000000000000000000000000000000000000";
+    if (ds_conn_connect_tls(tls_ep, 3000, &bad_opts) != NULL) {
+        fprintf(stderr, "FAIL: wrong pin accepted\n");
+        goto cleanup;
+    }
+    g_checks++;
+
+    /* 2. Alice connects over TLS 1.3 (TOFU new pin) */
+    struct ds_tls_client_opts opts_a;
+    memset(&opts_a, 0, sizeof(opts_a));
+    opts_a.allow_tofu = 1;
+    c_alice = ds_conn_connect_tls(tls_ep, 5000, &opts_a);
+    if (c_alice == NULL || !ds_conn_is_tls(c_alice) || opts_a.tofu_status != E2E_TOFU_NEW) {
+        fprintf(stderr, "FAIL: alice TLS connect failed (%s)\n", opts_a.err_buf);
+        goto cleanup;
+    }
+    g_checks++;
+
+    /* 3. Bob connects over TLS 1.3 (TOFU matched) */
+    struct ds_tls_client_opts opts_b;
+    memset(&opts_b, 0, sizeof(opts_b));
+    opts_b.allow_tofu = 1;
+    c_bob = ds_conn_connect_tls(tls_ep, 5000, &opts_b);
+    if (c_bob == NULL || opts_b.tofu_status != E2E_TOFU_MATCH) {
+        fprintf(stderr, "FAIL: bob TLS TOFU match failed\n");
+        goto cleanup;
+    }
+    g_checks++;
+
+    /* 4. Plaintext tcp:// client request rejected by TLS arbiter */
+    c_plain = ds_conn_connect_timeout(plain_ep, 3000);
+    if (c_plain != NULL) {
+        struct qmsg preq, prep;
+        memset(&preq, 0, sizeof(preq));
+        preq.cmd = CMD_REGISTER;
+        snprintf(preq.name, sizeof(preq.name), "plainbad");
+        snprintf(preq.text, sizeof(preq.text), "pass12345");
+        uint8_t *ppay = NULL;
+        if (ds_conn_request(c_plain, &preq, NULL, &prep, &ppay, 2000) == 0 && prep.target_id > 0) {
+            free(ppay);
+            fprintf(stderr, "FAIL: plaintext request succeeded on TLS listener\n");
+            goto cleanup;
+        }
+        free(ppay);
+        ds_conn_destroy(c_plain);
+        c_plain = NULL;
+    }
+    g_checks++;
+
+    /* 5. Eve connects over local unix:// */
+    c_eve = ds_conn_connect_timeout(unix_ep, 3000);
+    if (c_eve == NULL || ds_conn_is_tls(c_eve) || ds_conn_is_tcp(c_eve)) {
+        fprintf(stderr, "FAIL: eve unix connect failed\n");
+        goto cleanup;
+    }
+    g_checks++;
+
+    /* 6. Register Alice, Bob, Eve and set E2EE pubkeys */
+    long id_a = 0, id_b = 0, id_e = 0;
+    uint64_t tok_a = 0, tok_b = 0, tok_e = 0;
+    if (auth_user(c_alice, CMD_REGISTER, "alicee2e", "pass12345", &id_a, &tok_a) != 0 ||
+        auth_user(c_bob, CMD_REGISTER, "bobe2e", "pass12345", &id_b, &tok_b) != 0 ||
+        auth_user(c_eve, CMD_REGISTER, "evee2e", "pass12345", &id_e, &tok_e) != 0) {
+        fprintf(stderr, "FAIL: user registration failed\n");
+        goto cleanup;
+    }
+    g_checks++;
+
+    unsigned char pk_a[E2E_PK_BYTES], sk_a[E2E_SK_BYTES];
+    unsigned char pk_b[E2E_PK_BYTES], sk_b[E2E_SK_BYTES];
+    if (e2e_load_or_create_keypair("alicee2e", pk_a, sk_a, NULL) != 0 ||
+        e2e_load_or_create_keypair("bobe2e", pk_b, sk_b, NULL) != 0 ||
+        client_ipc_send_pubkey_set(c_alice, id_a, tok_a, pk_a) != 0 ||
+        client_ipc_send_pubkey_set(c_bob, id_b, tok_b, pk_b) != 0) {
+        fprintf(stderr, "FAIL: pubkey setup failed\n");
+        goto cleanup;
+    }
+    g_checks++;
+
+    /* 7. user* lookup returns not_found=1 when allow_debug_users=0 */
+    int nf = 0;
+    if (client_ipc_fetch_pubkey(c_alice, id_a, tok_a, "user123", NULL, &nf) != 0 || nf != 1) {
+        fprintf(stderr, "FAIL: expected user123 not_found=1 (got nf=%d)\n", nf);
+        goto cleanup;
+    }
+    g_checks++;
+
+    /* 8. Alice uploads E2EE blob to Bob and sends encrypted marker message */
+    const uint8_t sample[] = "secret-e2e-attachment-bytes";
+    uint8_t *enc_blob = NULL;
+    size_t enc_len = 0;
+    if (e2e_encrypt_blob(sample, sizeof(sample) - 1, pk_b, sk_a, &enc_blob, &enc_len) != 0) {
+        fprintf(stderr, "FAIL: e2e_encrypt_blob\n");
+        goto cleanup;
+    }
+
+    struct qmsg freq, frep;
+    memset(&freq, 0, sizeof(freq));
+    freq.cmd = CMD_FILE_SEND;
+    freq.sender_id = id_a;
+    freq.session_token = tok_a;
+    freq.target_id = 1; /* blob-only E2EE upload */
+    freq.payload_len = (uint32_t)enc_len;
+    snprintf(freq.name, sizeof(freq.name), "bobe2e");
+    snprintf(freq.text, sizeof(freq.text), "encrypted.bin");
+
+    uint8_t *frep_pay = NULL;
+    if (ds_conn_request(c_alice, &freq, enc_blob, &frep, &frep_pay, 5000) < 0 || frep.target_id <= 0) {
+        free(enc_blob);
+        free(frep_pay);
+        fprintf(stderr, "FAIL: CMD_FILE_SEND failed (%s)\n", frep.text);
+        goto cleanup;
+    }
+    free(enc_blob);
+    char stored_name[96];
+    snprintf(stored_name, sizeof(stored_name), "%.*s", (int)sizeof(stored_name) - 1, frep.text);
+    free(frep_pay);
+    g_checks++;
+
+    char marker[256];
+    char enc_marker[MAX_TEXT];
+    format_file_marker(marker, sizeof(marker), 1, stored_name, (long)(sizeof(sample) - 1), "secret.txt");
+    if (e2e_encrypt_dm(marker, pk_b, sk_a, enc_marker, sizeof(enc_marker)) != 0) {
+        fprintf(stderr, "FAIL: e2e_encrypt_dm\n");
+        goto cleanup;
+    }
+
+    struct qmsg creq, crep;
+    memset(&creq, 0, sizeof(creq));
+    creq.cmd = CMD_CHAT;
+    creq.sender_id = id_a;
+    creq.session_token = tok_a;
+    snprintf(creq.name, sizeof(creq.name), "bobe2e");
+    snprintf(creq.text, sizeof(creq.text), "%.*s", MAX_TEXT - 1, enc_marker);
+    uint8_t *crep_pay = NULL;
+    if (ds_conn_request(c_alice, &creq, NULL, &crep, &crep_pay, 5000) < 0 || crep.msg_id <= 0) {
+        free(crep_pay);
+        fprintf(stderr, "FAIL: CMD_CHAT failed\n");
+        goto cleanup;
+    }
+    long dm_msg_id = crep.msg_id;
+    free(crep_pay);
+    g_checks++;
+
+    /* 9. Eve MUST be denied download via ACL */
+    struct qmsg get_req, get_rep;
+    memset(&get_req, 0, sizeof(get_req));
+    get_req.cmd = CMD_FILE_GET;
+    get_req.sender_id = id_e;
+    get_req.session_token = tok_e;
+    snprintf(get_req.text, sizeof(get_req.text), "%.*s", MAX_TEXT - 1, stored_name);
+    uint8_t *eve_pay = NULL;
+    if (ds_conn_request(c_eve, &get_req, NULL, &get_rep, &eve_pay, 5000) == 0 && get_rep.target_id >= 0) {
+        free(eve_pay);
+        fprintf(stderr, "FAIL: eve bypassed file ACL!\n");
+        goto cleanup;
+    }
+    free(eve_pay);
+    g_checks++;
+
+    /* 10. Eve MUST NOT be able to forge a [[FILE:...]] marker nor delete Alice's file */
+    struct qmsg forge_req, forge_rep;
+    memset(&forge_req, 0, sizeof(forge_req));
+    forge_req.cmd = CMD_CHAT;
+    forge_req.sender_id = id_e;
+    forge_req.session_token = tok_e;
+    snprintf(forge_req.name, sizeof(forge_req.name), "bobe2e");
+    snprintf(forge_req.text, sizeof(forge_req.text), "[[FILE:%s|10|x]]", stored_name);
+    uint8_t *fpay = NULL;
+    if (ds_conn_request(c_eve, &forge_req, NULL, &forge_rep, &fpay, 5000) == 0 && forge_rep.target_id >= 0) {
+        free(fpay);
+        fprintf(stderr, "FAIL: forged marker allowed in CMD_CHAT!\n");
+        goto cleanup;
+    }
+    free(fpay);
+
+    struct qmsg del_req, del_rep;
+    memset(&del_req, 0, sizeof(del_req));
+    del_req.cmd = CMD_MSG_DELETE;
+    del_req.sender_id = id_e;
+    del_req.session_token = tok_e;
+    del_req.msg_id = dm_msg_id;
+    snprintf(del_req.name, sizeof(del_req.name), "bobe2e");
+    snprintf(del_req.text, sizeof(del_req.text), "%.*s", MAX_TEXT - 1, stored_name);
+    uint8_t *dpay = NULL;
+    ds_conn_request(c_eve, &del_req, NULL, &del_rep, &dpay, 5000);
+    free(dpay);
+    g_checks++;
+
+    /* 11. Bob downloads & decrypts Alice's file (still intact!) */
+    memset(&get_req, 0, sizeof(get_req));
+    get_req.cmd = CMD_FILE_GET;
+    get_req.sender_id = id_b;
+    get_req.session_token = tok_b;
+    snprintf(get_req.text, sizeof(get_req.text), "%.*s", MAX_TEXT - 1, stored_name);
+    uint8_t *bob_blob = NULL;
+    if (ds_conn_request(c_bob, &get_req, NULL, &get_rep, &bob_blob, 5000) < 0 ||
+        get_rep.target_id < 0 || bob_blob == NULL) {
+        free(bob_blob);
+        fprintf(stderr, "FAIL: bob download failed after eve attack\n");
+        goto cleanup;
+    }
+    uint8_t *plain_out = NULL;
+    size_t plain_len = 0;
+    if (e2e_decrypt_blob(bob_blob, get_rep.payload_len, pk_a, sk_b, &plain_out, &plain_len) != 0 ||
+        plain_len != sizeof(sample) - 1 || memcmp(plain_out, sample, plain_len) != 0) {
+        free(bob_blob);
+        free(plain_out);
+        fprintf(stderr, "FAIL: bob blob decrypt mismatch\n");
+        goto cleanup;
+    }
+    free(bob_blob);
+    free(plain_out);
+    g_checks++;
+
+    /* 12. Alice deletes her own DM message+attachment -> file removed from disk/ACL */
+    memset(&del_req, 0, sizeof(del_req));
+    del_req.cmd = CMD_MSG_DELETE;
+    del_req.sender_id = id_a;
+    del_req.session_token = tok_a;
+    del_req.msg_id = dm_msg_id;
+    snprintf(del_req.name, sizeof(del_req.name), "bobe2e");
+    snprintf(del_req.text, sizeof(del_req.text), "%.*s", MAX_TEXT - 1, stored_name);
+    dpay = NULL;
+    if (ds_conn_request(c_alice, &del_req, NULL, &del_rep, &dpay, 5000) < 0 || del_rep.target_id <= 0) {
+        free(dpay);
+        fprintf(stderr, "FAIL: alice own delete failed\n");
+        goto cleanup;
+    }
+    free(dpay);
+
+    bob_blob = NULL;
+    if (ds_conn_request(c_bob, &get_req, NULL, &get_rep, &bob_blob, 5000) == 0 && get_rep.target_id >= 0) {
+        free(bob_blob);
+        fprintf(stderr, "FAIL: deleted file still downloadable!\n");
+        goto cleanup;
+    }
+    free(bob_blob);
+    g_checks++;
+
+    rc = 0;
+    printf("DeepSpeak E2E integration tests: %d checks passed.\n", g_checks);
+
+cleanup:
+    if (c_plain) ds_conn_destroy(c_plain);
+    if (c_eve) ds_conn_destroy(c_eve);
+    if (c_bob) ds_conn_destroy(c_bob);
+    if (c_alice) ds_conn_destroy(c_alice);
+    kill(srv_pid, SIGTERM);
+    waitpid(srv_pid, NULL, 0);
+    rm_tree_best_effort(tmp);
+    return rc;
+}

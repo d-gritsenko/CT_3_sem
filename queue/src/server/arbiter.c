@@ -35,6 +35,7 @@
 #define MAX_EPOLL_EVENTS 64
 #define MAX_TX_QUEUE_BYTES (32 * 1024 * 1024)
 #define MAX_BACKLOG_SANITY 1000000U
+#define MAX_DAEMON_LOG_BYTES (10LL * 1024LL * 1024LL)
 
 struct ds_strbuf {
     char *data;
@@ -2823,7 +2824,40 @@ static void arbiter_handle_conn_read(DsArbiter *self, struct peer_conn *conn) {
     }
 }
 
+static void maybe_rotate_daemon_log(const struct server_config *cfg) {
+    if (cfg == NULL || cfg->log_path[0] == '\0' || isatty(STDOUT_FILENO)) {
+        return;
+    }
+    struct stat st_out;
+    if (fstat(STDOUT_FILENO, &st_out) != 0 || !S_ISREG(st_out.st_mode) ||
+        (long long)st_out.st_size < MAX_DAEMON_LOG_BYTES) {
+        return;
+    }
+    struct stat st_path;
+    if (stat(cfg->log_path, &st_path) != 0 ||
+        st_path.st_dev != st_out.st_dev || st_path.st_ino != st_out.st_ino) {
+        return;
+    }
+    char bak[CFG_PATH_MAX + 8];
+    snprintf(bak, sizeof(bak), "%.*s.1", CFG_PATH_MAX - 1, cfg->log_path);
+    if (rename(cfg->log_path, bak) != 0) {
+        return;
+    }
+    int nfd = open(cfg->log_path, O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC, 0640);
+    if (nfd >= 0) {
+        fchmod(nfd, 0640);
+        fflush(stdout);
+        fflush(stderr);
+        dup2(nfd, STDOUT_FILENO);
+        dup2(nfd, STDERR_FILENO);
+        if (nfd > STDERR_FILENO) {
+            close(nfd);
+        }
+    }
+}
+
 static void arbiter_tick_maintenance(DsArbiter *self) {
+    maybe_rotate_daemon_log(self->cfg);
     time_t now = time(NULL);
     if (expire_pending(self, now) > 0) {
         save_backlog(self);

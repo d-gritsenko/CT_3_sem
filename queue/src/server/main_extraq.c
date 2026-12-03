@@ -339,7 +339,7 @@ static int daemonize_and_run(void) {
         close(pfd[1]);
         _exit(1);
     }
-    int lock_fd = open(g_cfg.lock_path, O_CREAT | O_RDWR, 0644);
+    int lock_fd = open(g_cfg.lock_path, O_CREAT | O_RDWR, 0600);
     if (lock_fd < 0 || flock(lock_fd, LOCK_EX | LOCK_NB) < 0) {
         if (lock_fd >= 0) {
             close(lock_fd);
@@ -372,7 +372,14 @@ static int daemonize_and_run(void) {
         }
     }
 
-    int log_fd = open(g_cfg.log_path, O_CREAT | O_WRONLY | O_APPEND, 0640);
+    struct stat lst;
+    if (g_cfg.log_path[0] != '\0' && stat(g_cfg.log_path, &lst) == 0 &&
+        lst.st_size >= (10L * 1024L * 1024L)) {
+        char bak[CFG_PATH_MAX + 8];
+        snprintf(bak, sizeof(bak), "%.*s.1", CFG_PATH_MAX - 1, g_cfg.log_path);
+        rename(g_cfg.log_path, bak);
+    }
+    int log_fd = open(g_cfg.log_path, O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC, 0640);
     if (log_fd >= 0) {
         dup2(log_fd, STDOUT_FILENO);
         dup2(log_fd, STDERR_FILENO);
@@ -497,7 +504,7 @@ int main(int argc, char *argv[]) {
             fprintf(stderr, "prepare lock dir (%s): %s\n", g_cfg.lock_path, strerror(errno));
             return 1;
         }
-        int lock_fd = open(g_cfg.lock_path, O_CREAT | O_RDWR, 0644);
+        int lock_fd = open(g_cfg.lock_path, O_CREAT | O_RDWR, 0600);
         if (lock_fd < 0) {
             fprintf(stderr, "open lock file (%s): %s\n", g_cfg.lock_path, strerror(errno));
             return 1;

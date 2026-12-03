@@ -1,48 +1,48 @@
 # System Requirements Document (SRD) — DeepSpeak
 
-**Версия:** 2.0  
-**Дата:** 01.12.2026  
+**Версия:** 2.1  
+**Дата:** 03.12.2026  
 **Платформа:** Linux (Ubuntu, x86_64 / ARM64), C11 / POSIX
 
 ---
 
 ## 1. Системная архитектура
 
-DeepSpeak построен по клиент-серверной архитектуре в объектно-ориентированном стиле на C (`DsDatabase`, `DsArbiter`, `DsClientConn`, `DsCliClient`, `DsGuiApp`) с центральным неблокирующим процессом-арбитром на `epoll` и локальными клиентами, взаимодействующими поверх потоковых сокетов `AF_UNIX`.
+DeepSpeak построен по клиент-серверной архитектуре в объектно-ориентированном стиле на C (`DsDatabase`, `DsArbiter`, `DsClientConn`, `DsCliClient`, `DsGuiApp`) с центральным неблокирующим процессом-арбитром на `epoll` и клиентами, подключающимися либо локально через `AF_UNIX`, либо по сети через **TCP + TLS 1.3** (фрейминг `DSW1`).
 
 ```text
-+-----------------------+       AF_UNIX SOCK_STREAM (0660)         +------------------------+
-|  GTK 3 Client         | <--------------------------------------> |                        |
-|  (/usr/local/bin/     |   Framed qmsg + payload (до 8 МБ),       |   DeepSpeak Arbiter    |
-|   gui_client)         |   DsClientConn reader thread + req_id    |   (/usr/local/bin/     |
-+-----------------------+                                          |    extraq arbiter)     |
-   | ~/.deepspeak/*.key (0600)                                     |   epoll + SO_PEERCRED  |
-   | ~/.deepspeak/*.known_keys (0600)                              |   User: deepspeak      |
-   | ~/.deepspeak/*.conf (0600)                                    +-----------+------------+
-                                                                               |
-+-----------------------+       AF_UNIX SOCK_STREAM (0660)                     v
-|  CLI Client           | <--------------------------------------> +------------------------+
-|  (extraq client)      |   Framed qmsg + payload (до 8 МБ)        |  SQLite3 (WAL, 0600)   |
-+-----------------------+                                          |  /var/lib/deepspeak/   |
-                                                                   |   users.db, uploads/   |
-                                                                   +------------------------+
++-----------------------+   AF_UNIX (0660/0600) или TLS 1.3 TCP     +------------------------+
+|  GTK 3 Client         | <---------------------------------------> |                        |
+|  (/usr/local/bin/     |   DSW1 (qmsg + payload до 8 МБ),          |   DeepSpeak Arbiter    |
+|   gui_client)         |   DsClientConn reader + req_id + img      |   (/usr/local/bin/     |
++-----------------------+                                           |    extraq arbiter)     |
+   | ~/.deepspeak/*.key, *.known_keys (0600)                        |   epoll + OpenSSL 3    |
+   | ~/.deepspeak/*.conf, server.known_certs (0600)                 +-----------+------------+
+                                                                                |
++-----------------------+   AF_UNIX (0660/0600) или TLS 1.3 TCP                 v
+|  CLI Client           | <---------------------------------------> +------------------------+
+|  (extraq client)      |   DSW1 (qmsg + payload до 8 МБ)           |  SQLite3 (WAL, 0600)   |
++-----------------------+                                           |  uploads/ (0700)       |
+                                                                    +------------------------+
 ```
 
 ### Основные модули (`include/` и `src/`)
 
 | Модуль | Назначение |
 | :--- | :--- |
-| `common/protocol.h` | Бинарный заголовок `struct qmsg`, коды команд `CMD_*`, безопасная работа со строками UTF-8 (`copy_utf8_safe`), парсеры/форматтеры маркеров `[[FILE:...]]`, `[[E2EF:...]]`, `[[REPLY:...]]`, `ds_format_reply_snippet`, файловый I/O (`ds_read_file_bytes_limited`, `ds_write_file_bytes`), хелпер динамических массивов `ds_grow_array`. |
-| `common/config.h` / `config.c` | Загрузка конфигурации сервера (`DEEPSPEAK_CONF` → `./deepspeak.conf` → `/etc/deepspeak/deepspeak.conf`), общая таблица тем (`ds_theme_names`, `ds_theme_find_by_name`), сохранение/сериализация относительной геометрии окна и масштаба шрифта (`~/.deepspeak/<user>.conf`, `0600`). |
-| `common/crypto.h` / `crypto.c` | Сквозное шифрование (`libsodium`, X25519 + XSalsa20-Poly1305): локальные ключи, TOFU-пиннинг (`e2e_tofu_verify`, `e2e_tofu_trust`), E2EE текстовых DM (`e2e_encrypt_dm` / `e2e_decrypt_dm`), бинарных вложений (`e2e_encrypt_blob` / `e2e_decrypt_blob`), расчёт отпечатков (`e2e_fingerprint`) и безопасное затирание памяти (`e2e_zero`). |
-| `common/client_ipc.h` / `client_ipc.c` | Класс `DsClientConn`: потокобезопасный клиентский транспорт поверх `AF_UNIX`, внутренний reader-поток на `poll`, динамический связный список ожидающих RPC (`req_id` + `pthread_cond_timedwait`) и очередь входящих событий. |
+| `common/protocol.h` | Логическая структура сообщения `struct qmsg`, коды команд `CMD_*`, безопасная работа со строками UTF-8 (`copy_utf8_safe`), парсеры/форматтеры маркеров `[[FILE:...]]`, `[[E2EF:...]]`, `[[REPLY:...]]`, `ds_format_reply_snippet`, файловый I/O, `ds_grow_array`. |
+| `common/wire.h` / `wire.c` | Портативный бинарный протокол **`DSW1`** с явной кодировкой целых полей (big-endian), контролем длины заголовка/тела и нуль-терминаторов строк. |
+| `common/tls_util.h` / `tls_util.c` | TLS 1.3 (`TLS1_3_VERSION`) на OpenSSL: генерация ECDSA P-256 `server.crt`/`server.key` (`0600`), контексты сервера/клиента, CA-верификация, `--tls-pin` и TOFU в `~/.deepspeak/server.known_certs` (`0600`). |
+| `common/config.h` / `config.c` | Загрузка конфигурации сервера (`DEEPSPEAK_CONF` → `./deepspeak.conf` → `/etc/deepspeak/deepspeak.conf`), сетевые адреса (`tls://`, `tcps://`, `tcp://`, `unix://`), настройки GUI (`~/.deepspeak/<user>.conf`, `0600`). |
+| `common/crypto.h` / `crypto.c` | Сквозное шифрование (`libsodium`, X25519 + XSalsa20-Poly1305): ключи, сервер-зависимый TOFU (`~/.deepspeak/<user>@<server>.known_keys`), E2EE текстовых DM (`[[E2E:...]]`) и бинарных вложений (`DSF1`), `e2e_zero`. |
+| `common/client_ipc.h` / `client_ipc.c` | Класс `DsClientConn`: потокобезопасный транспорт (`AF_UNIX` и неблокирующий `TCP + TLS 1.3`), reader-поток (`poll`), RPC по `req_id` и очередь событий. |
 | `common/log_util.h` / `log_util.c` | Потокобезопасное логирование (`ds_printf`) с автоматическим отключением ANSI-цветов при `!isatty(STDOUT_FILENO)`. |
-| `server/db.h` / `db.c` | Класс `DsDatabase` (SQLite3 WAL): схема БД, Argon2id-аутентификация, динамические выборки истории/комнат/участников (`*_dyn`), статусы прочтения, флаги редактирования, метаданные комнат, геометрия окна и ACL вложений. |
-| `server/arbiter.h` / `arbiter.c` | Класс `DsArbiter`: неблокирующий событийный сервер на `epoll` (`EPOLLIN`/`EPOLLOUT`), динамические массивы соединений, клиентов, комнат, участников, лимитов авторизации и офлайн-буфера, роутинг, антифлуд, rate-limit логина. |
-| `server/main_extraq.c` | Точка входа `bin/extraq` (`arbiter` / `daemon` с `pipe`-синхронизацией и `flock` / `stop` / `status` / `client`). |
-| `cli/cli_client.h` / `cli_client.c` | Класс `DsCliClient`: многопоточный консольный клиент с динамическим трекингом сообщений/файлов/комнат, E2EE для DM и вложений, редактированием/удалением/ответами, модерацией комнат и управлением настройками. |
-| `gui/gui_app.h`, `src/gui/*.c` | Класс `DsGuiApp` (`gui_main.c`, `gui_theme.c`, `gui_workers.c`, `gui_sidebar.c`, `gui_chat.c`): GTK 3 клиент с динамическими списками диалогов, сообщений, ACK-очередей, пользователей и комнат. |
-| `tests/test_core.c` | Модульные тесты ядра (`make test`): парсеры, `ds_grow_array`, конфиги и сериализация геометрии, криптография/блобы/TOFU, SQLite `:memory:` БД. |
+| `server/db.h` / `db.c` | Класс `DsDatabase` (SQLite3 WAL): схема БД, Argon2id-аутентификация, динамические выборки истории/комнат/участников, статусы прочтения, метаданные комнат и ACL вложений. |
+| `server/arbiter.h` / `arbiter.c` | Класс `DsArbiter`: неблокирующий `epoll`-сервер (`AF_UNIX` + `TLS 1.3 TCP`), лимиты соединений (`max_conns`, `max_conns_per_ip`, `unauth_timeout`), IP-лимиты авторизации/регистрации, антифлуд, ротация `arbiter.log` (по 10 МБ). |
+| `server/main_extraq.c` | Точка входа `bin/extraq` (`arbiter` / `daemon` / `stop` / `status` / `client`). |
+| `cli/cli_client.h` / `cli_client.c` | Класс `DsCliClient`: многопоточный консольный клиент. |
+| `gui/gui_app.h`, `src/gui/*.c` | Класс `DsGuiApp`: GTK 3 клиент с фоновым потоком загрузки фото-превью (`ds_gui_img_worker`), `-d`/`--detach` и проверкой TLS-ошибок. |
+| `tests/test_core.c`, `tests/test_e2e.c` | Модульные (`make test`, `make sanitize`) и интеграционные E2E-тесты (`make test-e2e`). |
 
 ---
 
@@ -80,7 +80,7 @@ struct qmsg {
 };
 ```
 
-- **Фрейминг:** пакет передаётся по `AF_UNIX SOCK_STREAM` как фиксированный заголовок `struct qmsg`, за которым при `payload_len > 0` сразу следует `payload_len` байт полезной нагрузки (файлы, зашифрованные блобы, длинные списки `CMD_WHO` / `CMD_ROOM_LIST` / `CMD_ROOM_INFO`).
+- **Фрейминг `DSW1`:** пакет передаётся по `AF_UNIX` или `TCP + TLS 1.3` с 12-байтовым префиксом (`"DSW1"`, версия, длина тела) и детерминированным big-endian заголовком, за которым при `payload_len > 0` следует `payload_len` байт полезной нагрузки.
 - **Мультиплексирование в `DsClientConn`:** `req_id > 0` сопоставляет синхронные RPC-запросы с ответами `CMD_REPLY` во внутреннем reader-потоке; `req_id == 0` обозначает односторонние уведомления и асинхронные серверные события, попадающие в потокобезопасную очередь событий клиента.
 - **Устойчивость к обрыву записи:** на стороне `DsArbiter` исходящие данные каждого соединения буферизуются в неблокирующей очереди `tx_chunk` (`EPOLLOUT`, лимит очереди `MAX_TX_QUEUE_BYTES = 32 МБ`).
 
@@ -142,22 +142,22 @@ struct qmsg {
   - бинарники: `/usr/local/bin/extraq`, `/usr/local/bin/gui_client` (`0755`);
   - конфигурация: `/etc/deepspeak/` (`0750 root:deepspeak`), `/etc/deepspeak/deepspeak.conf` (`0640 root:deepspeak`);
   - состояние: `/var/lib/deepspeak/` (`0700 deepspeak:deepspeak`), `users.db` (`0600`), `uploads/` (`0700`);
-  - runtime: `/run/deepspeak/` (`0750 deepspeak:deepspeak`), `arbiter.sock` (`0660`), `arbiter.lock`.
-- **Песочница `deepspeak.service`:** запуск от системного пользователя `deepspeak` (`/usr/sbin/nologin`), `UMask=0077`, `NoNewPrivileges=true`, `PrivateTmp=true`, `ProtectSystem=strict`, `ProtectHome=true`, `ReadWritePaths=/var/lib/deepspeak /run/deepspeak`.
+  - runtime: `/run/deepspeak/` (`0750 deepspeak:deepspeak`), `arbiter.sock` (`0660`), `arbiter.lock` (`0600`); локально без `systemd` — `$XDG_RUNTIME_DIR/deepspeak/` или `~/.deepspeak/`.
+- **Песочница `deepspeak.service`:** запуск от системного пользователя `deepspeak` (`/usr/sbin/nologin`), `UMask=0077`, `NoNewPrivileges=true`, `PrivateTmp=true`, `ProtectSystem=strict`, `ProtectHome=true`, `ProtectKernelTunables=true`, `ProtectKernelModules=true`, `ProtectControlGroups=true`, `LockPersonality=true`, `MemoryDenyWriteExecute=true`, `CapabilityBoundingSet=`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`, `ReadWritePaths=/var/lib/deepspeak /run/deepspeak`.
 
 ---
 
 ## 5. Нефункциональные требования
 
-- **Надёжность запуска:** защита от повторного запуска арбитра через `flock`; в daemon-режиме сигнал готовности родителю отправляется через `pipe` только после `bind()`, открытия `DsDatabase` и загрузки backlog.
-- **Восстановление:** автоматический перезапуск сервиса через `systemd` (`Restart=on-failure`, `RestartSec=3`), корректное завершение по `SIGTERM`/`SIGINT` с сохранением backlog, закрытием БД и удалением сокета/lock-файла.
-- **Наблюдаемость и тестируемость:** построчная буферизация `stdout` (`_IOLBF`), отключение ANSI-кодов в неинтерактивном выводе (`journald`), модульные тесты ядра (`make test`) на критических путях протокола, E2EE и SQLite.
-- **Паритет клиентов и UX:** одинаковая поддержка E2EE, вложений, `Reply`/`Edit`/`Delete`, модерации комнат, проверок TOFU, тем оформления и настроек геометрии/масштаба в `gui_client` и `extraq client`; восстановление относительных размеров и координат окна GUI на экранах разного разрешения.
+- **Надёжность запуска:** защита от повторного запуска арбитра через `flock`; в daemon-режиме сигнал готовности родителю отправляется через `pipe` только после `bind()`, инициализации TLS, открытия `DsDatabase` и загрузки backlog.
+- **Восстановление:** автоматический перезапуск сервиса через `systemd` (`Restart=on-failure`, `RestartSec=3`), ротация `arbiter.log` при достижении 10 МБ (`arbiter.log.1`), корректное завершение по `SIGTERM`/`SIGINT`.
+- **Наблюдаемость и тестируемость:** построчная буферизация `stdout` (`_IOLBF`), отключение ANSI-кодов в неинтерактивном выводе (`journald`), модульные тесты (`make test`), санитайзеры (`make sanitize`) и интеграционные E2E-тесты (`make test-e2e`).
+- **Паритет клиентов и UX:** одинаковая поддержка E2EE, вложений, `Reply`/`Edit`/`Delete`, модерации комнат, проверок TOFU, тем оформления и настроек геометрии/масштаба в `gui_client` и `extraq client`; асинхронная загрузка фото-превью в GUI.
 
 ---
 
 ## 6. Текущие границы и направления дальнейшего развития
 
-1. **Групповое E2EE для комнат:** личные текстовые переписки и вложения защищены сквозным шифрованием, тогда как сообщения и файлы в групповых комнатах хранятся в БД/`uploads/` без клиентского E2EE (защищены правами ФС `0700` и серверным ACL). *План:* генерация и ротация общих ключей комнаты с шифрованием для каждого участника.
-2. **Курсорная пагинация при сверхбольших историях:** текущая динамическая выгрузка истории загружает переписку целиком за один запрос. *План:* постраничная догрузка старых сообщений по мере прокрутки (`before_msg_id`).
-3. **Сетевой транспорт:** взаимодействие ограничено одним Linux-хостом (`AF_UNIX`). *План:* опциональный TLS-транспорт для межмашинного обмена.
+1. **Групповое E2EE для комнат:** личные переписки и вложения защищены сквозным шифрованием, а в групповых комнатах трафик защищён **TLS 1.3** на уровне транспорта, но на сервере история комнат хранится без клиентского E2EE. *План:* генерация и ротация общих ключей комнаты.
+2. **Курсорная пагинация и потоковые файлы/Argon2id:** история загружается целиком за один запрос, а Argon2id и чтение файлов выполняются в основном потоке сервера. *План:* постраничная догрузка истории, worker-пул для Argon2id и чанковая передача вложений.
+3. **Федерация и NAT traversal:** текущая конфигурация рассчитана на один центральный сервер, доступный клиентам по IP/домену. *План:* полноценный деплой с Let's Encrypt, авто-реконнект клиента и при необходимости relay/федерация.
