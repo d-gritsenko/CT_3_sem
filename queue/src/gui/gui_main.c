@@ -4,6 +4,7 @@
 #include "gui/gui_app.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -744,7 +745,14 @@ DsGuiApp *ds_gui_app_create(void) {
     app->chat_col_margin = 140;
     app->search_cur = -1;
     pthread_mutex_init(&app->mtx, NULL);
+    pthread_mutex_init(&app->img_mtx, NULL);
+    pthread_cond_init(&app->img_cv, NULL);
     return app;
+}
+
+static void print_gui_usage(const char *prog) {
+    printf("Usage: %s [-d|--detach] [--connect <host:port|tls://host:port|tcp://host:port|unix:///path>] "
+           "[--tls-ca <path>] [--tls-pin <sha256>] [--tls-trust]\n", prog);
 }
 
 int ds_gui_app_run(DsGuiApp *app, int argc, char *argv[]) {
@@ -754,8 +762,7 @@ int ds_gui_app_run(DsGuiApp *app, int argc, char *argv[]) {
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            printf("Usage: %s [--connect <host:port|tls://host:port|tcp://host:port|unix:///path>] "
-                   "[--tls-ca <path>] [--tls-pin <sha256>] [--tls-trust]\n", argv[0]);
+            print_gui_usage(argv[0]);
             return 0;
         }
     }
@@ -800,6 +807,8 @@ int ds_gui_app_run(DsGuiApp *app, int argc, char *argv[]) {
             tls_opts.pin_hex = argv[i] + 10;
         } else if (strcmp(argv[i], "--tls-trust") == 0) {
             tls_opts.trust_new = 1;
+        } else if (strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--detach") == 0) {
+            /* handled before gtk_init in main() */
         } else if (argv[i][0] != '-' && cli_ep == NULL) {
             cli_ep = argv[i];
         }
@@ -868,6 +877,7 @@ int ds_gui_app_run(DsGuiApp *app, int argc, char *argv[]) {
 
     pthread_t t_recv;
     pthread_t t_hb;
+    pthread_t t_img;
     if (pthread_create(&t_recv, NULL, recv_worker, app) != 0) {
         perror("pthread_create");
         return 1;
@@ -879,14 +889,24 @@ int ds_gui_app_run(DsGuiApp *app, int argc, char *argv[]) {
         perror("pthread_create");
         return 1;
     }
+    if (pthread_create(&t_img, NULL, ds_gui_img_worker, app) != 0) {
+        app->running = 0;
+        ds_conn_close(app->conn);
+        pthread_join(t_hb, NULL);
+        pthread_join(t_recv, NULL);
+        perror("pthread_create");
+        return 1;
+    }
 
     gtk_main();
 
     send_logout(app);
     app->running = 0;
     ds_conn_close(app->conn);
-    pthread_join(t_recv, NULL);
+    ds_gui_img_worker_wake(app);
+    pthread_join(t_img, NULL);
     pthread_join(t_hb, NULL);
+    pthread_join(t_recv, NULL);
     return 0;
 }
 
@@ -894,6 +914,7 @@ void ds_gui_app_destroy(DsGuiApp *app) {
     if (app == NULL) {
         return;
     }
+    ds_gui_img_queue_clear(app);
     ds_conn_destroy(app->conn);
     app->conn = NULL;
     clear_all_dialogs(app);
@@ -916,11 +937,44 @@ void ds_gui_app_destroy(DsGuiApp *app) {
         g_object_unref(app->sys_buf);
         app->sys_buf = NULL;
     }
+    pthread_cond_destroy(&app->img_cv);
+    pthread_mutex_destroy(&app->img_mtx);
     pthread_mutex_destroy(&app->mtx);
     free(app);
 }
 
 int main(int argc, char *argv[]) {
+    int detach = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            print_gui_usage(argv[0]);
+            return 0;
+        } else if (strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--detach") == 0) {
+            detach = 1;
+        }
+    }
+
+    if (detach) {
+        pid_t pid = fork();
+        if (pid < 0) {
+            perror("fork");
+            return 1;
+        }
+        if (pid > 0) {
+            return 0;
+        }
+        setsid();
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) {
+                close(devnull);
+            }
+        }
+    }
+
     DsGuiApp *app = ds_gui_app_create();
     if (app == NULL) {
         fprintf(stderr, "Failed to allocate GUI application context.\n");

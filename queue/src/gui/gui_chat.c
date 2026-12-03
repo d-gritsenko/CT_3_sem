@@ -76,8 +76,39 @@ void ui_append_error(DsGuiApp *app, const char *text) {
     ui_append_line_to(app, cur != NULL ? cur : app->sys_buf, "err", text, NULL);
 }
 
+struct img_fetch_task {
+    DsGuiApp *app;
+    GtkTextChildAnchor *anchor;
+    char stored[96];
+    char orig[96];
+    char peer[MAX_NAME];
+    char sz_str[32];
+    int is_e2e;
+    int has_peer_pk;
+    unsigned char peer_pk[E2E_PK_BYTES];
+    GdkPixbuf *pixbuf;
+    struct img_fetch_task *next;
+};
+
+static void pixbuf_task_free(gpointer data) {
+    struct img_fetch_task *t = (struct img_fetch_task *)data;
+    if (t == NULL) {
+        return;
+    }
+    if (t->pixbuf != NULL) {
+        g_object_unref(t->pixbuf);
+    }
+    if (t->anchor != NULL) {
+        g_object_unref(t->anchor);
+    }
+    e2e_zero(t->peer_pk, sizeof(t->peer_pk));
+    free(t);
+}
+
 static int fetch_and_decrypt_attachment(DsGuiApp *app, const char *stored, int is_e2e,
-                                        const char *peer, uint8_t **out_data, size_t *out_len,
+                                        const char *peer, const unsigned char *known_peer_pk,
+                                        int allow_dialog_lookup,
+                                        uint8_t **out_data, size_t *out_len,
                                         char *err_buf, size_t err_size) {
     if (out_data != NULL) *out_data = NULL;
     if (out_len != NULL) *out_len = 0;
@@ -113,8 +144,10 @@ static int fetch_and_decrypt_attachment(DsGuiApp *app, const char *stored, int i
             if (err_buf != NULL && err_size > 0) snprintf(err_buf, err_size, "E2EE key unavailable");
             return -1;
         }
-        struct dialog_entry *d = find_dialog(app, peer, 0);
-        if (d != NULL) {
+        struct dialog_entry *d = allow_dialog_lookup ? find_dialog(app, peer, 0) : NULL;
+        if (known_peer_pk != NULL) {
+            memcpy(peer_pk, known_peer_pk, E2E_PK_BYTES);
+        } else if (d != NULL) {
             if (!ensure_dialog_peer_pk(app, d, 0) || d->pk_mismatch) {
                 e2e_zero(my_sk, sizeof(my_sk));
                 if (err_buf != NULL && err_size > 0) {
@@ -249,7 +282,8 @@ static void on_file_download_clicked(GtkWidget *btn, gpointer data) {
     uint8_t *plain_buf = NULL;
     size_t plain_len = 0;
     char err[MAX_TEXT + 64] = "";
-    if (fetch_and_decrypt_attachment(app, stored, is_e2e, peer, &plain_buf, &plain_len, err, sizeof(err)) != 0) {
+    if (fetch_and_decrypt_attachment(app, stored, is_e2e, peer, NULL, 1,
+                                     &plain_buf, &plain_len, err, sizeof(err)) != 0) {
         ui_append_error(app, err[0] != '\0' ? err : "Download failed.");
     } else if (ds_write_file_bytes(save_path, plain_buf, (long)plain_len, 0600) == 0) {
         char note[320];
@@ -307,10 +341,12 @@ static void on_pixbuf_size_prepared(GdkPixbufLoader *loader, gint width, gint he
     }
 }
 
-static GdkPixbuf *conn_fetch_pixbuf(DsGuiApp *app, const char *stored, int is_e2e, const char *peer) {
+static GdkPixbuf *conn_fetch_pixbuf(DsGuiApp *app, const char *stored, int is_e2e,
+                                    const char *peer, const unsigned char *known_peer_pk) {
     uint8_t *file_buf = NULL;
     size_t fsize = 0;
-    if (fetch_and_decrypt_attachment(app, stored, is_e2e, peer, &file_buf, &fsize, NULL, 0) != 0) {
+    if (fetch_and_decrypt_attachment(app, stored, is_e2e, peer, known_peer_pk, 0,
+                                     &file_buf, &fsize, NULL, 0) != 0) {
         return NULL;
     }
 
@@ -336,6 +372,119 @@ static GdkPixbuf *conn_fetch_pixbuf(DsGuiApp *app, const char *stored, int is_e2
     return result;
 }
 
+static void populate_photo_button(GtkWidget *btn, GdkPixbuf *pb,
+                                      const char *orig, const char *sz_str, int is_e2e) {
+    GtkStyleContext *sc = gtk_widget_get_style_context(btn);
+    gtk_style_context_remove_class(sc, "file-btn");
+    gtk_style_context_add_class(sc, "photo-btn");
+    gtk_widget_set_tooltip_text(btn, is_e2e ? "Click to save photo (E2EE)" : "Click to save photo");
+
+    GtkWidget *old = gtk_bin_get_child(GTK_BIN(btn));
+    if (old != NULL) {
+        gtk_container_remove(GTK_CONTAINER(btn), old);
+    }
+
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    GtkWidget *img = gtk_image_new_from_pixbuf(pb);
+    char cap[168];
+    snprintf(cap, sizeof(cap), "%s%s (%s)", is_e2e ? "🔒 " : "", orig, sz_str);
+    GtkWidget *lbl = gtk_label_new(cap);
+    gtk_box_pack_start(GTK_BOX(box), img, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), lbl, FALSE, FALSE, 0);
+    gtk_container_add(GTK_CONTAINER(btn), box);
+    gtk_widget_show_all(btn);
+}
+
+static gboolean ui_on_pixbuf_ready(gpointer data) {
+    struct img_fetch_task *t = (struct img_fetch_task *)data;
+    if (t == NULL || t->app == NULL || !t->app->running || t->anchor == NULL) {
+        return G_SOURCE_REMOVE;
+    }
+    if (gtk_text_child_anchor_get_deleted(t->anchor)) {
+        return G_SOURCE_REMOVE;
+    }
+
+    g_object_set_data(G_OBJECT(t->anchor), "pb_done", GINT_TO_POINTER(1));
+    if (t->pixbuf != NULL) {
+        g_object_set_data_full(G_OBJECT(t->anchor), "pixbuf",
+                               g_object_ref(t->pixbuf), g_object_unref);
+    }
+
+    GList *widgets = gtk_text_child_anchor_get_widgets(t->anchor);
+    if (widgets != NULL) {
+        GtkWidget *btn = GTK_WIDGET(widgets->data);
+        g_list_free(widgets);
+        if (GTK_IS_BUTTON(btn)) {
+            if (t->pixbuf != NULL) {
+                populate_photo_button(btn, t->pixbuf, t->orig, t->sz_str, t->is_e2e);
+            } else {
+                char label[168];
+                snprintf(label, sizeof(label), "%sFile: %s (%s)",
+                         t->is_e2e ? "🔒 " : "", t->orig, t->sz_str);
+                gtk_button_set_label(GTK_BUTTON(btn), label);
+            }
+        }
+    }
+    return G_SOURCE_REMOVE;
+}
+
+void *ds_gui_img_worker(void *arg) {
+    DsGuiApp *app = (DsGuiApp *)arg;
+    while (app->running) {
+        pthread_mutex_lock(&app->img_mtx);
+        while (app->running && app->img_head == NULL) {
+            pthread_cond_wait(&app->img_cv, &app->img_mtx);
+        }
+        if (!app->running) {
+            pthread_mutex_unlock(&app->img_mtx);
+            break;
+        }
+        struct img_fetch_task *t = app->img_head;
+        app->img_head = t->next;
+        if (app->img_head == NULL) {
+            app->img_tail = NULL;
+        }
+        t->next = NULL;
+        pthread_mutex_unlock(&app->img_mtx);
+
+        if (app->running && !gtk_text_child_anchor_get_deleted(t->anchor)) {
+            t->pixbuf = conn_fetch_pixbuf(app, t->stored, t->is_e2e, t->peer,
+                                          t->has_peer_pk ? t->peer_pk : NULL);
+        }
+        if (app->running) {
+            g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, ui_on_pixbuf_ready, t, pixbuf_task_free);
+        } else {
+            pixbuf_task_free(t);
+        }
+    }
+    return NULL;
+}
+
+void ds_gui_img_worker_wake(DsGuiApp *app) {
+    if (app == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&app->img_mtx);
+    pthread_cond_broadcast(&app->img_cv);
+    pthread_mutex_unlock(&app->img_mtx);
+}
+
+void ds_gui_img_queue_clear(DsGuiApp *app) {
+    if (app == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&app->img_mtx);
+    struct img_fetch_task *cur = app->img_head;
+    app->img_head = NULL;
+    app->img_tail = NULL;
+    pthread_mutex_unlock(&app->img_mtx);
+    while (cur != NULL) {
+        struct img_fetch_task *nx = cur->next;
+        pixbuf_task_free(cur);
+        cur = nx;
+    }
+}
+
 static void ui_attach_file_widget(DsGuiApp *app, GtkTextChildAnchor *anchor) {
     if (app->w.chat_view == NULL || anchor == NULL) {
         return;
@@ -358,34 +507,57 @@ static void ui_attach_file_widget(DsGuiApp *app, GtkTextChildAnchor *anchor) {
     format_file_size(fsize, sz_str, sizeof(sz_str));
 
     GtkWidget *btn = NULL;
+    int loading = 0;
     if (is_image_filename(orig)) {
         GdkPixbuf *pb = g_object_get_data(G_OBJECT(anchor), "pixbuf");
-        if (pb == NULL && g_object_get_data(G_OBJECT(anchor), "pb_tried") == NULL) {
-            g_object_set_data(G_OBJECT(anchor), "pb_tried", GINT_TO_POINTER(1));
-            pb = conn_fetch_pixbuf(app, stored, is_e2e, peer);
-            if (pb != NULL) {
-                g_object_set_data_full(G_OBJECT(anchor), "pixbuf", pb, g_object_unref);
-            }
-        }
         if (pb != NULL) {
             btn = gtk_button_new();
-            gtk_style_context_add_class(gtk_widget_get_style_context(btn), "photo-btn");
-            gtk_widget_set_tooltip_text(btn, is_e2e ? "Click to save photo (E2EE)" : "Click to save photo");
-
-            GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
-            GtkWidget *img = gtk_image_new_from_pixbuf(pb);
-            char cap[168];
-            snprintf(cap, sizeof(cap), "%s%s (%s)", is_e2e ? "🔒 " : "", orig, sz_str);
-            GtkWidget *lbl = gtk_label_new(cap);
-            gtk_box_pack_start(GTK_BOX(box), img, FALSE, FALSE, 0);
-            gtk_box_pack_start(GTK_BOX(box), lbl, FALSE, FALSE, 0);
-            gtk_container_add(GTK_CONTAINER(btn), box);
+            populate_photo_button(btn, pb, orig, sz_str, is_e2e);
+        } else if (g_object_get_data(G_OBJECT(anchor), "pb_tried") == NULL) {
+            g_object_set_data(G_OBJECT(anchor), "pb_tried", GINT_TO_POINTER(1));
+            struct img_fetch_task *t = app->running ? calloc(1, sizeof(*t)) : NULL;
+            if (t != NULL) {
+                t->app = app;
+                t->anchor = g_object_ref(anchor);
+                snprintf(t->stored, sizeof(t->stored), "%.*s", (int)sizeof(t->stored) - 1, stored);
+                snprintf(t->orig, sizeof(t->orig), "%.*s", (int)sizeof(t->orig) - 1, orig);
+                snprintf(t->sz_str, sizeof(t->sz_str), "%.*s", (int)sizeof(t->sz_str) - 1, sz_str);
+                t->is_e2e = is_e2e;
+                if (peer != NULL) {
+                    snprintf(t->peer, sizeof(t->peer), "%.*s", MAX_NAME - 1, peer);
+                }
+                if (is_e2e && peer != NULL && peer[0] != '\0') {
+                    struct dialog_entry *d = find_dialog(app, peer, 0);
+                    if (d != NULL && d->has_peer_pk && !d->pk_mismatch) {
+                        memcpy(t->peer_pk, d->peer_pk, E2E_PK_BYTES);
+                        t->has_peer_pk = 1;
+                    }
+                }
+                pthread_mutex_lock(&app->img_mtx);
+                if (app->img_tail != NULL) {
+                    app->img_tail->next = t;
+                } else {
+                    app->img_head = t;
+                }
+                app->img_tail = t;
+                pthread_cond_signal(&app->img_cv);
+                pthread_mutex_unlock(&app->img_mtx);
+                loading = 1;
+            }
+        } else if (g_object_get_data(G_OBJECT(anchor), "pb_done") == NULL) {
+            loading = 1;
         }
     }
 
     if (btn == NULL) {
-        char label[168];
-        snprintf(label, sizeof(label), "%sFile: %s (%s)", is_e2e ? "🔒 " : "", orig, sz_str);
+        char label[184];
+        if (loading) {
+            snprintf(label, sizeof(label), "%s⏳ Loading %s (%s)...",
+                     is_e2e ? "🔒 " : "", orig, sz_str);
+        } else {
+            snprintf(label, sizeof(label), "%sFile: %s (%s)",
+                     is_e2e ? "🔒 " : "", orig, sz_str);
+        }
         btn = gtk_button_new_with_label(label);
         gtk_style_context_add_class(gtk_widget_get_style_context(btn), "file-btn");
         gtk_widget_set_tooltip_text(btn, is_e2e ? "Click to save encrypted file (E2EE)" : "Click to save file");

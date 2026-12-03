@@ -21,4 +21,7 @@ uploads/
 downloads/
 arbiter.log
 deepspeak.conf
+server.crt
+server.key
+.deepspeak/
 *.jpg

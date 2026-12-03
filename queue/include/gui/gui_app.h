@@ -122,6 +122,8 @@ struct ui_theme {
     const char *unread;
 };
 
+struct img_fetch_task;
+
 struct DsGuiWidgets {
     GtkWidget *window;
     GtkWidget *main_stack;
@@ -213,6 +215,11 @@ struct DsGuiApp {
     unsigned char my_pk[E2E_PK_BYTES];
     unsigned char my_sk[E2E_SK_BYTES];
     pthread_mutex_t mtx;
+
+    pthread_mutex_t img_mtx;
+    pthread_cond_t img_cv;
+    struct img_fetch_task *img_head;
+    struct img_fetch_task *img_tail;
 
     int suppress_select;
     int suppress_theme_save;
@@ -364,5 +371,8 @@ void on_send_clicked(GtkWidget *widget, gpointer data);
 void on_menu_attach_photo(GtkMenuItem *item, gpointer data);
 void on_menu_attach_file(GtkMenuItem *item, gpointer data);
 void on_attach_clicked(GtkWidget *widget, gpointer data);
+void *ds_gui_img_worker(void *arg);
+void ds_gui_img_worker_wake(DsGuiApp *app);
+void ds_gui_img_queue_clear(DsGuiApp *app);
 
 #endif

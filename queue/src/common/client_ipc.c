@@ -860,8 +860,7 @@ int client_ipc_fetch_pubkey(DsClientConn *conn, long sender_id, uint64_t session
     if (out_not_found != NULL) {
         *out_not_found = 0;
     }
-    if (conn == NULL || sender_id <= 0 || peer == NULL || peer[0] == '\0' ||
-        is_debug_username(peer)) {
+    if (conn == NULL || sender_id <= 0 || peer == NULL || peer[0] == '\0') {
         return 0;
     }
 
