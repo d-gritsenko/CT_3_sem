@@ -483,7 +483,76 @@ int main(void) {
     }
     g_checks++;
 
-    /* 16. Malformed short fingerprint in known_certs must trigger mismatch safely without OOB read */
+    /* 16. Room ownership transfers to offline member when owner leaves empty-in-memory room */
+    struct qmsg jreq, jrep;
+    memset(&jreq, 0, sizeof(jreq));
+    jreq.cmd = CMD_ROOM_JOIN;
+    jreq.sender_id = id_a;
+    jreq.session_token = tok_a;
+    snprintf(jreq.name, sizeof(jreq.name), "ownerroom");
+    uint8_t *jpay = NULL;
+    if (ds_conn_request(c_alice, &jreq, NULL, &jrep, &jpay, 3000) < 0 || jrep.target_id <= 0) {
+        free(jpay);
+        fprintf(stderr, "FAIL: alice join ownerroom\n");
+        goto cleanup;
+    }
+    free(jpay);
+
+    jreq.sender_id = id_b;
+    jreq.session_token = tok_b;
+    jpay = NULL;
+    if (ds_conn_request(c_bob, &jreq, NULL, &jrep, &jpay, 3000) < 0 || jrep.target_id <= 0) {
+        free(jpay);
+        fprintf(stderr, "FAIL: bob join ownerroom\n");
+        goto cleanup;
+    }
+    free(jpay);
+
+    /* Bob disconnects so only Alice is online in ownerroom */
+    ds_conn_destroy(c_bob);
+    c_bob = NULL;
+    {
+        struct timespec wts = { 0, 100000000L };
+        nanosleep(&wts, NULL);
+    }
+
+    struct qmsg lreq, lrep;
+    memset(&lreq, 0, sizeof(lreq));
+    lreq.cmd = CMD_ROOM_LEAVE;
+    lreq.sender_id = id_a;
+    lreq.session_token = tok_a;
+    snprintf(lreq.name, sizeof(lreq.name), "ownerroom");
+    uint8_t *lpay = NULL;
+    if (ds_conn_request(c_alice, &lreq, NULL, &lrep, &lpay, 3000) < 0 || lrep.target_id <= 0) {
+        free(lpay);
+        fprintf(stderr, "FAIL: alice leave ownerroom\n");
+        goto cleanup;
+    }
+    free(lpay);
+
+    /* Bob logs back in and changes topic: proves Bob inherited ownership while offline */
+    c_bob = ds_conn_connect_tls(tls_ep, 5000, &opts_b);
+    if (c_bob == NULL || auth_user(c_bob, CMD_LOGIN, "bobe2e", "pass12345", &id_b, &tok_b) != 0) {
+        fprintf(stderr, "FAIL: bob relogin for ownerroom check\n");
+        goto cleanup;
+    }
+    struct qmsg treq, trep;
+    memset(&treq, 0, sizeof(treq));
+    treq.cmd = CMD_ROOM_TOPIC;
+    treq.sender_id = id_b;
+    treq.session_token = tok_b;
+    snprintf(treq.name, sizeof(treq.name), "ownerroom");
+    snprintf(treq.text, sizeof(treq.text), "New topic by new owner");
+    uint8_t *tpay = NULL;
+    if (ds_conn_request(c_bob, &treq, NULL, &trep, &tpay, 3000) < 0 || trep.target_id <= 0) {
+        free(tpay);
+        fprintf(stderr, "FAIL: bob did not inherit ownership (%s)\n", trep.text);
+        goto cleanup;
+    }
+    free(tpay);
+    g_checks++;
+
+    /* 17. Malformed short fingerprint in known_certs must trigger mismatch safely without OOB read */
     char kc_path[512];
     snprintf(kc_path, sizeof(kc_path), "%s/.deepspeak/server.known_certs", home_dir);
     FILE *kcf = fopen(kc_path, "w");

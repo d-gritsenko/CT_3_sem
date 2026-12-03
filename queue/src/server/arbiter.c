@@ -16,6 +16,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <openssl/err.h>
+#include <sodium.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -123,6 +124,8 @@ struct peer_conn {
     int tls_hs_want_write;
     int tls_read_want_write;
     int tls_tx_want_read;
+    int closing;
+    char close_reason[32];
     SSL *ssl;
 };
 
@@ -220,30 +223,27 @@ static int set_nonblocking(int fd) {
     return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
+static void log_safe_str(const char *src, char *dst, size_t dst_sz) {
+    if (dst == NULL || dst_sz == 0) {
+        return;
+    }
+    if (src == NULL) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t i = 0;
+    for (; src[i] != '\0' && i + 1 < dst_sz; i++) {
+        unsigned char c = (unsigned char)src[i];
+        dst[i] = (c < 0x20 || c == 0x7f) ? '?' : (char)c;
+    }
+    dst[i] = '\0';
+}
+
 static uint64_t gen_session_token(void) {
     uint64_t tok = 0;
-    int fd = open("/dev/urandom", O_RDONLY);
-    if (fd >= 0) {
-        size_t got = 0;
-        while (got < sizeof(tok)) {
-            ssize_t r = read(fd, ((unsigned char *)&tok) + got, sizeof(tok) - got);
-            if (r <= 0) {
-                break;
-            }
-            got += (size_t)r;
-        }
-        close(fd);
-    }
-    if (tok == 0) {
-        static uint64_t seq = 0;
-        uint64_t z = ((uint64_t)time(NULL) << 32) ^ (uint64_t)getpid() ^ (++seq * 0x9e3779b97f4a7c15ULL);
-        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-        tok = z ^ (z >> 31);
-        if (tok == 0) {
-            tok = 1;
-        }
-    }
+    do {
+        randombytes_buf(&tok, sizeof(tok));
+    } while (tok == 0);
     return tok;
 }
 
@@ -387,7 +387,7 @@ static int salvage_conn_tx(DsArbiter *self, struct peer_conn *conn, const char *
 }
 
 static void conn_update_epoll(DsArbiter *self, struct peer_conn *conn) {
-    if (self->epfd < 0 || conn == NULL || !conn->used || conn->fd < 0) {
+    if (self->epfd < 0 || conn == NULL || !conn->used || conn->closing || conn->fd < 0) {
         return;
     }
     uint32_t want = EPOLLIN;
@@ -580,9 +580,21 @@ static void arbiter_drop_conn(DsArbiter *self, struct peer_conn *conn, const cha
     conn->tls_hs_want_write = 0;
     conn->tls_read_want_write = 0;
     conn->tls_tx_want_read = 0;
+    conn->closing = 0;
+    conn->close_reason[0] = '\0';
     conn->used = 0;
     conn->fd = -1;
     conn->client_id = 0;
+}
+
+static void conn_mark_closing(struct peer_conn *conn, const char *reason) {
+    if (conn == NULL || !conn->used || conn->closing) {
+        return;
+    }
+    conn->closing = 1;
+    snprintf(conn->close_reason, sizeof(conn->close_reason), "%.*s",
+             (int)sizeof(conn->close_reason) - 1,
+             (reason != NULL && reason[0] != '\0') ? reason : "write error");
 }
 
 static void sweep_closed_conns(DsArbiter *self) {
@@ -592,6 +604,16 @@ static void sweep_closed_conns(DsArbiter *self) {
             self->conns[i] = self->conns[--self->conn_count];
         }
     }
+}
+
+static void flush_closing_conns(DsArbiter *self) {
+    for (int i = 0; i < self->conn_count; i++) {
+        struct peer_conn *c = self->conns[i];
+        if (c->used && c->closing) {
+            arbiter_drop_conn(self, c, c->close_reason);
+        }
+    }
+    sweep_closed_conns(self);
 }
 
 static ssize_t conn_raw_recv(struct peer_conn *conn, void *buf, size_t len) {
@@ -703,7 +725,7 @@ static int conn_flush_tx(DsArbiter *self, struct peer_conn *conn) {
 
 static int conn_send(DsArbiter *self, struct peer_conn *conn,
                      const struct qmsg *msg, const void *payload) {
-    if (conn == NULL || !conn->used || conn->fd < 0 || msg == NULL) {
+    if (conn == NULL || !conn->used || conn->closing || conn->fd < 0 || msg == NULL) {
         return -1;
     }
     if (msg->payload_len > MAX_WIRE_PAYLOAD || (msg->payload_len > 0 && payload == NULL)) {
@@ -736,7 +758,7 @@ static int conn_send(DsArbiter *self, struct peer_conn *conn,
     conn->tx_queued_bytes += enc_len;
 
     if (conn_flush_tx(self, conn) < 0) {
-        arbiter_drop_conn(self, conn, "write error");
+        conn_mark_closing(conn, "write error");
         return -1;
     }
     return 0;
@@ -1035,7 +1057,7 @@ static void ip_auth_clear_fail(DsArbiter *self, const char *ip) {
 
 static int find_authed_client(const DsArbiter *self, const struct peer_conn *conn,
                               long id, uint64_t token, int cmd) {
-    if (conn == NULL || id <= 0 || token == 0 || conn->client_id != id) {
+    if (conn == NULL || conn->closing || id <= 0 || token == 0 || conn->client_id != id) {
         return -1;
     }
     int idx = find_client_by_id(self, id);
@@ -1627,10 +1649,12 @@ static void handle_delete_chat(DsArbiter *self, struct peer_conn *conn, struct q
         return;
     }
     send_reply(self, conn, msg->req_id, 1, "deleted");
+    char safe_peer[MAX_NAME];
+    log_safe_str(msg->name, safe_peer, sizeof(safe_peer));
     char ts[16];
     get_timestamp(ts, sizeof(ts));
     ds_printf(CLR_DIM "[%s] " CLR_RESET CLR_YELLOW "x chat deleted: %s <-> %s\n" CLR_RESET,
-              ts, self->clients[cidx].name, msg->name);
+              ts, self->clients[cidx].name, safe_peer);
     fflush(stdout);
 }
 
@@ -1672,18 +1696,19 @@ static void handle_delete_room(DsArbiter *self, struct peer_conn *conn, struct q
         return;
     }
     if (ridx >= 0) {
-        if (self->rooms[ridx].member_count > 0) {
-            transfer_room_owner_if_needed(self, &self->rooms[ridx],
-                                          self->clients[cidx].name, self->clients[cidx].is_debug);
-        } else {
+        transfer_room_owner_if_needed(self, &self->rooms[ridx],
+                                      self->clients[cidx].name, self->clients[cidx].is_debug);
+        if (self->rooms[ridx].member_count == 0) {
             remove_room_at(self, ridx);
         }
     }
     send_reply(self, conn, msg->req_id, 1, "deleted");
+    char safe_room[MAX_NAME];
+    log_safe_str(msg->name, safe_room, sizeof(safe_room));
     char ts[16];
     get_timestamp(ts, sizeof(ts));
     ds_printf(CLR_DIM "[%s] " CLR_RESET CLR_YELLOW "x room deleted for %s: #%s\n" CLR_RESET,
-              ts, self->clients[cidx].name, msg->name);
+              ts, self->clients[cidx].name, safe_room);
     fflush(stdout);
 }
 
@@ -2195,9 +2220,10 @@ static void handle_room_cmd(DsArbiter *self, struct peer_conn *conn, struct qmsg
                     char note[MAX_TEXT];
                     snprintf(note, sizeof(note), "%s left #%s", self->clients[cidx].name, self->rooms[ridx].name);
                     broadcast_to_room(self, &self->rooms[ridx], msg->sender_id, "arbiter", 0, time(NULL), note);
-                    transfer_room_owner_if_needed(self, &self->rooms[ridx],
-                                                  self->clients[cidx].name, self->clients[cidx].is_debug);
-                } else {
+                }
+                transfer_room_owner_if_needed(self, &self->rooms[ridx],
+                                              self->clients[cidx].name, self->clients[cidx].is_debug);
+                if (self->rooms[ridx].member_count == 0) {
                     remove_room_at(self, ridx);
                 }
                 send_reply(self, conn, msg->req_id, 1, "left");
@@ -2311,10 +2337,12 @@ static void handle_room_cmd(DsArbiter *self, struct peer_conn *conn, struct qmsg
             broadcast_to_room(self, &self->rooms[ridx], -1, "arbiter", 0, time(NULL), note);
 
             send_reply(self, conn, msg->req_id, 1, "kicked");
+            char safe_kicked[MAX_NAME];
+            log_safe_str(msg->text, safe_kicked, sizeof(safe_kicked));
             char ts[16];
             get_timestamp(ts, sizeof(ts));
             ds_printf(CLR_DIM "[%s] " CLR_RESET CLR_YELLOW "! kick: %s removed %s from #%s\n" CLR_RESET,
-                      ts, self->clients[cidx].name, msg->text, self->rooms[ridx].name);
+                      ts, self->clients[cidx].name, safe_kicked, self->rooms[ridx].name);
             fflush(stdout);
         }
     } else if (msg->cmd == CMD_ROOM_PIN || msg->cmd == CMD_ROOM_TOPIC) {
@@ -2516,10 +2544,12 @@ static void handle_misc_cmd(DsArbiter *self, struct peer_conn *conn, struct qmsg
                 snprintf(ack.sender_name, sizeof(ack.sender_name), "%.*s", MAX_NAME - 1, self->clients[cidx].name);
                 send_to_client(self, sender_target, &ack, NULL);
             }
+            char safe_peer[MAX_NAME];
+            log_safe_str(msg->name, safe_peer, sizeof(safe_peer));
             char ts[16];
             get_timestamp(ts, sizeof(ts));
             ds_printf(CLR_DIM "[%s] " CLR_RESET CLR_BLUE "✓ ack: %s -> %s (#%ld)\n" CLR_RESET,
-                      ts, self->clients[cidx].name, msg->name, msg->msg_id);
+                      ts, self->clients[cidx].name, safe_peer, msg->msg_id);
             fflush(stdout);
         }
     } else if (msg->cmd == CMD_LOGOUT) {
@@ -2744,7 +2774,7 @@ static void arbiter_handle_tls_handshake(DsArbiter *self, struct peer_conn *conn
 }
 
 static void arbiter_handle_conn_read(DsArbiter *self, struct peer_conn *conn) {
-    while (conn->used && conn->fd >= 0) {
+    while (conn->used && !conn->closing && conn->fd >= 0) {
         if (conn->prefix_have < DS_WIRE_PREFIX_SIZE) {
             ssize_t n = conn_raw_recv(conn, conn->prefix_buf + conn->prefix_have,
                                       DS_WIRE_PREFIX_SIZE - conn->prefix_have);
@@ -2960,6 +2990,9 @@ DsArbiter *ds_arbiter_create(int unix_listen_fd, int tcp_listen_fd,
     if ((unix_listen_fd < 0 && tcp_listen_fd < 0) || cfg == NULL || running_flag == NULL) {
         return NULL;
     }
+    if (sodium_init() < 0) {
+        return NULL;
+    }
     DsArbiter *self = calloc(1, sizeof(*self));
     if (self == NULL) {
         return NULL;
@@ -3081,7 +3114,7 @@ int ds_arbiter_run(DsArbiter *self, int ready_fd) {
                 continue;
             }
             struct peer_conn *conn = (struct peer_conn *)events[i].data.ptr;
-            if (!conn->used) {
+            if (!conn->used || conn->closing) {
                 continue;
             }
             if ((events[i].events & (EPOLLERR | EPOLLHUP)) != 0 &&
@@ -3096,32 +3129,32 @@ int ds_arbiter_run(DsArbiter *self, int ready_fd) {
             if (events[i].events & EPOLLIN) {
                 if (conn->tls_tx_want_read) {
                     if (conn_flush_tx(self, conn) < 0) {
-                        arbiter_drop_conn(self, conn, "write error");
+                        conn_mark_closing(conn, "write error");
                         continue;
                     }
                 }
-                if (conn->used) {
+                if (conn->used && !conn->closing) {
                     arbiter_handle_conn_read(self, conn);
                 }
             }
-            if (conn->used && (events[i].events & EPOLLOUT) != 0) {
+            if (conn->used && !conn->closing && (events[i].events & EPOLLOUT) != 0) {
                 if (conn->tls_read_want_write) {
                     arbiter_handle_conn_read(self, conn);
                 }
-                if (conn->used && conn->tx_head != NULL && !conn->tls_tx_want_read) {
+                if (conn->used && !conn->closing && conn->tx_head != NULL && !conn->tls_tx_want_read) {
                     if (conn_flush_tx(self, conn) < 0) {
-                        arbiter_drop_conn(self, conn, "write error");
+                        conn_mark_closing(conn, "write error");
                     }
                 }
             }
         }
 
+        flush_closing_conns(self);
+
         time_t now = time(NULL);
         if (now != last_maint) {
             last_maint = now;
             arbiter_tick_maintenance(self);
-        } else {
-            sweep_closed_conns(self);
         }
     }
 

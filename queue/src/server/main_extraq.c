@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <signal.h>
@@ -53,8 +54,14 @@ static long read_pid_from_lock(int fd) {
         return -1;
     }
     buf[n] = '\0';
-    long pid = strtol(buf, NULL, 10);
-    return (pid > 1) ? pid : -1;
+    errno = 0;
+    char *endptr = NULL;
+    long pid = strtol(buf, &endptr, 10);
+    if (errno == ERANGE || endptr == buf ||
+        (*endptr != '\0' && *endptr != '\n' && *endptr != '\r' && *endptr != ' ')) {
+        return -1;
+    }
+    return (pid > 1 && pid <= (long)INT_MAX) ? pid : -1;
 }
 
 static int bind_unix_socket(void) {
@@ -364,14 +371,14 @@ static int daemonize_and_run(void) {
         _exit(1);
     }
 
-    int devnull = open("/dev/null", O_RDONLY);
+    int devnull = open("/dev/null", O_RDWR);
     if (devnull >= 0) {
         dup2(devnull, STDIN_FILENO);
-        if (devnull > STDERR_FILENO) {
-            close(devnull);
-        }
     }
 
+    if (g_cfg.log_path[0] != '\0') {
+        ds_ensure_parent_dir(g_cfg.log_path, 0700);
+    }
     struct stat lst;
     if (g_cfg.log_path[0] != '\0' && stat(g_cfg.log_path, &lst) == 0 &&
         lst.st_size >= (10L * 1024L * 1024L)) {
@@ -379,13 +386,22 @@ static int daemonize_and_run(void) {
         snprintf(bak, sizeof(bak), "%.*s.1", CFG_PATH_MAX - 1, g_cfg.log_path);
         rename(g_cfg.log_path, bak);
     }
-    int log_fd = open(g_cfg.log_path, O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC, 0640);
+    int log_fd = (g_cfg.log_path[0] != '\0')
+                     ? open(g_cfg.log_path, O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC, 0640)
+                     : -1;
     if (log_fd >= 0) {
+        fchmod(log_fd, 0640);
         dup2(log_fd, STDOUT_FILENO);
         dup2(log_fd, STDERR_FILENO);
         if (log_fd > STDERR_FILENO) {
             close(log_fd);
         }
+    } else if (devnull >= 0) {
+        dup2(devnull, STDOUT_FILENO);
+        dup2(devnull, STDERR_FILENO);
+    }
+    if (devnull > STDERR_FILENO) {
+        close(devnull);
     }
 
     ds_log_set_color(0);

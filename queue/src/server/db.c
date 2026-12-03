@@ -17,6 +17,8 @@
 
 struct DsDatabase {
     sqlite3 *conn;
+    char dummy_hash[crypto_pwhash_STRBYTES];
+    int has_dummy_hash;
 };
 
 static uint64_t rotl64(uint64_t x, int r) {
@@ -122,10 +124,18 @@ DsDatabase *ds_db_open(const char *path, int seed_demo) {
     if (path == NULL || path[0] == '\0') {
         return NULL;
     }
+    if (sodium_init() < 0) {
+        return NULL;
+    }
 
     DsDatabase *db = calloc(1, sizeof(*db));
     if (db == NULL) {
         return NULL;
+    }
+    if (crypto_pwhash_str(db->dummy_hash, "dummy-timing-pad", 16,
+                          crypto_pwhash_OPSLIMIT_INTERACTIVE,
+                          crypto_pwhash_MEMLIMIT_INTERACTIVE) == 0) {
+        db->has_dummy_hash = 1;
     }
 
     if (sqlite3_open(path, &db->conn) != SQLITE_OK) {
@@ -357,6 +367,10 @@ int ds_db_verify_user(DsDatabase *db, const char *username, const char *password
     int rc = sqlite3_step(stmt);
     if (rc != SQLITE_ROW) {
         sqlite3_finalize(stmt);
+        if (db->has_dummy_hash) {
+            volatile int dummy_ok = (crypto_pwhash_str_verify(db->dummy_hash, password, strlen(password)) == 0);
+            (void)dummy_ok;
+        }
         snprintf(err_buf, err_size, "invalid username or password");
         return -1;
     }

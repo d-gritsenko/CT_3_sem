@@ -1,6 +1,8 @@
 CC = gcc
-CFLAGS ?= -O2 -Wall -Wextra -std=c11 -pthread -Iinclude -MMD -MP -D_FORTIFY_SOURCE=2 -fstack-protector-strong -fPIE
-LDFLAGS ?= -Wl,-z,relro,-z,now
+CFLAGS ?= -O2
+override CFLAGS += -Wall -Wextra -std=c11 -pthread -Iinclude -MMD -MP -D_FORTIFY_SOURCE=2 -fstack-protector-strong -fPIE
+LDFLAGS ?=
+override LDFLAGS += -pie -Wl,-z,relro,-z,now
 GTK_CFLAGS = $(shell pkg-config --cflags gtk+-3.0)
 GTK_LIBS = $(shell pkg-config --libs gtk+-3.0)
 
@@ -145,7 +147,7 @@ install: all
 		install -m 0640 -o root -g deepspeak deploy/deepspeak.conf.example $(SYSCONFDIR)/deepspeak.conf; \
 	fi
 	install -Dm644 deploy/deepspeak.service $(UNITDIR)/deepspeak.service
-	systemctl daemon-reload
+	-systemctl daemon-reload
 	@echo "Installed DeepSpeak. Next steps:"
 	@echo "  sudo usermod -aG deepspeak <your_user>"
 	@echo "  sudo systemctl enable --now deepspeak"
