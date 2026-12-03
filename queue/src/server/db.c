@@ -106,6 +106,18 @@ static void seed_default_users_if_empty(DsDatabase *db) {
     }
 }
 
+static void chmod_db_aux_files(const char *path) {
+    char aux_path[512];
+    int nw = snprintf(aux_path, sizeof(aux_path), "%s-wal", path);
+    if (nw > 0 && (size_t)nw < sizeof(aux_path)) {
+        chmod(aux_path, 0600);
+    }
+    int ns = snprintf(aux_path, sizeof(aux_path), "%s-shm", path);
+    if (ns > 0 && (size_t)ns < sizeof(aux_path)) {
+        chmod(aux_path, 0600);
+    }
+}
+
 DsDatabase *ds_db_open(const char *path, int seed_demo) {
     if (path == NULL || path[0] == '\0') {
         return NULL;
@@ -132,11 +144,7 @@ DsDatabase *ds_db_open(const char *path, int seed_demo) {
     }
     sqlite3_exec(db->conn, "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;", NULL, NULL, NULL);
     if (!is_mem) {
-        char aux_path[300];
-        snprintf(aux_path, sizeof(aux_path), "%s-wal", path);
-        chmod(aux_path, 0600);
-        snprintf(aux_path, sizeof(aux_path), "%s-shm", path);
-        chmod(aux_path, 0600);
+        chmod_db_aux_files(path);
     }
 
     const char *sql =
@@ -244,6 +252,9 @@ DsDatabase *ds_db_open(const char *path, int seed_demo) {
 
     if (seed_demo) {
         seed_default_users_if_empty(db);
+    }
+    if (!is_mem) {
+        chmod_db_aux_files(path);
     }
     return db;
 }

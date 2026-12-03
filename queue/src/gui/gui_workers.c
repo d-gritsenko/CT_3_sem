@@ -172,8 +172,20 @@ void decrypt_dm_for_dialog(DsGuiApp *app, struct dialog_entry *d, const char *ra
         return;
     }
 
-    if (ensure_dialog_peer_pk(app, d, 0) &&
-        e2e_decrypt_dm(raw_text, d->peer_pk, my_sk, out, out_size) == 0) {
+    if (!ensure_dialog_peer_pk(app, d, 0)) {
+        e2e_zero(my_sk, sizeof(my_sk));
+        snprintf(out, out_size, "[🔒 Decryption failed]");
+        return;
+    }
+    if (d->pk_mismatch) {
+        e2e_zero(my_sk, sizeof(my_sk));
+        if (!d->is_room && strcmp(app->active_peer, d->peer) == 0 && !app->active_is_room) {
+            ui_update_chat_header(app);
+        }
+        snprintf(out, out_size, "[⚠ Key changed (TOFU mismatch) — verify in Encryption Info]");
+        return;
+    }
+    if (e2e_decrypt_dm(raw_text, d->peer_pk, my_sk, out, out_size) == 0) {
         e2e_zero(my_sk, sizeof(my_sk));
         return;
     }
@@ -184,11 +196,20 @@ void decrypt_dm_for_dialog(DsGuiApp *app, struct dialog_entry *d, const char *ra
         memcpy(prev_pk, d->peer_pk, E2E_PK_BYTES);
     }
 
-    if (ensure_dialog_peer_pk(app, d, 1) &&
-        (!had_prev || memcmp(prev_pk, d->peer_pk, E2E_PK_BYTES) != 0) &&
-        e2e_decrypt_dm(raw_text, d->peer_pk, my_sk, out, out_size) == 0) {
-        e2e_zero(my_sk, sizeof(my_sk));
-        return;
+    if (ensure_dialog_peer_pk(app, d, 1)) {
+        if (d->pk_mismatch) {
+            e2e_zero(my_sk, sizeof(my_sk));
+            if (!d->is_room && strcmp(app->active_peer, d->peer) == 0 && !app->active_is_room) {
+                ui_update_chat_header(app);
+            }
+            snprintf(out, out_size, "[⚠ Key changed (TOFU mismatch) — verify in Encryption Info]");
+            return;
+        }
+        if ((!had_prev || memcmp(prev_pk, d->peer_pk, E2E_PK_BYTES) != 0) &&
+            e2e_decrypt_dm(raw_text, d->peer_pk, my_sk, out, out_size) == 0) {
+            e2e_zero(my_sk, sizeof(my_sk));
+            return;
+        }
     }
 
     e2e_zero(my_sk, sizeof(my_sk));

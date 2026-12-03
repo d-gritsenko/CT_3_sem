@@ -135,8 +135,13 @@ static int add_x509_ext(X509 *cert, int nid, const char *val) {
 
 int ds_tls_ensure_self_signed_cert(const char *cert_path, const char *key_path,
                                    char *err_buf, size_t err_sz) {
+    if (err_buf != NULL && err_sz > 0) {
+        err_buf[0] = '\0';
+    }
     if (cert_path == NULL || cert_path[0] == '\0' || key_path == NULL || key_path[0] == '\0') {
-        snprintf(err_buf, err_sz, "invalid cert or key path");
+        if (err_buf != NULL && err_sz > 0) {
+            snprintf(err_buf, err_sz, "invalid cert or key path");
+        }
         return -1;
     }
     if (access(cert_path, R_OK) == 0 && access(key_path, R_OK) == 0) {
@@ -209,7 +214,9 @@ int ds_tls_ensure_self_signed_cert(const char *cert_path, const char *key_path,
     }
     if (ok && (write_bio_atomic(kbio, key_path, 0600) != 0 ||
                write_bio_atomic(cbio, cert_path, 0644) != 0)) {
-        snprintf(err_buf, err_sz, "failed to write TLS certificate/key files");
+        if (err_buf != NULL && err_sz > 0) {
+            snprintf(err_buf, err_sz, "failed to write TLS certificate/key files");
+        }
         ok = 0;
     } else if (!ok && err_buf != NULL && err_buf[0] == '\0') {
         tls_err_str(err_buf, err_sz, "X509 generate");
@@ -342,8 +349,13 @@ static int cert_tofu_check_and_save(const char *key, const char *fp_hex, int tru
     int status = E2E_TOFU_NEW;
     FILE *in = fopen(path, "r");
     if (in != NULL) {
-        char line[320];
+        char line[CFG_PATH_MAX + 128];
         while (fgets(line, sizeof(line), in) != NULL) {
+            if (strchr(line, '\n') == NULL && !feof(in)) {
+                int ch;
+                while ((ch = fgetc(in)) != EOF && ch != '\n') {}
+                continue;
+            }
             line[strcspn(line, "\r\n")] = '\0';
             char *eq = strchr(line, '=');
             if (eq == NULL) {
@@ -351,7 +363,7 @@ static int cert_tofu_check_and_save(const char *key, const char *fp_hex, int tru
             }
             *eq = '\0';
             if (strcmp(line, key) == 0) {
-                status = (CRYPTO_memcmp(eq + 1, fp_hex, 64) == 0 && strlen(eq + 1) == 64)
+                status = (strlen(eq + 1) == 64 && CRYPTO_memcmp(eq + 1, fp_hex, 64) == 0)
                              ? E2E_TOFU_MATCH
                              : E2E_TOFU_MISMATCH;
                 break;
@@ -378,9 +390,14 @@ static int cert_tofu_check_and_save(const char *key, const char *fp_hex, int tru
 
     in = fopen(path, "r");
     if (in != NULL) {
-        char line[320];
+        char line[CFG_PATH_MAX + 128];
         while (fgets(line, sizeof(line), in) != NULL) {
-            char copy[320];
+            if (strchr(line, '\n') == NULL && !feof(in)) {
+                int ch;
+                while ((ch = fgetc(in)) != EOF && ch != '\n') {}
+                continue;
+            }
+            char copy[CFG_PATH_MAX + 128];
             snprintf(copy, sizeof(copy), "%s", line);
             char *eq = strchr(copy, '=');
             if (eq != NULL) {

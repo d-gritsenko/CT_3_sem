@@ -35,6 +35,7 @@
 #define MAX_EPOLL_EVENTS 64
 #define MAX_TX_QUEUE_BYTES (32 * 1024 * 1024)
 #define MAX_BACKLOG_SANITY 1000000U
+#define MAX_PENDING_BACKLOG 10000
 #define MAX_DAEMON_LOG_BYTES (10LL * 1024LL * 1024LL)
 
 struct ds_strbuf {
@@ -247,6 +248,9 @@ static uint64_t gen_session_token(void) {
 }
 
 static void store_pending(DsArbiter *self, long msg_id, const char *from, const char *to, const char *text) {
+    if (self->pending_count >= MAX_PENDING_BACKLOG) {
+        return;
+    }
     if (self->pending_count >= self->pending_cap) {
         struct pending_msg *nb = ds_grow_array(self->pending, &self->pending_cap,
                                                self->pending_count + 1, 32, sizeof(*self->pending));
@@ -256,6 +260,7 @@ static void store_pending(DsArbiter *self, long msg_id, const char *from, const 
         self->pending = nb;
     }
     struct pending_msg *p = &self->pending[self->pending_count++];
+    memset(p, 0, sizeof(*p));
     p->msg_id = msg_id;
     snprintf(p->from, sizeof(p->from), "%.*s", MAX_NAME - 1, from);
     snprintf(p->to, sizeof(p->to), "%.*s", MAX_NAME - 1, to);
@@ -2489,19 +2494,8 @@ static void handle_misc_cmd(DsArbiter *self, struct peer_conn *conn, struct qmsg
         send_reply_strbuf(self, conn, msg->req_id, count, NULL, &list);
         strbuf_free(&list);
     } else if (msg->cmd == CMD_STORE) {
-        int cidx = find_authed_client(self, conn, msg->sender_id, msg->session_token, msg->cmd);
-        if (cidx >= 0) {
-            self->clients[cidx].last_seen = time(NULL);
-            msg->sender_name[MAX_NAME - 1] = '\0';
-            msg->name[MAX_NAME - 1] = '\0';
-            msg->text[MAX_TEXT - 1] = '\0';
-            store_pending(self, msg->msg_id, self->clients[cidx].name, msg->name, msg->text);
-            save_backlog(self);
-            char ts[16];
-            get_timestamp(ts, sizeof(ts));
-            ds_printf(CLR_DIM "[%s] " CLR_RESET CLR_YELLOW "~ stored offline: %s -> %s (#%ld)\n" CLR_RESET,
-                      ts, self->clients[cidx].name, msg->name, msg->msg_id);
-            fflush(stdout);
+        if (msg->req_id > 0) {
+            send_reply(self, conn, msg->req_id, -1, "unsupported command");
         }
     } else if (msg->cmd == CMD_ACK) {
         int cidx = find_authed_client(self, conn, msg->sender_id, msg->session_token, msg->cmd);

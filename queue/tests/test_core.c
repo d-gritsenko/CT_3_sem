@@ -694,6 +694,24 @@ static void test_tls_helpers(void) {
 
         unlink(crt);
         unlink(key);
+
+        /* ds_ensure_parent_dir must not overwrite permissions of existing dir */
+        char subdir[256];
+        snprintf(subdir, sizeof(subdir), "%s/keep750", tmpdir);
+        ASSERT_EQ_INT(mkdir(subdir, 0750), 0);
+        chmod(subdir, 0750);
+        char child[300];
+        snprintf(child, sizeof(child), "%s/subfile", subdir);
+        ASSERT_EQ_INT(ds_ensure_parent_dir(child, 0700), 0);
+        struct stat sst;
+        ASSERT_EQ_INT(stat(subdir, &sst), 0);
+        ASSERT_EQ_INT((sst.st_mode & 0777), 0750);
+        rmdir(subdir);
+
+        ASSERT_EQ_INT(ds_is_safe_user_filename("a=b"), 0);
+        ASSERT_EQ_INT(ds_parse_endpoint_ex("bad=host:9444", DS_DEFAULT_TCP_PORT,
+                                           host, sizeof(host), &port, &is_tcp, &use_tls), -1);
+
         rmdir(tmpdir);
     }
 }

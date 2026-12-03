@@ -481,6 +481,9 @@ int main(int argc, char *argv[]) {
         if (tls_opts.pin_hex == NULL && g_cfg.tls_pin[0] != '\0') {
             tls_opts.pin_hex = g_cfg.tls_pin;
         }
+        if (tls_opts.ca_file != NULL || tls_opts.pin_hex != NULL) {
+            tls_opts.allow_tofu = 0;
+        }
     }
 
     if (e2e_init() != 0) {
@@ -500,6 +503,7 @@ int main(int argc, char *argv[]) {
     }
 
     if (is_arbiter) {
+        umask(0077);
         if (ds_ensure_parent_dir(g_cfg.lock_path, 0700) < 0) {
             fprintf(stderr, "prepare lock dir (%s): %s\n", g_cfg.lock_path, strerror(errno));
             return 1;

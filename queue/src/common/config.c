@@ -145,7 +145,7 @@ int ds_is_safe_user_filename(const char *username) {
     }
     for (size_t i = 0; username[i] != '\0'; i++) {
         unsigned char c = (unsigned char)username[i];
-        if (c == '/' || c == '\\' || c == '.' || c <= 32 || c == 127) {
+        if (c == '/' || c == '\\' || c == '.' || c == '=' || c <= 32 || c == 127) {
             return 0;
         }
     }
@@ -222,10 +222,11 @@ int ds_ensure_parent_dir(const char *file_path, unsigned int mode) {
     }
     memcpy(dir, file_path, dlen);
     dir[dlen] = '\0';
-    if (mkdir(dir, (mode_t)mode) < 0 && errno != EEXIST) {
+    if (mkdir(dir, (mode_t)mode) == 0) {
+        chmod(dir, (mode_t)mode);
+    } else if (errno != EEXIST) {
         return -1;
     }
-    chmod(dir, (mode_t)mode);
     return 0;
 }
 
@@ -700,7 +701,7 @@ int ds_parse_endpoint_ex(const char *spec, int default_port,
     }
     for (size_t i = 0; i < host_len; i++) {
         unsigned char c = (unsigned char)host_start[i];
-        if (c <= 32 || c == '/' || c == '\\') {
+        if (c <= 32 || c >= 127 || c == '/' || c == '\\' || c == '=') {
             return -1;
         }
     }

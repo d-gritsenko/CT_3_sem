@@ -390,10 +390,7 @@ static int perform_tls_connect(int fd, const char *host, int port, int timeout_m
     const char *ca_file = (opts != NULL) ? opts->ca_file : NULL;
     const char *pin_hex = (opts != NULL) ? opts->pin_hex : NULL;
     int has_ca = (ca_file != NULL && ca_file[0] != '\0');
-    int allow_tofu = (opts != NULL) ? opts->allow_tofu : (!has_ca);
-    if (has_ca && (opts == NULL || opts->allow_tofu == 0)) {
-        allow_tofu = 0;
-    }
+    int allow_tofu = (!has_ca && (opts == NULL || opts->allow_tofu != 0));
     int trust_new = (opts != NULL) ? opts->trust_new : 0;
 
     SSL_CTX *ctx = ds_tls_create_client_ctx(ca_file, ebuf, esz);
@@ -415,11 +412,19 @@ static int perform_tls_connect(int fd, const char *host, int port, int timeout_m
         errno = EPROTO;
         return -1;
     }
+    int host_ok = 0;
     if (ds_tls_is_ip_literal(host)) {
-        X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), host);
+        host_ok = (X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), host) == 1);
     } else {
-        SSL_set_tlsext_host_name(ssl, host);
-        SSL_set1_host(ssl, host);
+        host_ok = (SSL_set_tlsext_host_name(ssl, host) == 1 &&
+                   SSL_set1_host(ssl, host) == 1);
+    }
+    if (!host_ok) {
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        snprintf(ebuf, esz, "TLS hostname/IP verification setup failed");
+        errno = EINVAL;
+        return -1;
     }
 
     struct timespec start;

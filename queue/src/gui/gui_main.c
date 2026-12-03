@@ -820,6 +820,9 @@ int ds_gui_app_run(DsGuiApp *app, int argc, char *argv[]) {
     if (tls_opts.pin_hex == NULL && app->srv_cfg.tls_pin[0] != '\0') {
         tls_opts.pin_hex = app->srv_cfg.tls_pin;
     }
+    if (tls_opts.ca_file != NULL || tls_opts.pin_hex != NULL) {
+        tls_opts.allow_tofu = 0;
+    }
 
     char endpoint[CFG_PATH_MAX];
     ds_resolve_client_endpoint(&app->srv_cfg, cli_ep, endpoint, sizeof(endpoint));

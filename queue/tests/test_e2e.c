@@ -431,6 +431,79 @@ int main(void) {
     free(bob_blob);
     g_checks++;
 
+    /* 13. CA verification MUST NOT fall back to TOFU even if allow_tofu=1 */
+    char wrong_crt[512], wrong_key[512], tls_err[160];
+    snprintf(wrong_crt, sizeof(wrong_crt), "%s/wrong.crt", tmp);
+    snprintf(wrong_key, sizeof(wrong_key), "%s/wrong.key", tmp);
+    if (ds_tls_ensure_self_signed_cert(wrong_crt, wrong_key, tls_err, sizeof(tls_err)) != 0) {
+        fprintf(stderr, "FAIL: generate wrong CA cert\n");
+        goto cleanup;
+    }
+    struct ds_tls_client_opts ca_opts;
+    memset(&ca_opts, 0, sizeof(ca_opts));
+    ca_opts.ca_file = wrong_crt;
+    ca_opts.allow_tofu = 1;
+    DsClientConn *c_ca = ds_conn_connect_tls(tls_ep, 3000, &ca_opts);
+    if (c_ca != NULL) {
+        ds_conn_destroy(c_ca);
+        fprintf(stderr, "FAIL: untrusted CA cert fell back to TOFU!\n");
+        goto cleanup;
+    }
+    g_checks++;
+
+    /* 14. CMD_STORE is rejected */
+    struct qmsg sreq, srep;
+    memset(&sreq, 0, sizeof(sreq));
+    sreq.cmd = CMD_STORE;
+    sreq.sender_id = id_a;
+    sreq.session_token = tok_a;
+    snprintf(sreq.name, sizeof(sreq.name), "bobe2e");
+    snprintf(sreq.text, sizeof(sreq.text), "[[FILE:fake|1|x]]");
+    uint8_t *spay = NULL;
+    if (ds_conn_request(c_alice, &sreq, NULL, &srep, &spay, 3000) < 0 || srep.target_id >= 0) {
+        free(spay);
+        fprintf(stderr, "FAIL: CMD_STORE was accepted!\n");
+        goto cleanup;
+    }
+    free(spay);
+    g_checks++;
+
+    /* 15. Database and WAL file permissions must be 0600 even in foreground arbiter */
+    char db_p[512], wal_p[512];
+    snprintf(db_p, sizeof(db_p), "%s/ds.db", srv_dir);
+    snprintf(wal_p, sizeof(wal_p), "%s/ds.db-wal", srv_dir);
+    struct stat db_st;
+    if (stat(db_p, &db_st) != 0 || (db_st.st_mode & 0777) != 0600) {
+        fprintf(stderr, "FAIL: ds.db mode expected 0600\n");
+        goto cleanup;
+    }
+    if (stat(wal_p, &db_st) == 0 && (db_st.st_mode & 0777) != 0600) {
+        fprintf(stderr, "FAIL: ds.db-wal mode expected 0600\n");
+        goto cleanup;
+    }
+    g_checks++;
+
+    /* 16. Malformed short fingerprint in known_certs must trigger mismatch safely without OOB read */
+    char kc_path[512];
+    snprintf(kc_path, sizeof(kc_path), "%s/.deepspeak/server.known_certs", home_dir);
+    FILE *kcf = fopen(kc_path, "w");
+    if (kcf == NULL) {
+        fprintf(stderr, "FAIL: open known_certs\n");
+        goto cleanup;
+    }
+    fprintf(kcf, "127.0.0.1:%d=short\n", port);
+    fclose(kcf);
+    struct ds_tls_client_opts mm_opts;
+    memset(&mm_opts, 0, sizeof(mm_opts));
+    mm_opts.allow_tofu = 1;
+    DsClientConn *c_mm = ds_conn_connect_tls(tls_ep, 3000, &mm_opts);
+    if (c_mm != NULL) {
+        ds_conn_destroy(c_mm);
+        fprintf(stderr, "FAIL: malformed known_certs line did not mismatch!\n");
+        goto cleanup;
+    }
+    g_checks++;
+
     rc = 0;
     printf("DeepSpeak E2E integration tests: %d checks passed.\n", g_checks);
 
