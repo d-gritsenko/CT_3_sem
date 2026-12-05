@@ -85,6 +85,7 @@ struct img_fetch_task {
     char peer[MAX_NAME];
     char sz_str[32];
     int is_e2e;
+    int is_outgoing;
     int has_peer_pk;
     unsigned char peer_pk[E2E_PK_BYTES];
     GdkPixbuf *pixbuf;
@@ -115,7 +116,7 @@ static void pixbuf_task_free(gpointer data) {
 }
 
 static int fetch_and_decrypt_attachment(DsGuiApp *app, int expected_gen,
-                                        const char *stored, int is_e2e,
+                                        const char *stored, int is_e2e, int is_outgoing,
                                         const char *peer, const unsigned char *known_peer_pk,
                                         int allow_dialog_lookup,
                                         uint8_t **out_data, size_t *out_len,
@@ -222,7 +223,8 @@ static int fetch_and_decrypt_attachment(DsGuiApp *app, int expected_gen,
         }
         uint8_t *plain = NULL;
         size_t plain_len = 0;
-        int drc = e2e_decrypt_blob(file_buf, (size_t)fsize, peer_pk, my_sk, &plain, &plain_len);
+        int drc = e2e_decrypt_blob_dir(file_buf, (size_t)fsize, is_outgoing,
+                                       peer_pk, my_sk, &plain, &plain_len);
         e2e_zero(file_buf, (size_t)fsize);
         free(file_buf);
         e2e_zero(my_sk, sizeof(my_sk));
@@ -247,6 +249,7 @@ static void on_file_download_clicked(GtkWidget *btn, gpointer data) {
     const char *orig_p = g_object_get_data(G_OBJECT(btn), "orig");
     const char *peer_p = g_object_get_data(G_OBJECT(btn), "peer");
     int is_e2e = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(btn), "is_e2e"));
+    int is_outgoing = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(btn), "is_outgoing"));
     if (app == NULL || stored_p == NULL || stored_p[0] == '\0') {
         return;
     }
@@ -295,7 +298,8 @@ static void on_file_download_clicked(GtkWidget *btn, gpointer data) {
     uint8_t *plain_buf = NULL;
     size_t plain_len = 0;
     char err[MAX_TEXT + 64] = "";
-    if (fetch_and_decrypt_attachment(app, expected_gen, stored, is_e2e, peer, NULL, 1,
+    if (fetch_and_decrypt_attachment(app, expected_gen, stored, is_e2e, is_outgoing,
+                                     peer, NULL, 1,
                                      &plain_buf, &plain_len, err, sizeof(err)) != 0) {
         ui_append_error(app, err[0] != '\0' ? err : "Download failed.");
     } else if (ds_write_file_bytes(save_path, plain_buf, (long)plain_len, 0600) == 0) {
@@ -371,7 +375,8 @@ static const char *pixbuf_type_for_filename(const char *name) {
 }
 
 static GdkPixbuf *conn_fetch_pixbuf(DsGuiApp *app, int expected_gen,
-                                    const char *stored, const char *orig, int is_e2e,
+                                    const char *stored, const char *orig,
+                                    int is_e2e, int is_outgoing,
                                     const char *peer, const unsigned char *known_peer_pk) {
     const char *img_type = pixbuf_type_for_filename(orig);
     if (img_type == NULL) {
@@ -379,7 +384,8 @@ static GdkPixbuf *conn_fetch_pixbuf(DsGuiApp *app, int expected_gen,
     }
     uint8_t *file_buf = NULL;
     size_t fsize = 0;
-    if (fetch_and_decrypt_attachment(app, expected_gen, stored, is_e2e, peer, known_peer_pk, 0,
+    if (fetch_and_decrypt_attachment(app, expected_gen, stored, is_e2e, is_outgoing,
+                                     peer, known_peer_pk, 0,
                                      &file_buf, &fsize, NULL, 0) != 0) {
         return NULL;
     }
@@ -503,7 +509,8 @@ void *ds_gui_img_worker(void *arg) {
 
         if (app->running &&
             t->gen == __atomic_load_n(&app->auth_gen, __ATOMIC_SEQ_CST)) {
-            t->pixbuf = conn_fetch_pixbuf(app, t->gen, t->stored, t->orig, t->is_e2e, t->peer,
+            t->pixbuf = conn_fetch_pixbuf(app, t->gen, t->stored, t->orig,
+                                          t->is_e2e, t->is_outgoing, t->peer,
                                           t->has_peer_pk ? t->peer_pk : NULL);
         }
         if (app->running &&
@@ -558,6 +565,7 @@ static void ui_attach_file_widget(DsGuiApp *app, GtkTextChildAnchor *anchor) {
     const char *orig = g_object_get_data(G_OBJECT(anchor), "orig");
     const char *peer = g_object_get_data(G_OBJECT(anchor), "peer");
     int is_e2e = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(anchor), "is_e2e"));
+    int is_outgoing = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(anchor), "is_outgoing"));
     long fsize = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(anchor), "fsize"));
     if (stored == NULL || orig == NULL) {
         return;
@@ -584,6 +592,7 @@ static void ui_attach_file_widget(DsGuiApp *app, GtkTextChildAnchor *anchor) {
                 snprintf(t->orig, sizeof(t->orig), "%.*s", (int)sizeof(t->orig) - 1, orig);
                 snprintf(t->sz_str, sizeof(t->sz_str), "%.*s", (int)sizeof(t->sz_str) - 1, sz_str);
                 t->is_e2e = is_e2e;
+                t->is_outgoing = is_outgoing;
                 if (peer != NULL) {
                     snprintf(t->peer, sizeof(t->peer), "%.*s", MAX_NAME - 1, peer);
                 }
@@ -627,6 +636,7 @@ static void ui_attach_file_widget(DsGuiApp *app, GtkTextChildAnchor *anchor) {
     g_object_set_data_full(G_OBJECT(btn), "stored", g_strdup(stored), g_free);
     g_object_set_data_full(G_OBJECT(btn), "orig", g_strdup(orig), g_free);
     g_object_set_data(G_OBJECT(btn), "is_e2e", GINT_TO_POINTER(is_e2e));
+    g_object_set_data(G_OBJECT(btn), "is_outgoing", GINT_TO_POINTER(is_outgoing));
     if (peer != NULL) {
         g_object_set_data_full(G_OBJECT(btn), "peer", g_strdup(peer), g_free);
     }
@@ -653,7 +663,7 @@ static void ui_attach_dialog_widgets(DsGuiApp *app, struct dialog_entry *d) {
 
 static GtkTextChildAnchor *ui_insert_file_or_text(DsGuiApp *app, struct dialog_entry *d,
                                                    GtkTextBuffer *buf, GtkTextIter *end,
-                                                   const char *body) {
+                                                   int is_outgoing, const char *body) {
     char stored[96];
     char orig[96];
     long fsize = 0;
@@ -671,6 +681,7 @@ static GtkTextChildAnchor *ui_insert_file_or_text(DsGuiApp *app, struct dialog_e
         g_object_set_data_full(G_OBJECT(anchor), "orig", g_strdup(orig), g_free);
         g_object_set_data(G_OBJECT(anchor), "fsize", GINT_TO_POINTER((int)fsize));
         g_object_set_data(G_OBJECT(anchor), "is_e2e", GINT_TO_POINTER(is_e2e));
+        g_object_set_data(G_OBJECT(anchor), "is_outgoing", GINT_TO_POINTER(is_outgoing));
         g_object_set_data_full(G_OBJECT(anchor), "peer", g_strdup(d->peer), g_free);
         if (app->w.chat_view != NULL && gtk_text_view_get_buffer(GTK_TEXT_VIEW(app->w.chat_view)) == buf) {
             ui_attach_file_widget(app, anchor);
@@ -821,7 +832,7 @@ void ui_append_dialog_msg_ts(DsGuiApp *app, struct dialog_entry *d, long msg_id,
     char dummy_s[96];
     char dummy_o[96];
     int is_file = parse_file_marker(display_body, dummy_s, sizeof(dummy_s), NULL, dummy_o, sizeof(dummy_o));
-    GtkTextChildAnchor *anc = ui_insert_file_or_text(app, d, d->buf, &end, display_body);
+    GtkTextChildAnchor *anc = ui_insert_file_or_text(app, d, d->buf, &end, is_outgoing, display_body);
 
     if (is_edited && !is_file) {
         gtk_text_buffer_get_end_iter(d->buf, &end);
@@ -1723,7 +1734,8 @@ static int prepare_dm_wire_text(DsGuiApp *app, struct dialog_entry *d, const cha
                 : "Recipient key changed (TOFU mismatch)! Verify via Encryption Info before sending.");
             return -1;
         }
-        if (e2e_encrypt_dm(plain_text, d->peer_pk, my_sk, wire_out, wire_size) != 0) {
+        if (e2e_encrypt_dm_ctx(plain_text, is_edit ? "edit" : "dm",
+                               d->peer_pk, my_sk, wire_out, wire_size) != 0) {
             e2e_zero(my_sk, sizeof(my_sk));
             ui_append_error(app, "Message too long for encryption (max ~719 bytes).");
             return -1;

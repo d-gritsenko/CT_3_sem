@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 static pthread_mutex_t g_e2e_tofu_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_e2e_key_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 static int read_exact(int fd, unsigned char *buf, size_t len) {
     size_t got = 0;
@@ -72,9 +73,27 @@ int e2e_load_or_create_keypair(const char *username,
         return -1;
     }
 
-    int fd = open(key_path, O_RDONLY | O_NOFOLLOW);
+    char lock_path[1176];
+    int ln = snprintf(lock_path, sizeof(lock_path), "%s.lock", key_path);
+    if (ln < 0 || (size_t)ln >= sizeof(lock_path)) {
+        return -1;
+    }
+
+    pthread_mutex_lock(&g_e2e_key_mtx);
+    int lfd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (lfd < 0) {
+        pthread_mutex_unlock(&g_e2e_key_mtx);
+        return -1;
+    }
+    fchmod(lfd, 0600);
+    while (flock(lfd, LOCK_EX) < 0 && errno == EINTR) {}
+
+    int fd = open(key_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
         if (errno != ENOENT) {
+            flock(lfd, LOCK_UN);
+            close(lfd);
+            pthread_mutex_unlock(&g_e2e_key_mtx);
             return -1;
         }
     } else {
@@ -98,6 +117,9 @@ int e2e_load_or_create_keypair(const char *username,
             fchmod(fd, 0600);
         }
         close(fd);
+        flock(lfd, LOCK_UN);
+        close(lfd);
+        pthread_mutex_unlock(&g_e2e_key_mtx);
         return ok ? 0 : -1;
     }
 
@@ -111,11 +133,17 @@ int e2e_load_or_create_keypair(const char *username,
     int tn = snprintf(tmpl, sizeof(tmpl), "%s.tmp.XXXXXX", key_path);
     if (tn < 0 || (size_t)tn >= sizeof(tmpl)) {
         sodium_memzero(out_raw, sizeof(out_raw));
+        flock(lfd, LOCK_UN);
+        close(lfd);
+        pthread_mutex_unlock(&g_e2e_key_mtx);
         return -1;
     }
     int wfd = mkstemp(tmpl);
     if (wfd < 0) {
         sodium_memzero(out_raw, sizeof(out_raw));
+        flock(lfd, LOCK_UN);
+        close(lfd);
+        pthread_mutex_unlock(&g_e2e_key_mtx);
         return -1;
     }
     fchmod(wfd, 0600);
@@ -125,11 +153,17 @@ int e2e_load_or_create_keypair(const char *username,
 
     if (wr != 0 || cr != 0 || rename(tmpl, key_path) != 0) {
         unlink(tmpl);
+        flock(lfd, LOCK_UN);
+        close(lfd);
+        pthread_mutex_unlock(&g_e2e_key_mtx);
         return -1;
     }
     if (was_created != NULL) {
         *was_created = 1;
     }
+    flock(lfd, LOCK_UN);
+    close(lfd);
+    pthread_mutex_unlock(&g_e2e_key_mtx);
     return 0;
 }
 
@@ -174,18 +208,70 @@ int e2e_is_encrypted(const char *text) {
            strcmp(text + tlen - slen, E2E_SUFFIX) == 0;
 }
 
-int e2e_encrypt_dm(const char *plaintext,
-                   const unsigned char peer_pk[E2E_PK_BYTES],
-                   const unsigned char my_sk[E2E_SK_BYTES],
-                   char *out_buf, size_t out_size) {
+static int e2e_derive_aead(const char *tag, int is_outgoing,
+                           const unsigned char peer_pk[E2E_PK_BYTES],
+                           const unsigned char my_sk[E2E_SK_BYTES],
+                           unsigned char subkey_out[crypto_aead_xchacha20poly1305_ietf_KEYBYTES],
+                           uint8_t *aad_out, size_t aad_cap, size_t *aad_len_out) {
+    if (tag == NULL || peer_pk == NULL || my_sk == NULL ||
+        subkey_out == NULL || aad_out == NULL || aad_len_out == NULL) {
+        return -1;
+    }
+    size_t tag_len = strlen(tag);
+    if (tag_len == 0 || tag_len > 24 || tag_len + 1 + E2E_PK_BYTES * 2 > aad_cap) {
+        return -1;
+    }
+
+    unsigned char my_pk[E2E_PK_BYTES];
+    if (crypto_scalarmult_base(my_pk, my_sk) != 0) {
+        return -1;
+    }
+    unsigned char shared[crypto_scalarmult_BYTES];
+    if (crypto_scalarmult(shared, my_sk, peer_pk) != 0) {
+        sodium_memzero(my_pk, sizeof(my_pk));
+        return -1;
+    }
+
+    const unsigned char *sender_pk = is_outgoing ? my_pk : peer_pk;
+    const unsigned char *recip_pk = is_outgoing ? peer_pk : my_pk;
+
+    memcpy(aad_out, tag, tag_len);
+    aad_out[tag_len] = ':';
+    memcpy(aad_out + tag_len + 1, sender_pk, E2E_PK_BYTES);
+    memcpy(aad_out + tag_len + 1 + E2E_PK_BYTES, recip_pk, E2E_PK_BYTES);
+    *aad_len_out = tag_len + 1 + E2E_PK_BYTES * 2;
+
+    crypto_generichash_state st;
+    crypto_generichash_init(&st, NULL, 0, crypto_aead_xchacha20poly1305_ietf_KEYBYTES);
+    crypto_generichash_update(&st, shared, sizeof(shared));
+    crypto_generichash_update(&st, aad_out, *aad_len_out);
+    crypto_generichash_final(&st, subkey_out, crypto_aead_xchacha20poly1305_ietf_KEYBYTES);
+
+    sodium_memzero(&st, sizeof(st));
+    sodium_memzero(shared, sizeof(shared));
+    sodium_memzero(my_pk, sizeof(my_pk));
+    return 0;
+}
+
+int e2e_encrypt_dm_ctx(const char *plaintext, const char *ctx,
+                       const unsigned char peer_pk[E2E_PK_BYTES],
+                       const unsigned char my_sk[E2E_SK_BYTES],
+                       char *out_buf, size_t out_size) {
     if (plaintext == NULL || peer_pk == NULL || my_sk == NULL ||
         out_buf == NULL || out_size == 0) {
         return -1;
     }
 
+    const char *sub = (ctx != NULL && ctx[0] != '\0') ? ctx : "dm";
+    char full_tag[28];
+    int tn = snprintf(full_tag, sizeof(full_tag), "DS-DM-v2:%s", sub);
+    if (tn <= 0 || (size_t)tn >= sizeof(full_tag)) {
+        return -1;
+    }
+
     size_t plen = strlen(plaintext);
-    size_t cipher_len = plen + crypto_box_MACBYTES;
-    size_t raw_len = crypto_box_NONCEBYTES + cipher_len;
+    size_t cipher_len = plen + crypto_aead_xchacha20poly1305_ietf_ABYTES;
+    size_t raw_len = crypto_aead_xchacha20poly1305_ietf_NPUBBYTES + cipher_len;
     size_t b64_max = sodium_base64_encoded_len(raw_len, sodium_base64_VARIANT_ORIGINAL);
     size_t prefix_len = strlen(E2E_PREFIX);
     size_t suffix_len = strlen(E2E_SUFFIX);
@@ -194,26 +280,44 @@ int e2e_encrypt_dm(const char *plaintext,
         return -1;
     }
 
+    unsigned char key[crypto_aead_xchacha20poly1305_ietf_KEYBYTES];
+    uint8_t aad[96];
+    size_t aad_len = 0;
+    if (e2e_derive_aead(full_tag, 1, peer_pk, my_sk, key, aad, sizeof(aad), &aad_len) != 0) {
+        return -1;
+    }
+
     unsigned char *raw = malloc(raw_len);
     char *b64 = malloc(b64_max);
     if (raw == NULL || b64 == NULL) {
+        sodium_memzero(key, sizeof(key));
+        sodium_memzero(aad, sizeof(aad));
         free(raw);
         free(b64);
         return -1;
     }
 
-    randombytes_buf(raw, crypto_box_NONCEBYTES);
-    int rc = crypto_box_easy(raw + crypto_box_NONCEBYTES,
-                             (const unsigned char *)plaintext,
-                             (unsigned long long)plen,
-                             raw,
-                             peer_pk,
-                             my_sk);
+    randombytes_buf(raw, crypto_aead_xchacha20poly1305_ietf_NPUBBYTES);
+    unsigned long long out_clen = 0;
+    int rc = crypto_aead_xchacha20poly1305_ietf_encrypt(
+        raw + crypto_aead_xchacha20poly1305_ietf_NPUBBYTES,
+        &out_clen,
+        (const unsigned char *)plaintext,
+        (unsigned long long)plen,
+        aad,
+        (unsigned long long)aad_len,
+        NULL,
+        raw,
+        key
+    );
     if (rc == 0) {
-        sodium_bin2base64(b64, b64_max, raw, raw_len, sodium_base64_VARIANT_ORIGINAL);
+        size_t total_raw = crypto_aead_xchacha20poly1305_ietf_NPUBBYTES + (size_t)out_clen;
+        sodium_bin2base64(b64, b64_max, raw, total_raw, sodium_base64_VARIANT_ORIGINAL);
         snprintf(out_buf, out_size, "%s%s%s", E2E_PREFIX, b64, E2E_SUFFIX);
     }
 
+    sodium_memzero(key, sizeof(key));
+    sodium_memzero(aad, sizeof(aad));
     sodium_memzero(raw, raw_len);
     sodium_memzero(b64, b64_max);
     free(raw);
@@ -221,12 +325,19 @@ int e2e_encrypt_dm(const char *plaintext,
     return (rc == 0) ? 0 : -1;
 }
 
-int e2e_decrypt_dm(const char *encoded,
-                   const unsigned char peer_pk[E2E_PK_BYTES],
-                   const unsigned char my_sk[E2E_SK_BYTES],
-                   char *out_plain, size_t out_size) {
+int e2e_decrypt_dm_ctx(const char *encoded, const char *ctx, int is_outgoing,
+                       const unsigned char peer_pk[E2E_PK_BYTES],
+                       const unsigned char my_sk[E2E_SK_BYTES],
+                       char *out_plain, size_t out_size) {
     if (!e2e_is_encrypted(encoded) || peer_pk == NULL || my_sk == NULL ||
         out_plain == NULL || out_size == 0) {
+        return -1;
+    }
+
+    const char *sub = (ctx != NULL && ctx[0] != '\0') ? ctx : "dm";
+    char full_tag[28];
+    int tn = snprintf(full_tag, sizeof(full_tag), "DS-DM-v2:%s", sub);
+    if (tn <= 0 || (size_t)tn >= sizeof(full_tag)) {
         return -1;
     }
 
@@ -249,35 +360,67 @@ int e2e_decrypt_dm(const char *encoded,
                                 NULL, &raw_len, &b64_end,
                                 sodium_base64_VARIANT_ORIGINAL);
     if (dec != 0 || b64_end != encoded + prefix_len + b64_len ||
-        raw_len < crypto_box_NONCEBYTES + crypto_box_MACBYTES) {
+        raw_len < crypto_aead_xchacha20poly1305_ietf_NPUBBYTES + crypto_aead_xchacha20poly1305_ietf_ABYTES) {
         sodium_memzero(raw, b64_len);
         free(raw);
         return -1;
     }
 
-    size_t cipher_len = raw_len - crypto_box_NONCEBYTES;
-    size_t plain_len = cipher_len - crypto_box_MACBYTES;
-    if (plain_len + 1 > out_size) {
+    size_t cipher_len = raw_len - crypto_aead_xchacha20poly1305_ietf_NPUBBYTES;
+    size_t max_plain_len = cipher_len - crypto_aead_xchacha20poly1305_ietf_ABYTES;
+    if (max_plain_len + 1 > out_size) {
         sodium_memzero(raw, b64_len);
         free(raw);
         return -1;
     }
 
-    int rc = crypto_box_open_easy((unsigned char *)out_plain,
-                                  raw + crypto_box_NONCEBYTES,
-                                  (unsigned long long)cipher_len,
-                                  raw,
-                                  peer_pk,
-                                  my_sk);
-    if (rc == 0) {
+    unsigned char key[crypto_aead_xchacha20poly1305_ietf_KEYBYTES];
+    uint8_t aad[96];
+    size_t aad_len = 0;
+    if (e2e_derive_aead(full_tag, is_outgoing, peer_pk, my_sk, key, aad, sizeof(aad), &aad_len) != 0) {
+        sodium_memzero(raw, b64_len);
+        free(raw);
+        return -1;
+    }
+
+    unsigned long long plain_len = 0;
+    int rc = crypto_aead_xchacha20poly1305_ietf_decrypt(
+        (unsigned char *)out_plain,
+        &plain_len,
+        NULL,
+        raw + crypto_aead_xchacha20poly1305_ietf_NPUBBYTES,
+        (unsigned long long)cipher_len,
+        aad,
+        (unsigned long long)aad_len,
+        raw,
+        key
+    );
+    if (rc == 0 && (size_t)plain_len < out_size) {
         out_plain[plain_len] = '\0';
     } else {
         out_plain[0] = '\0';
+        rc = -1;
     }
 
+    sodium_memzero(key, sizeof(key));
+    sodium_memzero(aad, sizeof(aad));
     sodium_memzero(raw, b64_len);
     free(raw);
     return (rc == 0) ? 0 : -1;
+}
+
+int e2e_encrypt_dm(const char *plaintext,
+                   const unsigned char peer_pk[E2E_PK_BYTES],
+                   const unsigned char my_sk[E2E_SK_BYTES],
+                   char *out_buf, size_t out_size) {
+    return e2e_encrypt_dm_ctx(plaintext, "dm", peer_pk, my_sk, out_buf, out_size);
+}
+
+int e2e_decrypt_dm(const char *encoded,
+                   const unsigned char peer_pk[E2E_PK_BYTES],
+                   const unsigned char my_sk[E2E_SK_BYTES],
+                   char *out_plain, size_t out_size) {
+    return e2e_decrypt_dm_ctx(encoded, "dm", 0, peer_pk, my_sk, out_plain, out_size);
 }
 
 int e2e_is_encrypted_blob(const uint8_t *data, size_t len) {
@@ -305,20 +448,41 @@ int e2e_encrypt_blob(const uint8_t *plain, size_t plain_len,
         return -1;
     }
 
+    unsigned char key[crypto_aead_xchacha20poly1305_ietf_KEYBYTES];
+    uint8_t aad[96];
+    size_t aad_len = 0;
+    if (e2e_derive_aead("DS-FILE-v2", 1, peer_pk, my_sk, key, aad, sizeof(aad), &aad_len) != 0) {
+        return -1;
+    }
+
     size_t total = plain_len + E2E_FILE_OVERHEAD;
     uint8_t *buf = malloc(total);
     if (buf == NULL) {
+        sodium_memzero(key, sizeof(key));
+        sodium_memzero(aad, sizeof(aad));
         return -1;
     }
 
     memcpy(buf, E2E_FILE_MAGIC, E2E_FILE_MAGIC_LEN);
     uint8_t *nonce = buf + E2E_FILE_MAGIC_LEN;
-    uint8_t *cipher = nonce + crypto_box_NONCEBYTES;
-    randombytes_buf(nonce, crypto_box_NONCEBYTES);
+    uint8_t *cipher = nonce + E2E_FILE_NONCE_BYTES;
+    randombytes_buf(nonce, E2E_FILE_NONCE_BYTES);
 
-    int rc = crypto_box_easy(cipher, plain, (unsigned long long)plain_len,
-                             nonce, peer_pk, my_sk);
-    if (rc != 0) {
+    unsigned long long out_clen = 0;
+    int rc = crypto_aead_xchacha20poly1305_ietf_encrypt(
+        cipher,
+        &out_clen,
+        plain,
+        (unsigned long long)plain_len,
+        aad,
+        (unsigned long long)aad_len,
+        NULL,
+        nonce,
+        key
+    );
+    sodium_memzero(key, sizeof(key));
+    sodium_memzero(aad, sizeof(aad));
+    if (rc != 0 || (size_t)out_clen + E2E_FILE_MAGIC_LEN + E2E_FILE_NONCE_BYTES != total) {
         sodium_memzero(buf, total);
         free(buf);
         return -1;
@@ -329,10 +493,10 @@ int e2e_encrypt_blob(const uint8_t *plain, size_t plain_len,
     return 0;
 }
 
-int e2e_decrypt_blob(const uint8_t *enc, size_t enc_len,
-                     const unsigned char peer_pk[E2E_PK_BYTES],
-                     const unsigned char my_sk[E2E_SK_BYTES],
-                     uint8_t **out_plain, size_t *out_plain_len) {
+int e2e_decrypt_blob_dir(const uint8_t *enc, size_t enc_len, int is_outgoing,
+                         const unsigned char peer_pk[E2E_PK_BYTES],
+                         const unsigned char my_sk[E2E_SK_BYTES],
+                         uint8_t **out_plain, size_t *out_plain_len) {
     if (out_plain != NULL) {
         *out_plain = NULL;
     }
@@ -344,30 +508,59 @@ int e2e_decrypt_blob(const uint8_t *enc, size_t enc_len,
         return -1;
     }
 
-    size_t plain_len = enc_len - E2E_FILE_OVERHEAD;
-    if (plain_len == 0) {
+    size_t plain_cap = enc_len - E2E_FILE_OVERHEAD;
+    if (plain_cap == 0) {
         return -1;
     }
-    uint8_t *plain = malloc(plain_len);
+
+    unsigned char key[crypto_aead_xchacha20poly1305_ietf_KEYBYTES];
+    uint8_t aad[96];
+    size_t aad_len = 0;
+    if (e2e_derive_aead("DS-FILE-v2", is_outgoing, peer_pk, my_sk, key, aad, sizeof(aad), &aad_len) != 0) {
+        return -1;
+    }
+
+    uint8_t *plain = malloc(plain_cap);
     if (plain == NULL) {
+        sodium_memzero(key, sizeof(key));
+        sodium_memzero(aad, sizeof(aad));
         return -1;
     }
 
     const uint8_t *nonce = enc + E2E_FILE_MAGIC_LEN;
-    const uint8_t *cipher = nonce + crypto_box_NONCEBYTES;
-    size_t cipher_len = enc_len - E2E_FILE_MAGIC_LEN - crypto_box_NONCEBYTES;
+    const uint8_t *cipher = nonce + E2E_FILE_NONCE_BYTES;
+    size_t cipher_len = enc_len - E2E_FILE_MAGIC_LEN - E2E_FILE_NONCE_BYTES;
 
-    int rc = crypto_box_open_easy(plain, cipher, (unsigned long long)cipher_len,
-                                  nonce, peer_pk, my_sk);
-    if (rc != 0) {
-        sodium_memzero(plain, plain_len);
+    unsigned long long actual_plen = 0;
+    int rc = crypto_aead_xchacha20poly1305_ietf_decrypt(
+        plain,
+        &actual_plen,
+        NULL,
+        cipher,
+        (unsigned long long)cipher_len,
+        aad,
+        (unsigned long long)aad_len,
+        nonce,
+        key
+    );
+    sodium_memzero(key, sizeof(key));
+    sodium_memzero(aad, sizeof(aad));
+    if (rc != 0 || actual_plen == 0 || (size_t)actual_plen > plain_cap) {
+        sodium_memzero(plain, plain_cap);
         free(plain);
         return -1;
     }
 
     *out_plain = plain;
-    *out_plain_len = plain_len;
+    *out_plain_len = (size_t)actual_plen;
     return 0;
+}
+
+int e2e_decrypt_blob(const uint8_t *enc, size_t enc_len,
+                     const unsigned char peer_pk[E2E_PK_BYTES],
+                     const unsigned char my_sk[E2E_SK_BYTES],
+                     uint8_t **out_plain, size_t *out_plain_len) {
+    return e2e_decrypt_blob_dir(enc, enc_len, 0, peer_pk, my_sk, out_plain, out_plain_len);
 }
 
 void e2e_fingerprint(const unsigned char pk_a[E2E_PK_BYTES],
@@ -426,11 +619,13 @@ static int e2e_tofu_op(const char *server_id, const char *my_user,
     }
 
     pthread_mutex_lock(&g_e2e_tofu_mtx);
-    int lfd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-    if (lfd >= 0) {
-        fchmod(lfd, 0600);
-        while (flock(lfd, LOCK_EX) < 0 && errno == EINTR) {}
+    int lfd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (lfd < 0) {
+        pthread_mutex_unlock(&g_e2e_tofu_mtx);
+        return -1;
     }
+    fchmod(lfd, 0600);
+    while (flock(lfd, LOCK_EX) < 0 && errno == EINTR) {}
 
     int status = E2E_TOFU_NEW;
     if (!force_replace) {
@@ -438,6 +633,11 @@ static int e2e_tofu_op(const char *server_id, const char *my_user,
         if (fp != NULL) {
             char line[256];
             while (fgets(line, sizeof(line), fp) != NULL) {
+                if (strchr(line, '\n') == NULL && !feof(fp)) {
+                    int ch;
+                    while ((ch = fgetc(fp)) != EOF && ch != '\n') {}
+                    continue;
+                }
                 line[strcspn(line, "\r\n")] = '\0';
                 char *eq = strchr(line, '=');
                 if (eq == NULL) {
@@ -452,10 +652,8 @@ static int e2e_tofu_op(const char *server_id, const char *my_user,
             fclose(fp);
         }
         if (status == E2E_TOFU_MATCH || status == E2E_TOFU_MISMATCH) {
-            if (lfd >= 0) {
-                flock(lfd, LOCK_UN);
-                close(lfd);
-            }
+            flock(lfd, LOCK_UN);
+            close(lfd);
             pthread_mutex_unlock(&g_e2e_tofu_mtx);
             return status;
         }
@@ -465,10 +663,8 @@ static int e2e_tofu_op(const char *server_id, const char *my_user,
     int tn = snprintf(tmpl, sizeof(tmpl), "%s.tmp.XXXXXX", path);
     int wfd = (tn > 0 && (size_t)tn < sizeof(tmpl)) ? mkstemp(tmpl) : -1;
     if (wfd < 0) {
-        if (lfd >= 0) {
-            flock(lfd, LOCK_UN);
-            close(lfd);
-        }
+        flock(lfd, LOCK_UN);
+        close(lfd);
         pthread_mutex_unlock(&g_e2e_tofu_mtx);
         return -1;
     }
@@ -478,18 +674,22 @@ static int e2e_tofu_op(const char *server_id, const char *my_user,
     if (out == NULL) {
         close(wfd);
         unlink(tmpl);
-        if (lfd >= 0) {
-            flock(lfd, LOCK_UN);
-            close(lfd);
-        }
+        flock(lfd, LOCK_UN);
+        close(lfd);
         pthread_mutex_unlock(&g_e2e_tofu_mtx);
         return -1;
     }
 
+    int last_had_nl = 1;
     FILE *in = fopen(path, "r");
     if (in != NULL) {
         char line[256];
         while (fgets(line, sizeof(line), in) != NULL) {
+            if (strchr(line, '\n') == NULL && !feof(in)) {
+                int ch;
+                while ((ch = fgetc(in)) != EOF && ch != '\n') {}
+                continue;
+            }
             char copy[256];
             snprintf(copy, sizeof(copy), "%s", line);
             char *eq = strchr(copy, '=');
@@ -499,11 +699,19 @@ static int e2e_tofu_op(const char *server_id, const char *my_user,
                     continue;
                 }
             }
+            if (!last_had_nl) {
+                fputc('\n', out);
+            }
             fputs(line, out);
+            size_t llen = strlen(line);
+            last_had_nl = (llen > 0 && line[llen - 1] == '\n');
         }
         fclose(in);
     }
 
+    if (!last_had_nl) {
+        fputc('\n', out);
+    }
     fprintf(out, "%s=%s\n", peer, hex);
 
     int ok = !ferror(out);

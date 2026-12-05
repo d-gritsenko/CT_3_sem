@@ -22,6 +22,7 @@ struct cli_file_meta {
     char orig[96];
     char peer[MAX_NAME];
     int is_e2e;
+    int is_outgoing;
 };
 
 struct cli_msg_meta {
@@ -114,7 +115,7 @@ static int split_token(const char *s, char *tok_out, size_t tok_sz, const char *
 }
 
 static void cli_track_file(DsCliClient *self, const char *stored, const char *orig,
-                           const char *peer, int is_e2e) {
+                           const char *peer, int is_e2e, int is_outgoing) {
     if (self == NULL || stored == NULL || stored[0] == '\0') {
         return;
     }
@@ -146,15 +147,18 @@ static void cli_track_file(DsCliClient *self, const char *stored, const char *or
     snprintf(self->files[idx].orig, sizeof(self->files[idx].orig), "%s", orig != NULL ? orig : "");
     snprintf(self->files[idx].peer, sizeof(self->files[idx].peer), "%s", peer != NULL ? peer : "");
     self->files[idx].is_e2e = is_e2e;
+    self->files[idx].is_outgoing = is_outgoing;
     pthread_mutex_unlock(&self->mtx);
 }
 
 static int cli_find_tracked_file(DsCliClient *self, const char *stored,
                                  char *orig_out, size_t orig_sz,
-                                 char *peer_out, size_t peer_sz, int *is_e2e_out) {
+                                 char *peer_out, size_t peer_sz,
+                                 int *is_e2e_out, int *is_outgoing_out) {
     if (orig_out != NULL && orig_sz > 0) orig_out[0] = '\0';
     if (peer_out != NULL && peer_sz > 0) peer_out[0] = '\0';
     if (is_e2e_out != NULL) *is_e2e_out = 0;
+    if (is_outgoing_out != NULL) *is_outgoing_out = 0;
     if (self == NULL || stored == NULL || stored[0] == '\0') {
         return 0;
     }
@@ -170,6 +174,9 @@ static int cli_find_tracked_file(DsCliClient *self, const char *stored,
             }
             if (is_e2e_out != NULL) {
                 *is_e2e_out = self->files[i].is_e2e;
+            }
+            if (is_outgoing_out != NULL) {
+                *is_outgoing_out = self->files[i].is_outgoing;
             }
             found = 1;
             break;
@@ -475,7 +482,8 @@ static void cli_safe_str(const char *src, char *dst, size_t dst_sz) {
     dst[w] = '\0';
 }
 
-static void format_cli_body(DsCliClient *self, int is_room, const char *peer, const char *text,
+static void format_cli_body(DsCliClient *self, int is_room, int is_outgoing,
+                            const char *peer, const char *text,
                             char *out, size_t out_size) {
     char stored[96];
     char orig[96];
@@ -494,7 +502,7 @@ static void format_cli_body(DsCliClient *self, int is_room, const char *peer, co
         if (is_dbg_pair) {
             is_e2e = 0;
         }
-        cli_track_file(self, stored, orig, !is_room ? peer : "", is_e2e);
+        cli_track_file(self, stored, orig, !is_room ? peer : "", is_e2e, is_outgoing);
         char safe_orig[96];
         char safe_stored[96];
         cli_safe_str(orig, safe_orig, sizeof(safe_orig));
@@ -517,7 +525,7 @@ static void format_cli_body(DsCliClient *self, int is_room, const char *peer, co
             if (is_dbg_pair) {
                 is_e2e = 0;
             }
-            cli_track_file(self, stored, orig, !is_room ? peer : "", is_e2e);
+            cli_track_file(self, stored, orig, !is_room ? peer : "", is_e2e, is_outgoing);
             char safe_orig[96];
             char safe_stored[96];
             cli_safe_str(orig, safe_orig, sizeof(safe_orig));
@@ -540,8 +548,9 @@ static void format_cli_body(DsCliClient *self, int is_room, const char *peer, co
 }
 
 static void decrypt_cli_dm(DsCliClient *self, const char *cur_name, long my_id, uint64_t my_tok,
-                           uint64_t expected_gen, int is_dbg, const char *peer,
-                           const char *raw_text, char *out_buf, size_t out_size) {
+                           uint64_t expected_gen, int is_dbg, int is_outgoing, int is_edited,
+                           const char *peer, const char *raw_text,
+                           char *out_buf, size_t out_size) {
     if (!e2e_is_encrypted(raw_text)) {
         int is_dbg_pair = is_dbg || (peer != NULL && is_debug_username(peer));
         if (is_dbg_pair) {
@@ -572,7 +581,8 @@ static void decrypt_cli_dm(DsCliClient *self, const char *cur_name, long my_id, 
             snprintf(out_buf, out_size,
                      "[! Key changed for %s (TOFU mismatch) — /trust %s to accept]",
                      peer, peer);
-        } else if (e2e_decrypt_dm(raw_text, peer_pk, my_sk, out_buf, out_size) != 0) {
+        } else if (e2e_decrypt_dm_ctx(raw_text, is_edited ? "edit" : "dm", is_outgoing,
+                                      peer_pk, my_sk, out_buf, out_size) != 0) {
             snprintf(out_buf, out_size, "[Decryption failed]");
         }
     } else {
@@ -651,7 +661,7 @@ static void *recv_worker(void *arg) {
             msg.text[MAX_TEXT - 1] = '\0';
 
             char dec_buf[MAX_TEXT];
-            decrypt_cli_dm(self, cur_name, my_id, my_tok, my_gen, is_dbg,
+            decrypt_cli_dm(self, cur_name, my_id, my_tok, my_gen, is_dbg, 0, 0,
                            msg.sender_name, msg.text, dec_buf, sizeof(dec_buf));
             if (!cli_session_valid(self, my_id, my_gen)) {
                 continue;
@@ -661,7 +671,7 @@ static void *recv_worker(void *arg) {
             char safe_sender[MAX_NAME];
             char body[MAX_TEXT + 64];
             cli_safe_str(msg.sender_name, safe_sender, sizeof(safe_sender));
-            format_cli_body(self, 0, msg.sender_name, dec_buf, body, sizeof(body));
+            format_cli_body(self, 0, 0, msg.sender_name, dec_buf, body, sizeof(body));
 
             pthread_mutex_lock(&self->io_mtx);
             ds_printf("\r\033[K" CLR_DIM "[%s] " CLR_RESET CLR_BOLD CLR_CYAN "%s" CLR_RESET
@@ -681,12 +691,13 @@ static void *recv_worker(void *arg) {
             int is_room = (msg.target_id != 0);
             int is_out = (msg.sender_id & 1) != 0;
             int is_unread = (msg.sender_id & 2) != 0;
-            const char *ed = ((msg.sender_id & 4) != 0) ? " (edited)" : "";
+            int is_edited = (msg.sender_id & 4) != 0;
+            const char *ed = is_edited ? " (edited)" : "";
 
             char dec_buf[MAX_TEXT];
             const char *show_text = msg.text;
             if (!is_room) {
-                decrypt_cli_dm(self, cur_name, my_id, my_tok, my_gen, is_dbg,
+                decrypt_cli_dm(self, cur_name, my_id, my_tok, my_gen, is_dbg, is_out, is_edited,
                                msg.name, msg.text, dec_buf, sizeof(dec_buf));
                 show_text = dec_buf;
             }
@@ -700,7 +711,7 @@ static void *recv_worker(void *arg) {
             char body[MAX_TEXT + 64];
             cli_safe_str(msg.name, safe_name, sizeof(safe_name));
             cli_safe_str(msg.sender_name, safe_sender, sizeof(safe_sender));
-            format_cli_body(self, is_room, !is_room ? msg.name : "", show_text, body, sizeof(body));
+            format_cli_body(self, is_room, is_out, !is_room ? msg.name : "", show_text, body, sizeof(body));
 
             pthread_mutex_lock(&self->io_mtx);
             if (is_room) {
@@ -769,7 +780,7 @@ static void *recv_worker(void *arg) {
                           ts, safe_name, safe_text);
             } else {
                 char body[MAX_TEXT + 64];
-                format_cli_body(self, 1, "", msg.text, body, sizeof(body));
+                format_cli_body(self, 1, 0, "", msg.text, body, sizeof(body));
                 ds_printf("\r\033[K" CLR_DIM "[%s] " CLR_RESET CLR_YELLOW "[#%s] " CLR_CYAN "%s" CLR_RESET
                           CLR_DIM " (#%ld)" CLR_RESET ": %s\n",
                           ts, safe_name, safe_sender, msg.msg_id, body);
@@ -790,7 +801,7 @@ static void *recv_worker(void *arg) {
             char dec_buf[MAX_TEXT];
             const char *show_text = msg.text;
             if (!is_room) {
-                decrypt_cli_dm(self, cur_name, my_id, my_tok, my_gen, is_dbg,
+                decrypt_cli_dm(self, cur_name, my_id, my_tok, my_gen, is_dbg, 0, 1,
                                msg.name, msg.text, dec_buf, sizeof(dec_buf));
                 show_text = dec_buf;
             }
@@ -804,7 +815,7 @@ static void *recv_worker(void *arg) {
             char body[MAX_TEXT + 64];
             cli_safe_str(msg.name, safe_name, sizeof(safe_name));
             cli_safe_str(msg.sender_name, safe_sender, sizeof(safe_sender));
-            format_cli_body(self, is_room, !is_room ? msg.name : "", show_text, body, sizeof(body));
+            format_cli_body(self, is_room, 0, !is_room ? msg.name : "", show_text, body, sizeof(body));
             pthread_mutex_lock(&self->io_mtx);
             if (is_room) {
                 ds_printf("\r\033[K" CLR_DIM "[%s] " CLR_RESET CLR_YELLOW "[#%s] ✏ %s edited (#%ld): %s\n" CLR_RESET,
@@ -1021,7 +1032,7 @@ static int cli_prepare_dm_wire(DsCliClient *self, long cur_id, uint64_t cur_tok,
             pthread_mutex_unlock(&self->io_mtx);
             return -1;
         }
-        if (e2e_encrypt_dm(plain_text, pk, my_sk, wire_out, wire_size) != 0) {
+        if (e2e_encrypt_dm_ctx(plain_text, is_edit ? "edit" : "dm", pk, my_sk, wire_out, wire_size) != 0) {
             e2e_zero(my_sk, sizeof(my_sk));
             pthread_mutex_lock(&self->io_mtx);
             ds_printf(CLR_RED "! Message too long for encryption (max ~719 bytes)\n" CLR_RESET);
@@ -1599,7 +1610,7 @@ static int cli_handle_sendfile(DsCliClient *self, const char *args) {
             return 0;
         }
         eff_id = (crep.msg_id > 0) ? crep.msg_id : msg_id;
-        cli_track_file(self, rep.text, fname, target, 1);
+        cli_track_file(self, rep.text, fname, target, 1, 1);
         cli_track_msg(self, eff_id, 0, 1, target, cur_name, marker);
     } else {
         e2e_zero(my_sk, sizeof(my_sk));
@@ -1635,8 +1646,9 @@ static int cli_handle_getfile(DsCliClient *self, const char *args) {
     char tracked_orig[96] = "";
     char tracked_peer[MAX_NAME] = "";
     int tracked_e2e = 0;
+    int tracked_out = 0;
     cli_find_tracked_file(self, file_id, tracked_orig, sizeof(tracked_orig),
-                          tracked_peer, sizeof(tracked_peer), &tracked_e2e);
+                          tracked_peer, sizeof(tracked_peer), &tracked_e2e, &tracked_out);
 
     char dest_path[1024];
     if (dp != NULL && *dp != '\0') {
@@ -1709,7 +1721,8 @@ static int cli_handle_getfile(DsCliClient *self, const char *args) {
                 ds_printf(CLR_RED "! WARNING: key mismatch (TOFU) for %s! Use /trust %s\n" CLR_RESET,
                           tracked_peer, tracked_peer);
                 pthread_mutex_unlock(&self->io_mtx);
-            } else if (e2e_decrypt_blob(file_buf, (size_t)fsize, peer_pk, my_sk, &plain, &plain_len) != 0) {
+            } else if (e2e_decrypt_blob_dir(file_buf, (size_t)fsize, tracked_out, peer_pk, my_sk,
+                                            &plain, &plain_len) != 0) {
                 pthread_mutex_lock(&self->io_mtx);
                 ds_printf(CLR_RED "! E2EE file decryption failed\n" CLR_RESET);
                 pthread_mutex_unlock(&self->io_mtx);

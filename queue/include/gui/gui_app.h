@@ -319,7 +319,9 @@ void send_read_ack(DsGuiApp *app, long msg_id, const char *sender_name);
 void send_mark_read(DsGuiApp *app, const char *peer, int is_room);
 void send_typing(DsGuiApp *app);
 int ensure_dialog_peer_pk(DsGuiApp *app, struct dialog_entry *d, int force_refresh);
-void decrypt_dm_for_dialog(DsGuiApp *app, struct dialog_entry *d, const char *raw_text, char *out, size_t out_size);
+void decrypt_dm_for_dialog(DsGuiApp *app, struct dialog_entry *d,
+                           int is_outgoing, int is_edited,
+                           const char *raw_text, char *out, size_t out_size);
 gboolean ui_handle_event(gpointer user_data);
 void *recv_worker(void *arg);
 void *heartbeat_worker(void *arg);

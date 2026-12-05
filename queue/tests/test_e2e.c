@@ -237,6 +237,36 @@ int main(void) {
     }
     g_checks++;
 
+    /* 2b. CA-verified + positive pin_hex + canonical server_id check */
+    {
+        struct ds_tls_client_opts ca_opts;
+        memset(&ca_opts, 0, sizeof(ca_opts));
+        ca_opts.ca_file = crt_path;
+        DsClientConn *c_ca = ds_conn_connect_tls(tls_ep, 3000, &ca_opts);
+        if (c_ca == NULL || ca_opts.tofu_status != E2E_TOFU_MATCH) {
+            if (c_ca) ds_conn_destroy(c_ca);
+            fprintf(stderr, "FAIL: CA-verified TLS connect failed (%s)\n", ca_opts.err_buf);
+            goto cleanup;
+        }
+        ds_conn_destroy(c_ca);
+
+        char tcps_ep[128];
+        snprintf(tcps_ep, sizeof(tcps_ep), "tcps://127.0.0.1:%d", port);
+        struct ds_tls_client_opts pin_opts;
+        memset(&pin_opts, 0, sizeof(pin_opts));
+        pin_opts.pin_hex = opts_a.server_fp;
+        DsClientConn *c_pin = ds_conn_connect_tls(tcps_ep, 3000, &pin_opts);
+        if (c_pin == NULL || pin_opts.tofu_status != E2E_TOFU_MATCH ||
+            ds_conn_tofu_server_id(c_pin) == NULL ||
+            strcmp(ds_conn_tofu_server_id(c_pin), ds_conn_tofu_server_id(c_alice)) != 0) {
+            if (c_pin) ds_conn_destroy(c_pin);
+            fprintf(stderr, "FAIL: positive pin_hex or canonical server_id check failed\n");
+            goto cleanup;
+        }
+        ds_conn_destroy(c_pin);
+    }
+    g_checks++;
+
     /* 3. Bob connects over TLS 1.3 (TOFU matched) */
     struct ds_tls_client_opts opts_b;
     memset(&opts_b, 0, sizeof(opts_b));
@@ -580,7 +610,7 @@ int main(void) {
     free(tpay);
     g_checks++;
 
-    /* 17b. Concurrent multi-thread requests over single-owner TLS connection */
+    /* 17b. Concurrent multi-thread requests + >96 KiB TLS partial-write/read E2EE transfer */
     {
         struct tls_req_stress_arg sargs[2];
         pthread_t sth[2];
@@ -607,6 +637,62 @@ int main(void) {
             fprintf(stderr, "FAIL: main thread concurrent TLS request failed\n");
             goto cleanup;
         }
+
+        const size_t big_sz = 100U * 1024U;
+        uint8_t *big_plain = malloc(big_sz);
+        if (big_plain == NULL) goto cleanup;
+        for (size_t i = 0; i < big_sz; i++) {
+            big_plain[i] = (uint8_t)((i * 131U) ^ 0x5AU);
+        }
+        uint8_t *big_enc = NULL;
+        size_t big_enc_len = 0;
+        if (e2e_encrypt_blob(big_plain, big_sz, pk_b, sk_a, &big_enc, &big_enc_len) != 0) {
+            free(big_plain);
+            fprintf(stderr, "FAIL: large E2EE encrypt\n");
+            goto cleanup;
+        }
+        struct qmsg bfreq, bfrep;
+        memset(&bfreq, 0, sizeof(bfreq));
+        bfreq.cmd = CMD_FILE_SEND;
+        bfreq.sender_id = id_a;
+        bfreq.session_token = tok_a;
+        bfreq.target_id = 1;
+        bfreq.payload_len = (uint32_t)big_enc_len;
+        snprintf(bfreq.name, sizeof(bfreq.name), "bobe2e");
+        snprintf(bfreq.text, sizeof(bfreq.text), "big.bin");
+        uint8_t *bfpay = NULL;
+        if (ds_conn_request(c_alice, &bfreq, big_enc, &bfrep, &bfpay, 5000) < 0 || bfrep.target_id <= 0) {
+            free(big_plain); free(big_enc); free(bfpay);
+            fprintf(stderr, "FAIL: large TLS upload\n");
+            goto cleanup;
+        }
+        free(big_enc);
+        free(bfpay);
+
+        struct qmsg bgreq, bgrep;
+        memset(&bgreq, 0, sizeof(bgreq));
+        bgreq.cmd = CMD_FILE_GET;
+        bgreq.sender_id = id_b;
+        bgreq.session_token = tok_b;
+        snprintf(bgreq.text, sizeof(bgreq.text), "%.*s", MAX_TEXT - 1, bfrep.text);
+        uint8_t *bgpay = NULL;
+        if (ds_conn_request(c_bob, &bgreq, NULL, &bgrep, &bgpay, 5000) < 0 ||
+            bgrep.target_id < 0 || bgpay == NULL) {
+            free(big_plain); free(bgpay);
+            fprintf(stderr, "FAIL: large TLS download\n");
+            goto cleanup;
+        }
+        uint8_t *big_dec = NULL;
+        size_t big_dec_len = 0;
+        if (e2e_decrypt_blob(bgpay, bgrep.payload_len, pk_a, sk_b, &big_dec, &big_dec_len) != 0 ||
+            big_dec_len != big_sz || memcmp(big_dec, big_plain, big_sz) != 0) {
+            free(big_plain); free(bgpay); free(big_dec);
+            fprintf(stderr, "FAIL: large TLS E2EE roundtrip mismatch\n");
+            goto cleanup;
+        }
+        free(big_plain);
+        free(bgpay);
+        free(big_dec);
     }
     g_checks++;
 

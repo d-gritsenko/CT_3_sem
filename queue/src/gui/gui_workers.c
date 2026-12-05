@@ -153,8 +153,9 @@ int ensure_dialog_peer_pk(DsGuiApp *app, struct dialog_entry *d, int force_refre
     return 0;
 }
 
-void decrypt_dm_for_dialog(DsGuiApp *app, struct dialog_entry *d, const char *raw_text,
-                           char *out, size_t out_size) {
+void decrypt_dm_for_dialog(DsGuiApp *app, struct dialog_entry *d,
+                           int is_outgoing, int is_edited,
+                           const char *raw_text, char *out, size_t out_size) {
     if (raw_text == NULL || out == NULL || out_size == 0) {
         return;
     }
@@ -204,7 +205,8 @@ void decrypt_dm_for_dialog(DsGuiApp *app, struct dialog_entry *d, const char *ra
         snprintf(out, out_size, "[⚠ Key changed (TOFU mismatch) — verify in Encryption Info]");
         return;
     }
-    if (e2e_decrypt_dm(raw_text, d->peer_pk, my_sk, out, out_size) == 0) {
+    const char *ctx = is_edited ? "edit" : "dm";
+    if (e2e_decrypt_dm_ctx(raw_text, ctx, is_outgoing, d->peer_pk, my_sk, out, out_size) == 0) {
         e2e_zero(my_sk, sizeof(my_sk));
         return;
     }
@@ -225,7 +227,7 @@ void decrypt_dm_for_dialog(DsGuiApp *app, struct dialog_entry *d, const char *ra
             return;
         }
         if ((!had_prev || memcmp(prev_pk, d->peer_pk, E2E_PK_BYTES) != 0) &&
-            e2e_decrypt_dm(raw_text, d->peer_pk, my_sk, out, out_size) == 0) {
+            e2e_decrypt_dm_ctx(raw_text, ctx, is_outgoing, d->peer_pk, my_sk, out, out_size) == 0) {
             e2e_zero(my_sk, sizeof(my_sk));
             return;
         }
@@ -264,7 +266,7 @@ gboolean ui_handle_event(gpointer user_data) {
             snprintf(prefix, sizeof(prefix), "%s: ", ev->sender);
 
             char plain[MAX_TEXT];
-            decrypt_dm_for_dialog(app, d, ev->text, plain, sizeof(plain));
+            decrypt_dm_for_dialog(app, d, 0, 0, ev->text, plain, sizeof(plain));
             ui_append_dialog_msg_ts(app, d, ev->msg_id, (time_t)ev->timestamp, 0, 0, -1,
                                     "incoming", ev->sender, prefix, plain);
 
@@ -296,7 +298,8 @@ gboolean ui_handle_event(gpointer user_data) {
 
             char plain[MAX_TEXT];
             if (!ev->is_room) {
-                decrypt_dm_for_dialog(app, d, ev->text, plain, sizeof(plain));
+                decrypt_dm_for_dialog(app, d, ev->is_outgoing, ev->is_edited,
+                                      ev->text, plain, sizeof(plain));
             } else {
                 copy_utf8_safe(plain, sizeof(plain), ev->text);
             }
@@ -382,7 +385,7 @@ gboolean ui_handle_event(gpointer user_data) {
         if (d != NULL) {
             char plain[MAX_TEXT];
             if (!ev->is_room) {
-                decrypt_dm_for_dialog(app, d, ev->text, plain, sizeof(plain));
+                decrypt_dm_for_dialog(app, d, 0, 1, ev->text, plain, sizeof(plain));
             } else {
                 copy_utf8_safe(plain, sizeof(plain), ev->text);
             }

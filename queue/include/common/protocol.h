@@ -3,6 +3,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -12,6 +13,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
+#include <unistd.h>
 
 #define ARBITER_SOCK_DEFAULT ".deepspeak/arbiter.sock"
 #define ARBITER_LOCK_PATH ".deepspeak/arbiter.lock"
@@ -413,19 +415,30 @@ static inline int ds_write_file_bytes(const char *dest_path, const void *data,
     if (dest_path == NULL || data == NULL || fsize <= 0 || fsize > MAX_WIRE_PAYLOAD) {
         return -1;
     }
-    FILE *fp = fopen(dest_path, "wb");
-    if (fp == NULL) {
+    int fd = open(dest_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, mode);
+    if (fd < 0) {
         return -1;
     }
-    int ok = (fwrite(data, 1, (size_t)fsize, fp) == (size_t)fsize);
-    if (fclose(fp) != 0) {
+    fchmod(fd, mode);
+    const uint8_t *p = (const uint8_t *)data;
+    size_t sent = 0;
+    size_t total = (size_t)fsize;
+    int ok = 1;
+    while (sent < total) {
+        ssize_t w = write(fd, p + sent, total - sent);
+        if (w < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            ok = 0;
+            break;
+        }
+        sent += (size_t)w;
+    }
+    if (close(fd) != 0) {
         ok = 0;
     }
-    if (ok) {
-        chmod(dest_path, mode);
-        return 0;
-    }
-    return -1;
+    return ok ? 0 : -1;
 }
 
 static inline int parse_reply_prefix(const char *text, char *author_out, size_t author_sz,

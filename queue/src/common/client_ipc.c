@@ -22,6 +22,11 @@
 #include <time.h>
 #include <unistd.h>
 
+#define CLIENT_MAX_EV_COUNT 4096U
+#define CLIENT_MAX_EV_BYTES (32U * 1024U * 1024U)
+#define CLIENT_MAX_TX_CHUNKS 4096U
+#define CLIENT_MAX_TX_BYTES (32U * 1024U * 1024U)
+
 struct pending_rpc {
     int done;
     uint64_t req_id;
@@ -51,6 +56,7 @@ struct DsClientConn {
     int closed;
     int reader_started;
     char endpoint[CFG_PATH_MAX];
+    char tofu_server_id[CFG_PATH_MAX];
     SSL_CTX *ssl_ctx;
     SSL *ssl;
     pthread_t reader_tid;
@@ -61,9 +67,13 @@ struct DsClientConn {
     pthread_cond_t ev_cv;
     struct client_tx_chunk *tx_head;
     struct client_tx_chunk *tx_tail;
+    _Atomic size_t tx_queued_chunks;
+    _Atomic size_t tx_queued_bytes;
     struct pending_rpc *pending_head;
     struct ev_node *ev_head;
     struct ev_node *ev_tail;
+    size_t ev_count;
+    size_t ev_bytes;
 };
 
 static int send_all_fd(int fd, const void *buf, size_t len) {
@@ -168,20 +178,40 @@ static int deliver_decoded_frame(DsClientConn *conn, const uint8_t *body, uint32
     node->next = NULL;
 
     pthread_mutex_lock(&conn->state_mtx);
+    size_t pay_sz = (payload != NULL) ? (size_t)hdr.payload_len : 0U;
+    if (conn->ev_count >= CLIENT_MAX_EV_COUNT ||
+        pay_sz > CLIENT_MAX_EV_BYTES ||
+        conn->ev_bytes > CLIENT_MAX_EV_BYTES - pay_sz) {
+        pthread_mutex_unlock(&conn->state_mtx);
+        if (payload != NULL) {
+            e2e_zero(payload, pay_sz);
+            free(payload);
+        }
+        e2e_zero(node, sizeof(*node));
+        free(node);
+        return -1;
+    }
     if (conn->ev_tail != NULL) {
         conn->ev_tail->next = node;
     } else {
         conn->ev_head = node;
     }
     conn->ev_tail = node;
+    conn->ev_count++;
+    conn->ev_bytes += pay_sz;
     pthread_cond_signal(&conn->ev_cv);
     pthread_mutex_unlock(&conn->state_mtx);
     return 0;
 }
 
-static void free_tx_list(struct client_tx_chunk *head) {
+static void free_tx_list(DsClientConn *conn, struct client_tx_chunk *head) {
     while (head != NULL) {
         struct client_tx_chunk *nx = head->next;
+        if (conn != NULL) {
+            __atomic_fetch_sub(&conn->tx_queued_chunks, 1, __ATOMIC_RELAXED);
+            __atomic_fetch_sub(&conn->tx_queued_bytes, head->len, __ATOMIC_RELAXED);
+        }
+        e2e_zero(head->data, head->len);
         free(head);
         head = nx;
     }
@@ -198,6 +228,7 @@ static void *conn_tls_io_thread(DsClientConn *conn) {
     int tx_want_write = 0;
     int tx_want_read = 0;
     int rx_want_write = 0;
+    int fatal_ssl_err = 0;
 
     for (;;) {
         if (ds_conn_is_closed(conn)) {
@@ -234,6 +265,9 @@ static void *conn_tls_io_thread(DsClientConn *conn) {
                     if (local_tx_head == NULL) {
                         local_tx_tail = NULL;
                     }
+                    __atomic_fetch_sub(&conn->tx_queued_chunks, 1, __ATOMIC_RELAXED);
+                    __atomic_fetch_sub(&conn->tx_queued_bytes, ch->len, __ATOMIC_RELAXED);
+                    e2e_zero(ch->data, ch->len);
                     free(ch);
                 }
             } else {
@@ -247,6 +281,7 @@ static void *conn_tls_io_thread(DsClientConn *conn) {
                     tx_want_write = 0;
                     break;
                 } else {
+                    fatal_ssl_err = 1;
                     mark_conn_closed(conn);
                     goto done;
                 }
@@ -304,10 +339,12 @@ static void *conn_tls_io_thread(DsClientConn *conn) {
                         rx_body_have = 0;
                         prefix_have = 0;
                         if (deliver_decoded_frame(conn, done_body, done_len) != 0) {
+                            e2e_zero(done_body, done_len);
                             free(done_body);
                             mark_conn_closed(conn);
                             goto done;
                         }
+                        e2e_zero(done_body, done_len);
                         free(done_body);
                     }
                 } else {
@@ -319,6 +356,7 @@ static void *conn_tls_io_thread(DsClientConn *conn) {
                         rx_want_write = 1;
                         break;
                     }
+                    fatal_ssl_err = 1;
                     mark_conn_closed(conn);
                     goto done;
                 }
@@ -372,8 +410,16 @@ static void *conn_tls_io_thread(DsClientConn *conn) {
     }
 
 done:
-    free(rx_body);
-    free_tx_list(local_tx_head);
+    if (!fatal_ssl_err && conn->ssl != NULL) {
+        ERR_clear_error();
+        SSL_shutdown(conn->ssl);
+        ERR_clear_error();
+    }
+    if (rx_body != NULL) {
+        e2e_zero(rx_body, rx_body_len);
+        free(rx_body);
+    }
+    free_tx_list(conn, local_tx_head);
     return NULL;
 }
 
@@ -427,6 +473,7 @@ static void *conn_reader_thread(void *arg) {
         }
 
         int dec_rc = deliver_decoded_frame(conn, body, body_len);
+        e2e_zero(body, body_len);
         free(body);
         if (dec_rc != 0) {
             mark_conn_closed(conn);
@@ -602,6 +649,7 @@ static int perform_tls_connect(int fd, const char *host, int port, int timeout_m
     int wait_total = (timeout_ms > 0) ? timeout_ms : 5000;
 
     for (;;) {
+        ERR_clear_error();
         int rc = SSL_connect(ssl);
         if (rc == 1) {
             break;
@@ -712,7 +760,20 @@ DsClientConn *ds_conn_connect_tls(const char *endpoint, int timeout_ms,
     conn->fd = fd;
     conn->wake_pipe[0] = -1;
     conn->wake_pipe[1] = -1;
-    if (use_tls && pipe(conn->wake_pipe) == 0) {
+    if (use_tls) {
+        if (pipe(conn->wake_pipe) != 0) {
+            if (ssl != NULL) {
+                SSL_free(ssl);
+                SSL_CTX_free(ssl_ctx);
+            }
+            close(fd);
+            free(conn);
+            if (tls_opts != NULL) {
+                snprintf(tls_opts->err_buf, sizeof(tls_opts->err_buf),
+                         "pipe allocation failed: %s", strerror(errno));
+            }
+            return NULL;
+        }
         for (int k = 0; k < 2; k++) {
             int wf = fcntl(conn->wake_pipe[k], F_GETFL, 0);
             if (wf >= 0) fcntl(conn->wake_pipe[k], F_SETFL, wf | O_NONBLOCK);
@@ -724,6 +785,12 @@ DsClientConn *ds_conn_connect_tls(const char *endpoint, int timeout_ms,
     conn->ssl_ctx = ssl_ctx;
     conn->ssl = ssl;
     snprintf(conn->endpoint, sizeof(conn->endpoint), "%.*s", CFG_PATH_MAX - 1, endpoint);
+    if (is_tcp) {
+        snprintf(conn->tofu_server_id, sizeof(conn->tofu_server_id), "%.*s:%d",
+                 CFG_PATH_MAX - 16, host, port);
+    } else {
+        conn->tofu_server_id[0] = '\0';
+    }
     conn->next_req_id = 1;
     pthread_mutex_init(&conn->send_mtx, NULL);
     pthread_mutex_init(&conn->state_mtx, NULL);
@@ -775,6 +842,13 @@ const char *ds_conn_endpoint(const DsClientConn *conn) {
     return (conn != NULL) ? conn->endpoint : "";
 }
 
+const char *ds_conn_tofu_server_id(const DsClientConn *conn) {
+    if (conn == NULL || !conn->is_tcp || conn->tofu_server_id[0] == '\0') {
+        return NULL;
+    }
+    return conn->tofu_server_id;
+}
+
 int ds_conn_is_tcp(const DsClientConn *conn) {
     return (conn != NULL) ? conn->is_tcp : 0;
 }
@@ -822,7 +896,7 @@ void ds_conn_destroy(DsClientConn *conn) {
         close(conn->wake_pipe[1]);
         conn->wake_pipe[1] = -1;
     }
-    free_tx_list(conn->tx_head);
+    free_tx_list(conn, conn->tx_head);
     conn->tx_head = NULL;
     conn->tx_tail = NULL;
     struct pending_rpc *pr = conn->pending_head;
@@ -866,18 +940,27 @@ static int send_frame_locked(DsClientConn *conn, const struct qmsg *msg, const v
         return -1;
     }
     if (conn->is_tls) {
+        size_t qchunks = __atomic_load_n(&conn->tx_queued_chunks, __ATOMIC_RELAXED);
+        size_t qbytes = __atomic_load_n(&conn->tx_queued_bytes, __ATOMIC_RELAXED);
+        if (qchunks >= CLIENT_MAX_TX_CHUNKS || total > CLIENT_MAX_TX_BYTES ||
+            qbytes > CLIENT_MAX_TX_BYTES - total) {
+            return -1;
+        }
         struct client_tx_chunk *ch = malloc(sizeof(*ch) + total);
         if (ch == NULL) {
             return -1;
         }
         size_t enc_len = 0;
         if (ds_wire_encode_into(msg, payload, ch->data, total, &enc_len) != 0) {
+            e2e_zero(ch->data, total);
             free(ch);
             return -1;
         }
         ch->len = enc_len;
         ch->sent = 0;
         ch->next = NULL;
+        __atomic_fetch_add(&conn->tx_queued_chunks, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&conn->tx_queued_bytes, enc_len, __ATOMIC_RELAXED);
         if (conn->tx_tail != NULL) {
             conn->tx_tail->next = ch;
         } else {
@@ -904,7 +987,11 @@ static int send_frame_locked(DsClientConn *conn, const struct qmsg *msg, const v
     if (ds_wire_encode_into(msg, payload, buf, total, &enc_len) == 0) {
         rc = send_all_fd(conn->fd, buf, enc_len);
     }
-    free(heap_buf);
+    if (heap_buf != NULL) {
+        e2e_zero(heap_buf, total);
+        free(heap_buf);
+    }
+    e2e_zero(stack_buf, sizeof(stack_buf));
     return rc;
 }
 
@@ -981,6 +1068,7 @@ int ds_conn_request(DsClientConn *conn, struct qmsg *req, const void *send_paylo
         pthread_cond_broadcast(&conn->wait_cv);
         pthread_cond_broadcast(&conn->ev_cv);
         pthread_mutex_unlock(&conn->state_mtx);
+        wakeup_io_thread(conn);
         free(rpc->payload);
         free(rpc);
         return -1;
@@ -1051,6 +1139,11 @@ int ds_conn_recv_event(DsClientConn *conn, struct qmsg *out_msg,
         if (conn->ev_head == NULL) {
             conn->ev_tail = NULL;
         }
+        if (conn->ev_count > 0) {
+            conn->ev_count--;
+        }
+        size_t pay_sz = (node->payload != NULL) ? (size_t)node->msg.payload_len : 0U;
+        conn->ev_bytes = (conn->ev_bytes >= pay_sz) ? (conn->ev_bytes - pay_sz) : 0U;
         pthread_mutex_unlock(&conn->state_mtx);
 
         if (out_msg != NULL) {

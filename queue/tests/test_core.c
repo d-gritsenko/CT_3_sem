@@ -10,6 +10,7 @@
 
 #include <dirent.h>
 #include <pthread.h>
+#include <sodium.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -269,12 +270,20 @@ static void test_config_and_crypto(void) {
     ASSERT_EQ_INT(e2e_decrypt_dm(wire, pk_a, sk_b, plain, sizeof(plain)), 0);
     ASSERT_STREQ(plain, "Secret hello!");
 
+    /* Reflection attack must fail: Alice cannot decrypt her own DM as incoming from Bob */
+    ASSERT_TRUE(e2e_decrypt_dm(wire, pk_b, sk_a, plain, sizeof(plain)) != 0);
+    /* Context confusion must fail: DM ciphertext cannot decrypt in "edit" context */
+    ASSERT_TRUE(e2e_decrypt_dm_ctx(wire, "edit", 0, pk_a, sk_b, plain, sizeof(plain)) != 0);
+    /* Same-sender outgoing history decryption succeeds */
+    ASSERT_EQ_INT(e2e_decrypt_dm_ctx(wire, "dm", 1, pk_b, sk_a, plain, sizeof(plain)), 0);
+    ASSERT_STREQ(plain, "Secret hello!");
+
     /* Tampered ciphertext must fail authentication */
     size_t wlen = strlen(wire);
     wire[wlen - 3] ^= 0x01;
     ASSERT_TRUE(e2e_decrypt_dm(wire, pk_a, sk_b, plain, sizeof(plain)) != 0);
 
-    /* E2EE binary blob encryption & decryption (both recipient and sender) */
+    /* E2EE binary blob encryption & decryption (recipient incoming + sender outgoing) */
     const uint8_t raw_blob[] = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0xFF, 0x42, 0x19 };
     uint8_t *enc_blob = NULL;
     size_t enc_len = 0;
@@ -291,12 +300,30 @@ static void test_config_and_crypto(void) {
     ASSERT_EQ_INT(memcmp(dec_bob, raw_blob, sizeof(raw_blob)), 0);
     free(dec_bob);
 
+    /* Reflection of Alice's blob as incoming from Bob must fail; outgoing owner read succeeds */
+    uint8_t *dec_refl = NULL;
+    size_t dec_refl_len = 0;
+    ASSERT_TRUE(e2e_decrypt_blob(enc_blob, enc_len, pk_b, sk_a, &dec_refl, &dec_refl_len) != 0);
+    ASSERT_TRUE(dec_refl == NULL);
+
     uint8_t *dec_alice = NULL;
     size_t dec_alice_len = 0;
-    ASSERT_EQ_INT(e2e_decrypt_blob(enc_blob, enc_len, pk_b, sk_a, &dec_alice, &dec_alice_len), 0);
+    ASSERT_EQ_INT(e2e_decrypt_blob_dir(enc_blob, enc_len, 1, pk_b, sk_a, &dec_alice, &dec_alice_len), 0);
     ASSERT_EQ_INT((long)dec_alice_len, (long)sizeof(raw_blob));
     ASSERT_EQ_INT(memcmp(dec_alice, raw_blob, sizeof(raw_blob)), 0);
     free(dec_alice);
+
+    /* DM vs File blob type-confusion must fail even if framing is rewritten */
+    if (enc_len > E2E_FILE_MAGIC_LEN) {
+        char wrapped_dm[MAX_TEXT];
+        char b64_blob[512];
+        sodium_bin2base64(b64_blob, sizeof(b64_blob),
+                          enc_blob + E2E_FILE_MAGIC_LEN,
+                          enc_len - E2E_FILE_MAGIC_LEN,
+                          sodium_base64_VARIANT_ORIGINAL);
+        snprintf(wrapped_dm, sizeof(wrapped_dm), "%s%s%s", E2E_PREFIX, b64_blob, E2E_SUFFIX);
+        ASSERT_TRUE(e2e_decrypt_dm(wrapped_dm, pk_a, sk_b, plain, sizeof(plain)) != 0);
+    }
 
     /* Tampered blob & wrong key must fail authentication */
     enc_blob[enc_len - 1] ^= 0x80;
@@ -770,6 +797,18 @@ static void *tofu_race_worker(void *arg) {
     return NULL;
 }
 
+struct keygen_race_arg {
+    unsigned char pk[E2E_PK_BYTES];
+    unsigned char sk[E2E_SK_BYTES];
+    int rc;
+};
+
+static void *keygen_race_worker(void *arg) {
+    struct keygen_race_arg *a = (struct keygen_race_arg *)arg;
+    a->rc = e2e_load_or_create_keypair("key_race_user", a->pk, a->sk, NULL);
+    return NULL;
+}
+
 static void test_concurrent_tofu_and_keyfile_guard(void) {
     ASSERT_EQ_INT(e2e_init(), 0);
     const char *prev_home = getenv("HOME");
@@ -813,6 +852,52 @@ static void test_concurrent_tofu_and_keyfile_guard(void) {
     }
     ASSERT_STREQ(check_buf, "corrupt-key-material");
     unlink(key_path);
+
+    /* Concurrent keypair creation must yield identical keys across all threads */
+    struct keygen_race_arg kargs[4];
+    pthread_t kth[4];
+    for (int t = 0; t < 4; t++) {
+        memset(&kargs[t], 0, sizeof(kargs[t]));
+        ASSERT_EQ_INT(pthread_create(&kth[t], NULL, keygen_race_worker, &kargs[t]), 0);
+    }
+    for (int t = 0; t < 4; t++) {
+        pthread_join(kth[t], NULL);
+        ASSERT_EQ_INT(kargs[t].rc, 0);
+        if (t > 0) {
+            ASSERT_EQ_INT(memcmp(kargs[0].pk, kargs[t].pk, E2E_PK_BYTES), 0);
+            ASSERT_EQ_INT(memcmp(kargs[0].sk, kargs[t].sk, E2E_SK_BYTES), 0);
+        }
+    }
+
+    /* ds_write_file_bytes rejects symlinks and enforces 0600 permissions */
+    char real_dl[320], link_dl[320];
+    snprintf(real_dl, sizeof(real_dl), "%s/atomic.dat", tmp_home);
+    snprintf(link_dl, sizeof(link_dl), "%s/link.dat", tmp_home);
+    ASSERT_EQ_INT(ds_write_file_bytes(real_dl, "secret", 6, 0600), 0);
+    struct stat dst_st;
+    ASSERT_EQ_INT(stat(real_dl, &dst_st), 0);
+    ASSERT_EQ_INT((dst_st.st_mode & 0777), 0600);
+    if (symlink(real_dl, link_dl) == 0) {
+        ASSERT_EQ_INT(ds_write_file_bytes(link_dl, "evil", 4, 0600), -1);
+        unlink(link_dl);
+    }
+    unlink(real_dl);
+
+    /* Trailing-no-newline TOFU file must not concatenate new entries */
+    char nonl_path[1152];
+    ASSERT_EQ_INT(ds_build_user_data_paths("bob_nonl", "known_keys", 1,
+                                           nonl_path, sizeof(nonl_path), NULL, 0), 0);
+    char khex1[E2E_PK_HEX_SIZE];
+    e2e_pk_to_hex(kargs[0].pk, khex1);
+    FILE *nf = fopen(nonl_path, "w");
+    ASSERT_TRUE(nf != NULL);
+    if (nf != NULL) {
+        fprintf(nf, "peerone=%s", khex1);
+        fclose(nf);
+    }
+    ASSERT_EQ_INT(e2e_tofu_trust("bob_nonl", "peertwo", kargs[0].pk), 0);
+    ASSERT_EQ_INT(e2e_tofu_verify("bob_nonl", "peerone", kargs[0].pk), E2E_TOFU_MATCH);
+    ASSERT_EQ_INT(e2e_tofu_verify("bob_nonl", "peertwo", kargs[0].pk), E2E_TOFU_MATCH);
 
     /* Concurrent TOFU verify/trust calls across 4 threads must stay consistent */
     struct tofu_race_arg args[4];

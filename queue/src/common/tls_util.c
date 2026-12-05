@@ -27,17 +27,17 @@
 static pthread_mutex_t g_tls_tofu_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 static void tls_err_str(char *err_buf, size_t err_sz, const char *prefix) {
-    if (err_buf == NULL || err_sz == 0) {
-        return;
-    }
     unsigned long code = ERR_get_error();
-    if (code != 0) {
-        char ossl[160];
-        ERR_error_string_n(code, ossl, sizeof(ossl));
-        snprintf(err_buf, err_sz, "%s: %s", prefix ? prefix : "tls error", ossl);
-    } else {
-        snprintf(err_buf, err_sz, "%s", prefix ? prefix : "tls error");
+    if (err_buf != NULL && err_sz > 0) {
+        if (code != 0) {
+            char ossl[160];
+            ERR_error_string_n(code, ossl, sizeof(ossl));
+            snprintf(err_buf, err_sz, "%s: %s", prefix ? prefix : "tls error", ossl);
+        } else {
+            snprintf(err_buf, err_sz, "%s", prefix ? prefix : "tls error");
+        }
     }
+    while (ERR_get_error() != 0) {}
 }
 
 int ds_tls_init(void) {
@@ -148,9 +148,20 @@ int ds_tls_ensure_self_signed_cert(const char *cert_path, const char *key_path,
         }
         return -1;
     }
-    if (access(cert_path, R_OK) == 0 && access(key_path, R_OK) == 0) {
-        chmod(key_path, 0600);
-        return 0;
+    if (access(cert_path, R_OK) == 0) {
+        int kfd = open(key_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (kfd >= 0) {
+            struct stat st;
+            if (fstat(kfd, &st) == 0 && S_ISREG(st.st_mode)) {
+                fchmod(kfd, 0600);
+                close(kfd);
+                return 0;
+            }
+            close(kfd);
+            return -1;
+        } else if (errno != ENOENT) {
+            return -1;
+        }
     }
 
     ds_tls_init();
@@ -252,6 +263,7 @@ int ds_tls_cert_file_fingerprint(const char *cert_path, char *hex_out, size_t he
     X509 *cert = PEM_read_X509(fp, NULL, NULL, NULL);
     fclose(fp);
     if (cert == NULL) {
+        ERR_clear_error();
         return -1;
     }
     int rc = x509_sha256_hex(cert, hex_out, hex_sz);
@@ -363,11 +375,13 @@ static int cert_tofu_check_and_save(const char *key, const char *fp_hex, int tru
     }
 
     pthread_mutex_lock(&g_tls_tofu_mtx);
-    int lfd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-    if (lfd >= 0) {
-        fchmod(lfd, 0600);
-        while (flock(lfd, LOCK_EX) < 0 && errno == EINTR) {}
+    int lfd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (lfd < 0) {
+        pthread_mutex_unlock(&g_tls_tofu_mtx);
+        return -1;
     }
+    fchmod(lfd, 0600);
+    while (flock(lfd, LOCK_EX) < 0 && errno == EINTR) {}
 
     int status = E2E_TOFU_NEW;
     FILE *in = fopen(path, "r");
@@ -396,10 +410,8 @@ static int cert_tofu_check_and_save(const char *key, const char *fp_hex, int tru
     }
 
     if (status == E2E_TOFU_MATCH || (status == E2E_TOFU_MISMATCH && !trust_new)) {
-        if (lfd >= 0) {
-            flock(lfd, LOCK_UN);
-            close(lfd);
-        }
+        flock(lfd, LOCK_UN);
+        close(lfd);
         pthread_mutex_unlock(&g_tls_tofu_mtx);
         return status;
     }
@@ -408,10 +420,8 @@ static int cert_tofu_check_and_save(const char *key, const char *fp_hex, int tru
     int tn = snprintf(tmpl, sizeof(tmpl), "%s.tmp.XXXXXX", path);
     int wfd = (tn > 0 && (size_t)tn < sizeof(tmpl)) ? mkstemp(tmpl) : -1;
     if (wfd < 0) {
-        if (lfd >= 0) {
-            flock(lfd, LOCK_UN);
-            close(lfd);
-        }
+        flock(lfd, LOCK_UN);
+        close(lfd);
         pthread_mutex_unlock(&g_tls_tofu_mtx);
         return -1;
     }
@@ -420,14 +430,13 @@ static int cert_tofu_check_and_save(const char *key, const char *fp_hex, int tru
     if (out == NULL) {
         close(wfd);
         unlink(tmpl);
-        if (lfd >= 0) {
-            flock(lfd, LOCK_UN);
-            close(lfd);
-        }
+        flock(lfd, LOCK_UN);
+        close(lfd);
         pthread_mutex_unlock(&g_tls_tofu_mtx);
         return -1;
     }
 
+    int last_had_nl = 1;
     in = fopen(path, "r");
     if (in != NULL) {
         char line[CFG_PATH_MAX + 128];
@@ -446,11 +455,19 @@ static int cert_tofu_check_and_save(const char *key, const char *fp_hex, int tru
                     continue;
                 }
             }
+            if (!last_had_nl) {
+                fputc('\n', out);
+            }
             fputs(line, out);
+            size_t llen = strlen(line);
+            last_had_nl = (llen > 0 && line[llen - 1] == '\n');
         }
         fclose(in);
     }
 
+    if (!last_had_nl) {
+        fputc('\n', out);
+    }
     fprintf(out, "%s=%s\n", key, fp_hex);
     int ok = !ferror(out);
     if (fclose(out) != 0) {
@@ -462,10 +479,8 @@ static int cert_tofu_check_and_save(const char *key, const char *fp_hex, int tru
         ret = -1;
     }
 
-    if (lfd >= 0) {
-        flock(lfd, LOCK_UN);
-        close(lfd);
-    }
+    flock(lfd, LOCK_UN);
+    close(lfd);
     pthread_mutex_unlock(&g_tls_tofu_mtx);
     return ret;
 }

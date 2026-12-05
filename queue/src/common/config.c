@@ -479,7 +479,12 @@ int client_config_save(const char *username, const struct client_config *cfg) {
         return -1;
     }
 
-    int fd = open(tmp_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    char tmpl[1176];
+    int tn = snprintf(tmpl, sizeof(tmpl), "%s.tmp.XXXXXX", cfg_path);
+    if (tn < 0 || (size_t)tn >= sizeof(tmpl)) {
+        return -1;
+    }
+    int fd = mkstemp(tmpl);
     if (fd < 0) {
         return -1;
     }
@@ -488,7 +493,7 @@ int client_config_save(const char *username, const struct client_config *cfg) {
     FILE *fp = fdopen(fd, "w");
     if (fp == NULL) {
         close(fd);
-        unlink(tmp_path);
+        unlink(tmpl);
         return -1;
     }
 
@@ -511,8 +516,8 @@ int client_config_save(const char *username, const struct client_config *cfg) {
     if (fclose(fp) != 0) {
         ok = 0;
     }
-    if (!ok || rename(tmp_path, cfg_path) != 0) {
-        unlink(tmp_path);
+    if (!ok || rename(tmpl, cfg_path) != 0) {
+        unlink(tmpl);
         return -1;
     }
     return 0;
