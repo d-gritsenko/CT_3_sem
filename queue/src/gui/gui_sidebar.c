@@ -60,10 +60,14 @@ static void free_dialog_entry(struct dialog_entry *d) {
     if (d == NULL) {
         return;
     }
-    for (int i = 0; i < d->msg_count; i++) {
-        if (d->msgs[i].file_anchor != NULL) {
-            g_object_unref(d->msgs[i].file_anchor);
-            d->msgs[i].file_anchor = NULL;
+    e2e_zero(d->peer_pk, sizeof(d->peer_pk));
+    if (d->msgs != NULL && d->msg_count > 0) {
+        for (int i = 0; i < d->msg_count; i++) {
+            if (d->msgs[i].file_anchor != NULL) {
+                g_object_unref(d->msgs[i].file_anchor);
+                d->msgs[i].file_anchor = NULL;
+            }
+            e2e_zero(d->msgs[i].raw_text, sizeof(d->msgs[i].raw_text));
         }
     }
     free(d->msgs);
@@ -655,8 +659,19 @@ void on_delete_clicked(GtkWidget *widget, gpointer data) {
                            "_Cancel", GTK_RESPONSE_CANCEL,
                            "_Delete", GTK_RESPONSE_ACCEPT,
                            NULL);
+    int expected_gen = __atomic_load_n(&app->auth_gen, __ATOMIC_SEQ_CST);
     gint cresp = ds_run_modal_dialog(confirm);
-    if (!app->running || cresp != GTK_RESPONSE_ACCEPT) {
+    ds_finish_modal_dialog(confirm);
+    if (!app->running || cresp != GTK_RESPONSE_ACCEPT ||
+        __atomic_load_n(&app->auth_gen, __ATOMIC_SEQ_CST) != expected_gen) {
+        return;
+    }
+
+    pthread_mutex_lock(&app->mtx);
+    long now_id = app->my_id;
+    uint64_t now_tok = app->session_token;
+    pthread_mutex_unlock(&app->mtx);
+    if (now_id <= 0 || now_id != cur_id || now_tok != cur_tok) {
         return;
     }
 
@@ -895,28 +910,45 @@ void on_room_info_activate(GtkMenuItem *item, gpointer data) {
     gtk_box_pack_start(GTK_BOX(content), box, TRUE, TRUE, 0);
     gtk_widget_show_all(dlg);
 
+    int expected_gen = __atomic_load_n(&app->auth_gen, __ATOMIC_SEQ_CST);
     gint resp = ds_run_modal_dialog(dlg);
-    if (!app->running) {
+    char new_topic_buf[MAX_TEXT] = "";
+    int do_apply = (resp == GTK_RESPONSE_APPLY && is_owner && topic_entry != NULL &&
+                    app->running && GTK_IS_WIDGET(topic_entry) &&
+                    !gtk_widget_in_destruction(topic_entry));
+    if (do_apply) {
+        const char *new_topic = gtk_entry_get_text(GTK_ENTRY(topic_entry));
+        if (new_topic != NULL) {
+            copy_utf8_safe(new_topic_buf, sizeof(new_topic_buf), new_topic);
+        }
+    }
+    ds_finish_modal_dialog(dlg);
+    if (!app->running || !do_apply ||
+        __atomic_load_n(&app->auth_gen, __ATOMIC_SEQ_CST) != expected_gen) {
         return;
     }
-    if (resp == GTK_RESPONSE_APPLY && is_owner && topic_entry != NULL) {
-        const char *new_topic = gtk_entry_get_text(GTK_ENTRY(topic_entry));
-        struct qmsg treq;
-        memset(&treq, 0, sizeof(treq));
-        treq.cmd = CMD_ROOM_TOPIC;
-        treq.sender_id = cur_id;
-        treq.session_token = cur_tok;
-        snprintf(treq.name, sizeof(treq.name), "%.*s", MAX_NAME - 1, rname);
-        if (new_topic != NULL) {
-            copy_utf8_safe(treq.text, sizeof(treq.text), new_topic);
-        }
-        struct qmsg trep;
-        if (ds_conn_request(app->conn, &treq, NULL, &trep, NULL, 2000) == 0 && trep.target_id > 0) {
-            struct dialog_entry *cur_d = find_dialog(app, rname, 1);
-            if (cur_d != NULL) {
-                copy_utf8_safe(cur_d->topic, sizeof(cur_d->topic), new_topic != NULL ? new_topic : "");
-                ui_update_chat_header(app);
-            }
+
+    pthread_mutex_lock(&app->mtx);
+    long now_id = app->my_id;
+    uint64_t now_tok = app->session_token;
+    pthread_mutex_unlock(&app->mtx);
+    if (now_id <= 0 || now_id != cur_id || now_tok != cur_tok) {
+        return;
+    }
+
+    struct qmsg treq;
+    memset(&treq, 0, sizeof(treq));
+    treq.cmd = CMD_ROOM_TOPIC;
+    treq.sender_id = cur_id;
+    treq.session_token = cur_tok;
+    snprintf(treq.name, sizeof(treq.name), "%.*s", MAX_NAME - 1, rname);
+    copy_utf8_safe(treq.text, sizeof(treq.text), new_topic_buf);
+    struct qmsg trep;
+    if (ds_conn_request(app->conn, &treq, NULL, &trep, NULL, 2000) == 0 && trep.target_id > 0) {
+        struct dialog_entry *cur_d = find_dialog(app, rname, 1);
+        if (cur_d != NULL) {
+            copy_utf8_safe(cur_d->topic, sizeof(cur_d->topic), new_topic_buf);
+            ui_update_chat_header(app);
         }
     }
 }
@@ -966,14 +998,19 @@ void on_new_chat_clicked(GtkWidget *widget, gpointer data) {
     gtk_container_add(GTK_CONTAINER(content), box);
     gtk_widget_show_all(dlg);
 
+    int expected_gen = __atomic_load_n(&app->auth_gen, __ATOMIC_SEQ_CST);
     char input[MAX_NAME + 2] = "";
-    if (ds_run_modal_dialog(dlg) == GTK_RESPONSE_ACCEPT) {
+    gint resp = ds_run_modal_dialog(dlg);
+    if (resp == GTK_RESPONSE_ACCEPT && app->running &&
+        GTK_IS_WIDGET(entry) && !gtk_widget_in_destruction(entry)) {
         const char *txt = gtk_entry_get_text(GTK_ENTRY(entry));
         if (txt != NULL) {
             snprintf(input, sizeof(input), "%.*s", MAX_NAME, txt);
         }
     }
-    if (!app->running) {
+    ds_finish_modal_dialog(dlg);
+    if (!app->running || resp != GTK_RESPONSE_ACCEPT ||
+        __atomic_load_n(&app->auth_gen, __ATOMIC_SEQ_CST) != expected_gen) {
         return;
     }
 

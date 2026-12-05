@@ -9,17 +9,23 @@
 #include <string.h>
 #include <unistd.h>
 
-static struct ui_event *ui_event_new(DsGuiApp *app, int kind) {
+static struct ui_event *ui_event_new_gen(DsGuiApp *app, int kind, int gen) {
     struct ui_event *ev = calloc(1, sizeof(*ev));
     if (ev != NULL) {
         ev->app = app;
         ev->kind = kind;
+        ev->gen = gen;
     }
     return ev;
 }
 
+static struct ui_event *ui_event_new(DsGuiApp *app, int kind) {
+    return ui_event_new_gen(app, kind, __atomic_load_n(&app->auth_gen, __ATOMIC_SEQ_CST));
+}
+
 void send_logout(DsGuiApp *app) {
     pthread_mutex_lock(&app->mtx);
+    __atomic_fetch_add(&app->auth_gen, 1, __ATOMIC_SEQ_CST);
     long my_id = app->my_id;
     uint64_t my_tok = app->session_token;
     app->session_token = 0;
@@ -123,7 +129,7 @@ int ensure_dialog_peer_pk(DsGuiApp *app, struct dialog_entry *d, int force_refre
     snprintf(cur_name, sizeof(cur_name), "%.*s", MAX_NAME - 1, app->my_name);
     pthread_mutex_unlock(&app->mtx);
 
-    if (!ready || is_dbg || cur_id <= 0) {
+    if (!ready || is_dbg || cur_id <= 0 || is_debug_username(d->peer)) {
         d->has_peer_pk = 0;
         d->pk_mismatch = 0;
         return 0;
@@ -152,19 +158,32 @@ void decrypt_dm_for_dialog(DsGuiApp *app, struct dialog_entry *d, const char *ra
     if (raw_text == NULL || out == NULL || out_size == 0) {
         return;
     }
-    if (!e2e_is_encrypted(raw_text)) {
-        copy_utf8_safe(out, out_size, raw_text);
-        return;
-    }
 
     unsigned char my_sk[E2E_SK_BYTES];
     int ready = 0;
+    int is_dbg = 0;
     pthread_mutex_lock(&app->mtx);
     ready = app->e2e_ready;
+    is_dbg = app->is_debug;
     if (ready) {
         memcpy(my_sk, app->my_sk, E2E_SK_BYTES);
     }
     pthread_mutex_unlock(&app->mtx);
+
+    int is_dbg_pair = is_dbg || (d != NULL && is_debug_username(d->peer));
+    if (!e2e_is_encrypted(raw_text)) {
+        e2e_zero(my_sk, sizeof(my_sk));
+        if (is_dbg_pair || d == NULL || d->is_room) {
+            copy_utf8_safe(out, out_size, raw_text);
+        } else {
+            char clean[MAX_TEXT];
+            copy_utf8_safe(clean, sizeof(clean), raw_text);
+            snprintf(out, out_size, "[⚠ UNENCRYPTED] %.*s",
+                     (int)(out_size > 24 ? out_size - 24 : 0), clean);
+            copy_utf8_safe(out, out_size, out);
+        }
+        return;
+    }
 
     if (!ready || d == NULL || d->is_room) {
         e2e_zero(my_sk, sizeof(my_sk));
@@ -224,6 +243,16 @@ gboolean ui_handle_event(gpointer user_data) {
         if (ev != NULL) {
             free(ev->dyn_text);
         }
+        free(ev);
+        return G_SOURCE_REMOVE;
+    }
+
+    int cur_gen = __atomic_load_n(&app->auth_gen, __ATOMIC_SEQ_CST);
+    pthread_mutex_lock(&app->mtx);
+    long cur_id = app->my_id;
+    pthread_mutex_unlock(&app->mtx);
+    if (ev->kind != EV_LOST && (cur_id <= 0 || ev->gen != cur_gen)) {
+        free(ev->dyn_text);
         free(ev);
         return G_SOURCE_REMOVE;
     }
@@ -360,6 +389,9 @@ gboolean ui_handle_event(gpointer user_data) {
             ui_apply_msg_edit(app, d, ev->msg_id, plain);
         }
     } else if (ev->kind == EV_MSG_DELETE) {
+        if (app->edit_msg_id == ev->msg_id) {
+            ui_cancel_compose(app);
+        }
         struct dialog_entry *d = find_dialog(app, ev->room, ev->is_room);
         ui_apply_msg_delete(app, d, ev->msg_id);
     } else if (ev->kind == EV_ROOM_INFO) {
@@ -434,10 +466,18 @@ void *recv_worker(void *arg) {
             break;
         }
 
+        pthread_mutex_lock(&app->mtx);
+        long my_id = app->my_id;
+        int my_gen = __atomic_load_n(&app->auth_gen, __ATOMIC_SEQ_CST);
+        pthread_mutex_unlock(&app->mtx);
+        if (my_id <= 0) {
+            continue;
+        }
+
         if (msg.cmd == CMD_CHAT) {
             msg.sender_name[MAX_NAME - 1] = '\0';
             msg.text[MAX_TEXT - 1] = '\0';
-            struct ui_event *ev = ui_event_new(app, EV_CHAT);
+            struct ui_event *ev = ui_event_new_gen(app, EV_CHAT, my_gen);
             if (ev != NULL) {
                 ev->msg_id = msg.msg_id;
                 ev->timestamp = msg.timestamp;
@@ -449,7 +489,7 @@ void *recv_worker(void *arg) {
             msg.name[MAX_NAME - 1] = '\0';
             msg.sender_name[MAX_NAME - 1] = '\0';
             msg.text[MAX_TEXT - 1] = '\0';
-            struct ui_event *ev = ui_event_new(app, EV_HISTORY_ITEM);
+            struct ui_event *ev = ui_event_new_gen(app, EV_HISTORY_ITEM, my_gen);
             if (ev != NULL) {
                 ev->is_room = (msg.target_id != 0);
                 ev->is_outgoing = (msg.sender_id & 1) != 0;
@@ -466,7 +506,7 @@ void *recv_worker(void *arg) {
             msg.name[MAX_NAME - 1] = '\0';
             msg.sender_name[MAX_NAME - 1] = '\0';
             msg.text[MAX_TEXT - 1] = '\0';
-            struct ui_event *ev = ui_event_new(app, EV_ROOM_MSG);
+            struct ui_event *ev = ui_event_new_gen(app, EV_ROOM_MSG, my_gen);
             if (ev != NULL) {
                 ev->msg_id = msg.msg_id;
                 ev->timestamp = msg.timestamp;
@@ -477,7 +517,7 @@ void *recv_worker(void *arg) {
             }
         } else if (msg.cmd == CMD_ACK) {
             msg.sender_name[MAX_NAME - 1] = '\0';
-            struct ui_event *ev = ui_event_new(app, EV_ACK);
+            struct ui_event *ev = ui_event_new_gen(app, EV_ACK, my_gen);
             if (ev != NULL) {
                 ev->msg_id = msg.msg_id;
                 copy_utf8_safe(ev->sender, sizeof(ev->sender), msg.sender_name);
@@ -485,7 +525,7 @@ void *recv_worker(void *arg) {
             }
         } else if (msg.cmd == CMD_TYPING) {
             msg.sender_name[MAX_NAME - 1] = '\0';
-            struct ui_event *ev = ui_event_new(app, EV_TYPING);
+            struct ui_event *ev = ui_event_new_gen(app, EV_TYPING, my_gen);
             if (ev != NULL) {
                 ev->is_room = (msg.target_id != 0);
                 copy_utf8_safe(ev->room, sizeof(ev->room), msg.name);
@@ -496,7 +536,7 @@ void *recv_worker(void *arg) {
             msg.name[MAX_NAME - 1] = '\0';
             msg.sender_name[MAX_NAME - 1] = '\0';
             msg.text[MAX_TEXT - 1] = '\0';
-            struct ui_event *ev = ui_event_new(app, EV_MSG_EDIT);
+            struct ui_event *ev = ui_event_new_gen(app, EV_MSG_EDIT, my_gen);
             if (ev != NULL) {
                 ev->is_room = (msg.target_id != 0);
                 ev->msg_id = msg.msg_id;
@@ -508,7 +548,7 @@ void *recv_worker(void *arg) {
         } else if (msg.cmd == CMD_MSG_DELETE) {
             msg.name[MAX_NAME - 1] = '\0';
             msg.sender_name[MAX_NAME - 1] = '\0';
-            struct ui_event *ev = ui_event_new(app, EV_MSG_DELETE);
+            struct ui_event *ev = ui_event_new_gen(app, EV_MSG_DELETE, my_gen);
             if (ev != NULL) {
                 ev->is_room = (msg.target_id != 0);
                 ev->msg_id = msg.msg_id;
@@ -520,7 +560,7 @@ void *recv_worker(void *arg) {
             msg.name[MAX_NAME - 1] = '\0';
             msg.sender_name[MAX_NAME - 1] = '\0';
             msg.text[MAX_TEXT - 1] = '\0';
-            struct ui_event *ev = ui_event_new(app, EV_ROOM_INFO);
+            struct ui_event *ev = ui_event_new_gen(app, EV_ROOM_INFO, my_gen);
             if (ev != NULL) {
                 ev->is_room = 1;
                 ev->msg_id = msg.msg_id;
@@ -532,7 +572,7 @@ void *recv_worker(void *arg) {
         } else if (msg.cmd == CMD_ROOM_KICK) {
             msg.name[MAX_NAME - 1] = '\0';
             msg.sender_name[MAX_NAME - 1] = '\0';
-            struct ui_event *ev = ui_event_new(app, EV_ROOM_KICK);
+            struct ui_event *ev = ui_event_new_gen(app, EV_ROOM_KICK, my_gen);
             if (ev != NULL) {
                 ev->is_room = 1;
                 copy_utf8_safe(ev->room, sizeof(ev->room), msg.name);
@@ -545,8 +585,9 @@ void *recv_worker(void *arg) {
     return NULL;
 }
 
-static struct ui_event *make_list_event(DsGuiApp *app, int kind, long count, const char *list_str) {
-    struct ui_event *ev = ui_event_new(app, kind);
+static struct ui_event *make_list_event(DsGuiApp *app, int kind, int gen,
+                                         long count, const char *list_str) {
+    struct ui_event *ev = ui_event_new_gen(app, kind, gen);
     if (ev == NULL) {
         return NULL;
     }
@@ -585,6 +626,7 @@ void *heartbeat_worker(void *arg) {
         pthread_mutex_lock(&app->mtx);
         long my_id = app->my_id;
         uint64_t my_tok = app->session_token;
+        int my_gen = __atomic_load_n(&app->auth_gen, __ATOMIC_SEQ_CST);
         pthread_mutex_unlock(&app->mtx);
 
         if (my_id <= 0) {
@@ -635,7 +677,7 @@ void *heartbeat_worker(void *arg) {
                         free(last_who_list);
                         last_who_list = dup;
                     }
-                    struct ui_event *ev = make_list_event(app, EV_WHO, rep.target_id, cur);
+                    struct ui_event *ev = make_list_event(app, EV_WHO, my_gen, rep.target_id, cur);
                     if (ev != NULL) {
                         g_idle_add(ui_handle_event, ev);
                     }
@@ -660,7 +702,7 @@ void *heartbeat_worker(void *arg) {
                         free(last_room_list);
                         last_room_list = dup;
                     }
-                    struct ui_event *ev = make_list_event(app, EV_ROOMS, rep.target_id, cur);
+                    struct ui_event *ev = make_list_event(app, EV_ROOMS, my_gen, rep.target_id, cur);
                     if (ev != NULL) {
                         g_idle_add(ui_handle_event, ev);
                     }

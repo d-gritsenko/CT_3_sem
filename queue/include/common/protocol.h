@@ -2,6 +2,7 @@
 #define PROTOCOL_H
 
 #include <ctype.h>
+#include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -85,6 +86,42 @@ struct qmsg {
     char text[MAX_TEXT];
 };
 
+static inline int ds_utf8_seq_len(const char *s, size_t avail) {
+    if (s == NULL || avail == 0) {
+        return 0;
+    }
+    unsigned char c0 = (unsigned char)s[0];
+    if (c0 < 0x80) {
+        return 1;
+    }
+    if ((c0 & 0xE0) == 0xC0) {
+        if (avail < 2 || c0 < 0xC2) return -1;
+        unsigned char c1 = (unsigned char)s[1];
+        if ((c1 & 0xC0) != 0x80) return -1;
+        return 2;
+    }
+    if ((c0 & 0xF0) == 0xE0) {
+        if (avail < 3) return -1;
+        unsigned char c1 = (unsigned char)s[1];
+        unsigned char c2 = (unsigned char)s[2];
+        if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80) return -1;
+        if (c0 == 0xE0 && c1 < 0xA0) return -1;
+        if (c0 == 0xED && c1 >= 0xA0) return -1;
+        return 3;
+    }
+    if ((c0 & 0xF8) == 0xF0) {
+        if (avail < 4 || c0 > 0xF4) return -1;
+        unsigned char c1 = (unsigned char)s[1];
+        unsigned char c2 = (unsigned char)s[2];
+        unsigned char c3 = (unsigned char)s[3];
+        if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80 || (c3 & 0xC0) != 0x80) return -1;
+        if (c0 == 0xF0 && c1 < 0x90) return -1;
+        if (c0 == 0xF4 && c1 > 0x8F) return -1;
+        return 4;
+    }
+    return -1;
+}
+
 static inline void copy_utf8_safe(char *dst, size_t dst_size, const char *src) {
     if (dst == NULL || dst_size == 0) {
         return;
@@ -93,22 +130,34 @@ static inline void copy_utf8_safe(char *dst, size_t dst_size, const char *src) {
         dst[0] = '\0';
         return;
     }
-    size_t len = 0;
-    while (src[len] != '\0' && len < dst_size - 1) {
-        len++;
-    }
-    if (src[len] != '\0' && len > 0) {
-        if (((unsigned char)src[len] & 0xC0) == 0x80) {
-            while (len > 0 && ((unsigned char)src[len - 1] & 0xC0) == 0x80) {
-                len--;
+    size_t max_out = dst_size - 1;
+    size_t i = 0;
+    size_t out = 0;
+    while (src[i] != '\0' && out < max_out) {
+        unsigned char c = (unsigned char)src[i];
+        if (c < 0x80) {
+            dst[out++] = src[i++];
+            continue;
+        }
+        size_t rem_src = 0;
+        while (rem_src < 4 && src[i + rem_src] != '\0') {
+            rem_src++;
+        }
+        int slen = ds_utf8_seq_len(src + i, rem_src);
+        if (slen > 1 && slen <= 4) {
+            if (out + (size_t)slen > max_out) {
+                break;
             }
-            if (len > 0) {
-                len--;
+            for (int k = 0; k < slen; k++) {
+                dst[out++] = src[i + (size_t)k];
             }
+            i += (size_t)slen;
+        } else {
+            dst[out++] = '?';
+            i++;
         }
     }
-    memcpy(dst, src, len);
-    dst[len] = '\0';
+    dst[out] = '\0';
 }
 
 static inline void get_timestamp(char *buf, size_t size) {
@@ -268,14 +317,21 @@ static inline int parse_file_marker_ex(const char *text, char *stored_out, size_
     memcpy(stored_out, p1, slen);
     stored_out[slen] = '\0';
     if (size_out != NULL) {
-        *size_out = strtol(p2, NULL, 10);
+        errno = 0;
+        char *endp = NULL;
+        long parsed = strtol(p2, &endp, 10);
+        *size_out = (errno == 0 && endp == bar2 && parsed >= 0 && parsed <= MAX_FILE_SIZE)
+                        ? parsed
+                        : 0;
     }
     size_t olen = (size_t)(end - p3);
-    if (olen >= orig_sz) {
-        olen = orig_sz - 1;
+    char raw_orig[256];
+    if (olen >= sizeof(raw_orig)) {
+        olen = sizeof(raw_orig) - 1;
     }
-    memcpy(orig_out, p3, olen);
-    orig_out[olen] = '\0';
+    memcpy(raw_orig, p3, olen);
+    raw_orig[olen] = '\0';
+    sanitize_filename(raw_orig, orig_out, orig_sz);
     if (is_e2e_out != NULL) {
         *is_e2e_out = is_e2e;
     }
@@ -435,7 +491,7 @@ static inline void ds_format_reply_snippet(const char *raw_body, char *snip_out,
     size_t pos = 0;
     for (size_t i = 0; clean_src[i] != '\0' && pos + 1 < snip_sz && pos < 44; i++) {
         unsigned char c = (unsigned char)clean_src[i];
-        if (c == '|' || c == '[' || c == ']' || c == '\n' || c == '\r') {
+        if (c < 0x20 || c == 0x7F || c == '|' || c == '[' || c == ']') {
             snip_out[pos++] = ' ';
         } else {
             snip_out[pos++] = (char)c;

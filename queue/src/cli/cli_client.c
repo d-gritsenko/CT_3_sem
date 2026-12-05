@@ -441,47 +441,125 @@ static void cli_handle_help(DsCliClient *self) {
     pthread_mutex_unlock(&self->io_mtx);
 }
 
-static void format_cli_body(DsCliClient *self, const char *peer, const char *text,
+static int cli_session_valid(DsCliClient *self, long expected_id, uint64_t expected_gen) {
+    if (self == NULL || expected_id <= 0) {
+        return 0;
+    }
+    pthread_mutex_lock(&self->mtx);
+    int ok = (self->my_id > 0 && self->my_id == expected_id &&
+              self->session_gen == expected_gen);
+    pthread_mutex_unlock(&self->mtx);
+    return ok;
+}
+
+static void cli_safe_str(const char *src, char *dst, size_t dst_sz) {
+    if (dst == NULL || dst_sz == 0) {
+        return;
+    }
+    copy_utf8_safe(dst, dst_sz, src != NULL ? src : "");
+    size_t r = 0;
+    size_t w = 0;
+    while (dst[r] != '\0') {
+        unsigned char b = (unsigned char)dst[r];
+        if (b < 0x20 || b == 0x7F) {
+            dst[w++] = ' ';
+            r++;
+        } else if (b == 0xC2 && (unsigned char)dst[r + 1] >= 0x80 &&
+                   (unsigned char)dst[r + 1] <= 0x9F) {
+            dst[w++] = ' ';
+            r += 2;
+        } else {
+            dst[w++] = dst[r++];
+        }
+    }
+    dst[w] = '\0';
+}
+
+static void format_cli_body(DsCliClient *self, int is_room, const char *peer, const char *text,
                             char *out, size_t out_size) {
     char stored[96];
     char orig[96];
     long fsize = 0;
     int is_e2e = 0;
 
+    int is_dbg = 0;
+    if (self != NULL) {
+        pthread_mutex_lock(&self->mtx);
+        is_dbg = self->is_debug;
+        pthread_mutex_unlock(&self->mtx);
+    }
+    int is_dbg_pair = is_room || is_dbg || (peer != NULL && is_debug_username(peer));
+
     if (parse_file_marker_ex(text, stored, sizeof(stored), &fsize, orig, sizeof(orig), &is_e2e)) {
-        cli_track_file(self, stored, orig, peer, is_e2e);
+        if (is_dbg_pair) {
+            is_e2e = 0;
+        }
+        cli_track_file(self, stored, orig, !is_room ? peer : "", is_e2e);
+        char safe_orig[96];
+        char safe_stored[96];
+        cli_safe_str(orig, safe_orig, sizeof(safe_orig));
+        cli_safe_str(stored, safe_stored, sizeof(safe_stored));
         char sz_str[32];
         format_file_size(fsize, sz_str, sizeof(sz_str));
         snprintf(out, out_size, "%s %s (%s) — /getfile %s",
-                 is_e2e ? "[🔒 FILE]" : "[FILE]", orig, sz_str, stored);
+                 is_e2e ? "[🔒 FILE]" : "[FILE]", safe_orig, sz_str, safe_stored);
         return;
     }
     char rauthor[MAX_NAME];
     char rsnip[64];
     const char *rbody = NULL;
     if (parse_reply_prefix(text, rauthor, sizeof(rauthor), rsnip, sizeof(rsnip), &rbody)) {
+        char safe_rauthor[MAX_NAME];
+        char safe_rsnip[64];
+        cli_safe_str(rauthor, safe_rauthor, sizeof(safe_rauthor));
+        cli_safe_str(rsnip, safe_rsnip, sizeof(safe_rsnip));
         if (parse_file_marker_ex(rbody, stored, sizeof(stored), &fsize, orig, sizeof(orig), &is_e2e)) {
-            cli_track_file(self, stored, orig, peer, is_e2e);
+            if (is_dbg_pair) {
+                is_e2e = 0;
+            }
+            cli_track_file(self, stored, orig, !is_room ? peer : "", is_e2e);
+            char safe_orig[96];
+            char safe_stored[96];
+            cli_safe_str(orig, safe_orig, sizeof(safe_orig));
+            cli_safe_str(stored, safe_stored, sizeof(safe_stored));
             char sz_str[32];
             format_file_size(fsize, sz_str, sizeof(sz_str));
             snprintf(out, out_size, "[↳ %s: %s] %s %s (%s) — /getfile %s",
-                     rauthor, rsnip, is_e2e ? "[🔒 FILE]" : "[FILE]", orig, sz_str, stored);
+                     safe_rauthor, safe_rsnip,
+                     is_e2e ? "[🔒 FILE]" : "[FILE]", safe_orig, sz_str, safe_stored);
         } else {
-            snprintf(out, out_size, "[↳ %s: %s] %s", rauthor, rsnip, rbody);
+            int n = snprintf(out, out_size, "[↳ %s: %s] ", safe_rauthor, safe_rsnip);
+            if (n > 0 && (size_t)n < out_size) {
+                cli_safe_str(rbody, out + n, out_size - (size_t)n);
+            }
         }
         return;
     }
 
-    copy_utf8_safe(out, out_size, text);
+    cli_safe_str(text, out, out_size);
 }
 
 static void decrypt_cli_dm(DsCliClient *self, const char *cur_name, long my_id, uint64_t my_tok,
-                           const char *peer, const char *raw_text,
-                           char *out_buf, size_t out_size) {
+                           uint64_t expected_gen, int is_dbg, const char *peer,
+                           const char *raw_text, char *out_buf, size_t out_size) {
+    if (!e2e_is_encrypted(raw_text)) {
+        int is_dbg_pair = is_dbg || (peer != NULL && is_debug_username(peer));
+        if (is_dbg_pair) {
+            copy_utf8_safe(out_buf, out_size, raw_text);
+        } else {
+            char clean[MAX_TEXT];
+            cli_safe_str(raw_text, clean, sizeof(clean));
+            snprintf(out_buf, out_size, "[⚠ UNENCRYPTED] %.*s",
+                     (int)(out_size > 24 ? out_size - 24 : 0), clean);
+        }
+        return;
+    }
+
     int ready = 0;
     unsigned char my_sk[E2E_SK_BYTES];
     pthread_mutex_lock(&self->mtx);
-    ready = self->e2e_ready;
+    int gen_ok = (self->my_id > 0 && self->my_id == my_id && self->session_gen == expected_gen);
+    ready = gen_ok && self->e2e_ready;
     if (ready) {
         memcpy(my_sk, self->my_sk, E2E_SK_BYTES);
     }
@@ -552,6 +630,7 @@ static void *recv_worker(void *arg) {
         pthread_mutex_lock(&self->mtx);
         long my_id = self->my_id;
         uint64_t my_tok = self->session_token;
+        uint64_t my_gen = self->session_gen;
         int is_dbg = self->is_debug;
         snprintf(cur_name, sizeof(cur_name), "%.*s", MAX_NAME - 1, self->my_name);
         pthread_mutex_unlock(&self->mtx);
@@ -572,23 +651,28 @@ static void *recv_worker(void *arg) {
             msg.text[MAX_TEXT - 1] = '\0';
 
             char dec_buf[MAX_TEXT];
-            const char *show_text = msg.text;
-            if (e2e_is_encrypted(msg.text)) {
-                decrypt_cli_dm(self, cur_name, my_id, my_tok, msg.sender_name, msg.text, dec_buf, sizeof(dec_buf));
-                show_text = dec_buf;
+            decrypt_cli_dm(self, cur_name, my_id, my_tok, my_gen, is_dbg,
+                           msg.sender_name, msg.text, dec_buf, sizeof(dec_buf));
+            if (!cli_session_valid(self, my_id, my_gen)) {
+                continue;
             }
-            cli_track_msg(self, msg.msg_id, 0, 0, msg.sender_name, msg.sender_name, show_text);
+            cli_track_msg(self, msg.msg_id, 0, 0, msg.sender_name, msg.sender_name, dec_buf);
+
+            char safe_sender[MAX_NAME];
+            char body[MAX_TEXT + 64];
+            cli_safe_str(msg.sender_name, safe_sender, sizeof(safe_sender));
+            format_cli_body(self, 0, msg.sender_name, dec_buf, body, sizeof(body));
 
             pthread_mutex_lock(&self->io_mtx);
-            char body[MAX_TEXT + 64];
-            format_cli_body(self, msg.sender_name, show_text, body, sizeof(body));
             ds_printf("\r\033[K" CLR_DIM "[%s] " CLR_RESET CLR_BOLD CLR_CYAN "%s" CLR_RESET
                       CLR_DIM " (#%ld)" CLR_RESET ": %s\n",
-                      ts, msg.sender_name, msg.msg_id, body);
+                      ts, safe_sender, msg.msg_id, body);
             print_prompt_unlocked(cur_name);
             pthread_mutex_unlock(&self->io_mtx);
 
-            client_ipc_send_ack(self->conn, my_id, my_tok, msg.msg_id, msg.sender_name, cur_name);
+            if (cli_session_valid(self, my_id, my_gen)) {
+                client_ipc_send_ack(self->conn, my_id, my_tok, msg.msg_id, msg.sender_name, cur_name);
+            }
         } else if (msg.cmd == CMD_HISTORY_ITEM) {
             msg.name[MAX_NAME - 1] = '\0';
             msg.sender_name[MAX_NAME - 1] = '\0';
@@ -601,33 +685,43 @@ static void *recv_worker(void *arg) {
 
             char dec_buf[MAX_TEXT];
             const char *show_text = msg.text;
-            if (!is_room && e2e_is_encrypted(msg.text)) {
-                decrypt_cli_dm(self, cur_name, my_id, my_tok, msg.name, msg.text, dec_buf, sizeof(dec_buf));
+            if (!is_room) {
+                decrypt_cli_dm(self, cur_name, my_id, my_tok, my_gen, is_dbg,
+                               msg.name, msg.text, dec_buf, sizeof(dec_buf));
                 show_text = dec_buf;
+            }
+            if (!cli_session_valid(self, my_id, my_gen)) {
+                continue;
             }
             cli_track_msg(self, msg.msg_id, is_room, is_out, msg.name, msg.sender_name, show_text);
 
-            pthread_mutex_lock(&self->io_mtx);
+            char safe_name[MAX_NAME];
+            char safe_sender[MAX_NAME];
             char body[MAX_TEXT + 64];
-            format_cli_body(self, !is_room ? msg.name : "", show_text, body, sizeof(body));
+            cli_safe_str(msg.name, safe_name, sizeof(safe_name));
+            cli_safe_str(msg.sender_name, safe_sender, sizeof(safe_sender));
+            format_cli_body(self, is_room, !is_room ? msg.name : "", show_text, body, sizeof(body));
+
+            pthread_mutex_lock(&self->io_mtx);
             if (is_room) {
                 ds_printf("\r\033[K" CLR_DIM "[%s] " CLR_RESET CLR_YELLOW "[#%s] " CLR_CYAN "%s" CLR_RESET
                           CLR_DIM " (#%ld)" CLR_RESET ": %s%s\n",
-                          ts, msg.name, is_out ? "you" : msg.sender_name, msg.msg_id, body, ed);
+                          ts, safe_name, is_out ? "you" : safe_sender, msg.msg_id, body, ed);
             } else if (is_out) {
                 const char *ack_s = !is_unread ? " ✓✓" : " ✓";
                 ds_printf("\r\033[K" CLR_DIM "[%s] " CLR_RESET CLR_GREEN "you -> %s" CLR_RESET
                           CLR_DIM " (#%ld)" CLR_RESET ": %s%s" CLR_BLUE "%s" CLR_RESET "\n",
-                          ts, msg.name, msg.msg_id, body, ed, ack_s);
+                          ts, safe_name, msg.msg_id, body, ed, ack_s);
             } else {
                 ds_printf("\r\033[K" CLR_DIM "[%s] " CLR_RESET CLR_CYAN "%s" CLR_RESET
                           CLR_DIM " (#%ld)" CLR_RESET ": %s%s\n",
-                          ts, msg.sender_name, msg.msg_id, body, ed);
+                          ts, safe_sender, msg.msg_id, body, ed);
             }
             print_prompt_unlocked(cur_name);
             pthread_mutex_unlock(&self->io_mtx);
 
-            if (!is_out && is_unread && !is_dbg && msg.name[0] != '\0') {
+            if (!is_out && is_unread && !is_dbg && msg.name[0] != '\0' &&
+                cli_session_valid(self, my_id, my_gen)) {
                 time_t now_ts = time(NULL);
                 if (is_room != last_mark_is_room ||
                     strcmp(last_mark_peer, msg.name) != 0 ||
@@ -640,13 +734,15 @@ static void *recv_worker(void *arg) {
             }
         } else if (msg.cmd == CMD_ACK) {
             msg.sender_name[MAX_NAME - 1] = '\0';
+            char safe_sender[MAX_NAME];
+            cli_safe_str(msg.sender_name, safe_sender, sizeof(safe_sender));
             pthread_mutex_lock(&self->io_mtx);
             if (msg.msg_id == 0) {
                 ds_printf("\r\033[K" CLR_DIM "[%s] " CLR_RESET CLR_BLUE "✓✓ %s read your messages\n" CLR_RESET,
-                          ts, msg.sender_name);
+                          ts, safe_sender);
             } else {
                 ds_printf("\r\033[K" CLR_DIM "[%s] " CLR_RESET CLR_BLUE "✓ delivered to %s (#%ld)\n" CLR_RESET,
-                          ts, msg.sender_name, msg.msg_id);
+                          ts, safe_sender, msg.msg_id);
             }
             print_prompt_unlocked(cur_name);
             pthread_mutex_unlock(&self->io_mtx);
@@ -655,24 +751,34 @@ static void *recv_worker(void *arg) {
             msg.sender_name[MAX_NAME - 1] = '\0';
             msg.text[MAX_TEXT - 1] = '\0';
             int is_sys = (strcmp(msg.sender_name, "arbiter") == 0);
+            if (!cli_session_valid(self, my_id, my_gen)) {
+                continue;
+            }
             if (!is_sys && msg.msg_id > 0) {
                 cli_track_msg(self, msg.msg_id, 1, 0, msg.name, msg.sender_name, msg.text);
             }
+            char safe_name[MAX_NAME];
+            char safe_sender[MAX_NAME];
+            cli_safe_str(msg.name, safe_name, sizeof(safe_name));
+            cli_safe_str(msg.sender_name, safe_sender, sizeof(safe_sender));
             pthread_mutex_lock(&self->io_mtx);
             if (is_sys) {
+                char safe_text[MAX_TEXT];
+                cli_safe_str(msg.text, safe_text, sizeof(safe_text));
                 ds_printf("\r\033[K" CLR_DIM "[%s] " CLR_RESET CLR_CYAN "[#%s] * %s\n" CLR_RESET,
-                          ts, msg.name, msg.text);
+                          ts, safe_name, safe_text);
             } else {
                 char body[MAX_TEXT + 64];
-                format_cli_body(self, "", msg.text, body, sizeof(body));
+                format_cli_body(self, 1, "", msg.text, body, sizeof(body));
                 ds_printf("\r\033[K" CLR_DIM "[%s] " CLR_RESET CLR_YELLOW "[#%s] " CLR_CYAN "%s" CLR_RESET
                           CLR_DIM " (#%ld)" CLR_RESET ": %s\n",
-                          ts, msg.name, msg.sender_name, msg.msg_id, body);
+                          ts, safe_name, safe_sender, msg.msg_id, body);
             }
             print_prompt_unlocked(cur_name);
             pthread_mutex_unlock(&self->io_mtx);
 
-            if (!is_sys && !is_dbg && msg.name[0] != '\0') {
+            if (!is_sys && !is_dbg && msg.name[0] != '\0' &&
+                cli_session_valid(self, my_id, my_gen)) {
                 cli_send_mark_read_pkt(self, my_id, my_tok, msg.name, 1);
             }
         } else if (msg.cmd == CMD_MSG_EDIT) {
@@ -683,21 +789,29 @@ static void *recv_worker(void *arg) {
 
             char dec_buf[MAX_TEXT];
             const char *show_text = msg.text;
-            if (!is_room && e2e_is_encrypted(msg.text)) {
-                decrypt_cli_dm(self, cur_name, my_id, my_tok, msg.name, msg.text, dec_buf, sizeof(dec_buf));
+            if (!is_room) {
+                decrypt_cli_dm(self, cur_name, my_id, my_tok, my_gen, is_dbg,
+                               msg.name, msg.text, dec_buf, sizeof(dec_buf));
                 show_text = dec_buf;
+            }
+            if (!cli_session_valid(self, my_id, my_gen)) {
+                continue;
             }
             cli_update_tracked_msg_text(self, msg.name, is_room, msg.msg_id, show_text);
 
+            char safe_name[MAX_NAME];
+            char safe_sender[MAX_NAME];
             char body[MAX_TEXT + 64];
-            format_cli_body(self, !is_room ? msg.name : "", show_text, body, sizeof(body));
+            cli_safe_str(msg.name, safe_name, sizeof(safe_name));
+            cli_safe_str(msg.sender_name, safe_sender, sizeof(safe_sender));
+            format_cli_body(self, is_room, !is_room ? msg.name : "", show_text, body, sizeof(body));
             pthread_mutex_lock(&self->io_mtx);
             if (is_room) {
                 ds_printf("\r\033[K" CLR_DIM "[%s] " CLR_RESET CLR_YELLOW "[#%s] ✏ %s edited (#%ld): %s\n" CLR_RESET,
-                          ts, msg.name, msg.sender_name, msg.msg_id, body);
+                          ts, safe_name, safe_sender, msg.msg_id, body);
             } else {
                 ds_printf("\r\033[K" CLR_DIM "[%s] " CLR_RESET CLR_CYAN "✏ %s edited (#%ld): %s\n" CLR_RESET,
-                          ts, msg.sender_name, msg.msg_id, body);
+                          ts, safe_sender, msg.msg_id, body);
             }
             print_prompt_unlocked(cur_name);
             pthread_mutex_unlock(&self->io_mtx);
@@ -705,15 +819,22 @@ static void *recv_worker(void *arg) {
             msg.name[MAX_NAME - 1] = '\0';
             msg.sender_name[MAX_NAME - 1] = '\0';
             int is_room = (msg.target_id != 0);
+            if (!cli_session_valid(self, my_id, my_gen)) {
+                continue;
+            }
             cli_remove_tracked_msg(self, msg.name, is_room, msg.msg_id);
 
+            char safe_name[MAX_NAME];
+            char safe_sender[MAX_NAME];
+            cli_safe_str(msg.name, safe_name, sizeof(safe_name));
+            cli_safe_str(msg.sender_name, safe_sender, sizeof(safe_sender));
             pthread_mutex_lock(&self->io_mtx);
             if (is_room) {
                 ds_printf("\r\033[K" CLR_DIM "[%s] " CLR_RESET CLR_YELLOW "[#%s] 🗑 %s deleted (#%ld)\n" CLR_RESET,
-                          ts, msg.name, msg.sender_name, msg.msg_id);
+                          ts, safe_name, safe_sender, msg.msg_id);
             } else {
                 ds_printf("\r\033[K" CLR_DIM "[%s] " CLR_RESET CLR_YELLOW "🗑 %s deleted (#%ld)\n" CLR_RESET,
-                          ts, msg.sender_name, msg.msg_id);
+                          ts, safe_sender, msg.msg_id);
             }
             print_prompt_unlocked(cur_name);
             pthread_mutex_unlock(&self->io_mtx);
@@ -721,14 +842,21 @@ static void *recv_worker(void *arg) {
             msg.name[MAX_NAME - 1] = '\0';
             msg.sender_name[MAX_NAME - 1] = '\0';
             msg.text[MAX_TEXT - 1] = '\0';
+            if (!cli_session_valid(self, my_id, my_gen)) {
+                continue;
+            }
             if (cli_update_room_meta(self, msg.name, msg.sender_name, msg.msg_id, msg.text)) {
+                char safe_name[MAX_NAME];
+                char safe_text[MAX_TEXT];
+                cli_safe_str(msg.name, safe_name, sizeof(safe_name));
+                cli_safe_str(msg.text, safe_text, sizeof(safe_text));
                 pthread_mutex_lock(&self->io_mtx);
                 if (msg.msg_id == 0) {
                     ds_printf("\r\033[K" CLR_DIM "[%s] " CLR_RESET CLR_CYAN "[#%s] * Topic: %s\n" CLR_RESET,
-                              ts, msg.name, msg.text);
+                              ts, safe_name, safe_text);
                 } else if (msg.msg_id == 1) {
                     ds_printf("\r\033[K" CLR_DIM "[%s] " CLR_RESET CLR_YELLOW "[#%s] 📌 Pinned: %s\n" CLR_RESET,
-                              ts, msg.name, msg.text);
+                              ts, safe_name, safe_text);
                 }
                 print_prompt_unlocked(cur_name);
                 pthread_mutex_unlock(&self->io_mtx);
@@ -736,10 +864,17 @@ static void *recv_worker(void *arg) {
         } else if (msg.cmd == CMD_ROOM_KICK) {
             msg.name[MAX_NAME - 1] = '\0';
             msg.sender_name[MAX_NAME - 1] = '\0';
+            if (!cli_session_valid(self, my_id, my_gen)) {
+                continue;
+            }
             cli_remove_room_meta(self, msg.name);
+            char safe_name[MAX_NAME];
+            char safe_sender[MAX_NAME];
+            cli_safe_str(msg.name, safe_name, sizeof(safe_name));
+            cli_safe_str(msg.sender_name, safe_sender, sizeof(safe_sender));
             pthread_mutex_lock(&self->io_mtx);
             ds_printf("\r\033[K" CLR_DIM "[%s] " CLR_RESET CLR_RED "! You were kicked from #%s by %s\n" CLR_RESET,
-                      ts, msg.name, msg.sender_name);
+                      ts, safe_name, safe_sender);
             print_prompt_unlocked(cur_name);
             pthread_mutex_unlock(&self->io_mtx);
         }
@@ -793,6 +928,11 @@ static void send_logout(DsCliClient *self) {
     self->e2e_ready = 0;
     e2e_zero(self->my_pk, sizeof(self->my_pk));
     e2e_zero(self->my_sk, sizeof(self->my_sk));
+    if (self->msgs != NULL && self->msg_count > 0) {
+        for (int i = 0; i < self->msg_count; i++) {
+            e2e_zero(self->msgs[i].raw_text, sizeof(self->msgs[i].raw_text));
+        }
+    }
     self->file_count = 0;
     self->msg_count = 0;
     self->room_count = 0;
@@ -916,9 +1056,11 @@ static int cli_handle_who(DsCliClient *self) {
     }
     if (wrc == 0) {
         const char *list = ds_reply_text(&rep, payload);
+        char safe_list[MAX_TEXT];
+        cli_safe_str(list, safe_list, sizeof(safe_list));
         pthread_mutex_lock(&self->io_mtx);
         ds_printf(CLR_CYAN "* Online (%ld): %s\n" CLR_RESET,
-                  rep.target_id, list[0] != '\0' ? list : "none");
+                  rep.target_id, safe_list[0] != '\0' ? safe_list : "none");
         pthread_mutex_unlock(&self->io_mtx);
     }
     free(payload);
@@ -1673,10 +1815,12 @@ static int cli_handle_room_join_leave(DsCliClient *self, const char *args, int i
             cli_remove_room_meta(self, rname);
         }
         pthread_mutex_lock(&self->io_mtx);
+        char safe_rep[MAX_TEXT];
+        cli_safe_str(rep.text, safe_rep, sizeof(safe_rep));
         if (rep.target_id > 0) {
-            ds_printf(CLR_GREEN "* Room #%s: %s\n" CLR_RESET, rname, rep.text);
+            ds_printf(CLR_GREEN "* Room #%s: %s\n" CLR_RESET, rname, safe_rep);
         } else {
-            ds_printf(CLR_RED "! Room error: %s\n" CLR_RESET, rep.text);
+            ds_printf(CLR_RED "! Room error: %s\n" CLR_RESET, safe_rep);
         }
         pthread_mutex_unlock(&self->io_mtx);
     }
@@ -2608,7 +2752,9 @@ static int cli_read_line_poll(DsCliClient *self, char *inbuf, size_t inbuf_sz,
             size_t consume = linelen + 1;
             int was_oversized = skipping_long || (linelen >= out_sz);
             if (!was_oversized) {
-                memcpy(out, inbuf, linelen);
+                for (size_t k = 0; k < linelen; k++) {
+                    out[k] = (inbuf[k] == '\0') ? ' ' : inbuf[k];
+                }
                 out[linelen] = '\0';
             }
             size_t rem = *inlen - consume;
@@ -2637,7 +2783,9 @@ static int cli_read_line_poll(DsCliClient *self, char *inbuf, size_t inbuf_sz,
                 return 1;
             }
             if (*inlen > 0) {
-                memcpy(out, inbuf, *inlen);
+                for (size_t k = 0; k < *inlen; k++) {
+                    out[k] = (inbuf[k] == '\0') ? ' ' : inbuf[k];
+                }
                 out[*inlen] = '\0';
                 e2e_zero(inbuf, inbuf_sz);
                 *inlen = 0;
@@ -2775,9 +2923,7 @@ int ds_cli_client_run(DsCliClient *self) {
             long cur_id = self->my_id;
             pthread_mutex_unlock(&self->mtx);
             if (cur_id > 0) {
-                e2e_zero(line, sizeof(line));
-    e2e_zero(inbuf, sizeof(inbuf));
-    send_logout(self);
+                send_logout(self);
                 pthread_mutex_lock(&self->io_mtx);
                 ds_printf(CLR_YELLOW "* Logged out\n" CLR_RESET);
                 pthread_mutex_unlock(&self->io_mtx);
@@ -2801,8 +2947,10 @@ int ds_cli_client_run(DsCliClient *self) {
         }
 
         if (rc < 0) {
+            e2e_zero(line, sizeof(line));
             break;
         }
+        e2e_zero(line, sizeof(line));
         print_prompt(self);
     }
 
@@ -2823,6 +2971,11 @@ void ds_cli_client_destroy(DsCliClient *self) {
     }
     e2e_zero(self->my_pk, sizeof(self->my_pk));
     e2e_zero(self->my_sk, sizeof(self->my_sk));
+    if (self->msgs != NULL && self->msg_count > 0) {
+        for (int i = 0; i < self->msg_count; i++) {
+            e2e_zero(self->msgs[i].raw_text, sizeof(self->msgs[i].raw_text));
+        }
+    }
     free(self->files);
     free(self->msgs);
     free(self->rooms);

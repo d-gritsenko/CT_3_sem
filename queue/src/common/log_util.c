@@ -20,7 +20,9 @@ int ds_log_get_color(void) {
 
 static void print_colored_v(FILE *fp, const char *fmt, va_list ap) {
     if (atomic_load_explicit(&g_use_color, memory_order_relaxed)) {
+        flockfile(fp);
         vfprintf(fp, fmt, ap);
+        funlockfile(fp);
         return;
     }
     char stack_buf[MAX_TEXT + 512];
@@ -43,19 +45,40 @@ static void print_colored_v(FILE *fp, const char *fmt, va_list ap) {
     }
     va_end(ap_copy);
 
+    flockfile(fp);
     for (const char *p = src; *p != '\0'; ) {
-        if (*p == '\033' && p[1] == '[') {
+        unsigned char uc = (unsigned char)*p;
+        if (uc == 0x1B) {
+            if (p[1] == '[') {
+                p += 2;
+                while (*p != '\0' && !(*p >= '@' && *p <= '~')) {
+                    p++;
+                }
+                if (*p != '\0') p++;
+            } else if (p[1] == ']') {
+                p += 2;
+                while (*p != '\0' && *p != '\007') {
+                    if (*p == '\033' && p[1] == '\\') {
+                        p += 2;
+                        break;
+                    }
+                    p++;
+                }
+                if (*p == '\007') p++;
+            } else if (p[1] != '\0') {
+                p += 2;
+            } else {
+                p++;
+            }
+        } else if (uc == 0xC2 && (unsigned char)p[1] >= 0x80 && (unsigned char)p[1] <= 0x9F) {
             p += 2;
-            while (*p != '\0' && !(*p >= '@' && *p <= '~')) {
-                p++;
-            }
-            if (*p != '\0') {
-                p++;
-            }
+        } else if (uc == '\r' || uc == '\b') {
+            p++;
         } else {
             fputc(*p++, fp);
         }
     }
+    funlockfile(fp);
     free(heap_buf);
 }
 

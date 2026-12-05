@@ -8,6 +8,7 @@
 #include "common/wire.h"
 #include "server/db.h"
 
+#include <dirent.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -113,6 +114,17 @@ static void test_protocol_helpers(void) {
     ASSERT_STREQ(orig, "secret.png");
     ASSERT_EQ_INT(is_e2e_file, 1);
     ASSERT_EQ_INT(parse_file_marker("hello world", stored, sizeof(stored), &fsize, orig, sizeof(orig)), 0);
+    ASSERT_EQ_INT(parse_file_marker_ex("[[FILE:s3.bin|999999999999|bad\033/name.txt]]",
+                                       stored, sizeof(stored), &fsize, orig, sizeof(orig), &is_e2e_file), 1);
+    ASSERT_EQ_INT(fsize, 0);
+    ASSERT_TRUE(strchr(orig, '\033') == NULL && strchr(orig, '/') == NULL);
+
+    copy_utf8_safe(buf, sizeof(buf), "\xff\xfeHello");
+    ASSERT_STREQ(buf, "??Hello");
+
+    char esc_snip[64];
+    ds_format_reply_snippet("hi\033[31mred\r\n", esc_snip, sizeof(esc_snip));
+    ASSERT_TRUE(strchr(esc_snip, '\033') == NULL && strchr(esc_snip, '\r') == NULL);
 
     char rauthor[MAX_NAME];
     char rsnip[64];
@@ -746,6 +758,14 @@ static void *tofu_race_worker(void *arg) {
             a->failed = 1;
             return NULL;
         }
+        unsigned char shared_pk[E2E_PK_BYTES];
+        for (int b = 0; b < E2E_PK_BYTES; b++) {
+            shared_pk[b] = (unsigned char)(0x80 + (b ^ 0x5A));
+        }
+        if (e2e_tofu_verify_for("tofu-race.example:9444", "alice", "shared_peer", shared_pk) < 0) {
+            a->failed = 1;
+            return NULL;
+        }
     }
     return NULL;
 }
@@ -809,6 +829,12 @@ static void test_concurrent_tofu_and_keyfile_guard(void) {
         pthread_join(th[t], NULL);
         ASSERT_EQ_INT(args[t].failed, 0);
     }
+    /* Also race multiple threads on the same shared peer key record */
+    unsigned char shared_pk[E2E_PK_BYTES];
+    for (int b = 0; b < E2E_PK_BYTES; b++) {
+        shared_pk[b] = (unsigned char)(0x80 + (b ^ 0x5A));
+    }
+    e2e_tofu_trust_for("tofu-race.example:9444", "alice", "shared_peer", shared_pk);
     for (int t = 0; t < 4; t++) {
         for (int p = 0; p < 5; p++) {
             char peer[32];
@@ -817,15 +843,25 @@ static void test_concurrent_tofu_and_keyfile_guard(void) {
                           E2E_TOFU_MATCH);
         }
     }
+    ASSERT_EQ_INT(e2e_tofu_verify_for("tofu-race.example:9444", "alice", "shared_peer", shared_pk),
+                  E2E_TOFU_MATCH);
 
-    char tofu_file[320];
-    char lock_file[320];
-    snprintf(tofu_file, sizeof(tofu_file), "%s/tofu.db", ds_dir);
-    snprintf(lock_file, sizeof(lock_file), "%s/tofu.db.lock", ds_dir);
-    unlink(tofu_file);
-    unlink(lock_file);
-    rmdir(ds_dir);
-    rmdir(tmp_home);
+    DIR *dp = opendir(ds_dir);
+    ASSERT_TRUE(dp != NULL);
+    if (dp != NULL) {
+        struct dirent *de;
+        while ((de = readdir(dp)) != NULL) {
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
+                continue;
+            }
+            char fpath[512];
+            snprintf(fpath, sizeof(fpath), "%s/%s", ds_dir, de->d_name);
+            ASSERT_EQ_INT(unlink(fpath), 0);
+        }
+        closedir(dp);
+    }
+    ASSERT_EQ_INT(rmdir(ds_dir), 0);
+    ASSERT_EQ_INT(rmdir(tmp_home), 0);
 
     if (saved_home != NULL) {
         setenv("HOME", saved_home, 1);

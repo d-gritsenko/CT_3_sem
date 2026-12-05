@@ -32,6 +32,7 @@ enum ui_event_kind {
 struct ui_event {
     DsGuiApp *app;
     int kind;
+    int gen;
     int is_room;
     int is_outgoing;
     int is_unread;
@@ -280,12 +281,17 @@ static inline gint ds_run_modal_dialog(GtkWidget *dlg) {
         return GTK_RESPONSE_NONE;
     }
     g_object_ref(dlg);
-    gint resp = gtk_dialog_run(GTK_DIALOG(dlg));
+    return gtk_dialog_run(GTK_DIALOG(dlg));
+}
+
+static inline void ds_finish_modal_dialog(GtkWidget *dlg) {
+    if (dlg == NULL) {
+        return;
+    }
     if (GTK_IS_WIDGET(dlg) && !gtk_widget_in_destruction(dlg)) {
         gtk_widget_destroy(dlg);
     }
     g_object_unref(dlg);
-    return resp;
 }
 
 /* gui_theme.c */

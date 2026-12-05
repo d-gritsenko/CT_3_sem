@@ -91,6 +91,14 @@ struct img_fetch_task {
     struct img_fetch_task *next;
 };
 
+static gboolean ui_unref_anchor_idle(gpointer data) {
+    GtkTextChildAnchor *anchor = (GtkTextChildAnchor *)data;
+    if (anchor != NULL) {
+        g_object_unref(anchor);
+    }
+    return G_SOURCE_REMOVE;
+}
+
 static void pixbuf_task_free(gpointer data) {
     struct img_fetch_task *t = (struct img_fetch_task *)data;
     if (t == NULL) {
@@ -106,7 +114,8 @@ static void pixbuf_task_free(gpointer data) {
     free(t);
 }
 
-static int fetch_and_decrypt_attachment(DsGuiApp *app, const char *stored, int is_e2e,
+static int fetch_and_decrypt_attachment(DsGuiApp *app, int expected_gen,
+                                        const char *stored, int is_e2e,
                                         const char *peer, const unsigned char *known_peer_pk,
                                         int allow_dialog_lookup,
                                         uint8_t **out_data, size_t *out_len,
@@ -123,16 +132,18 @@ static int fetch_and_decrypt_attachment(DsGuiApp *app, const char *stored, int i
     unsigned char my_sk[E2E_SK_BYTES];
     char cur_name[MAX_NAME];
     pthread_mutex_lock(&app->mtx);
+    int gen_mismatch = (expected_gen >= 0 &&
+                        __atomic_load_n(&app->auth_gen, __ATOMIC_SEQ_CST) != expected_gen);
     long cur_id = app->my_id;
     uint64_t cur_tok = app->session_token;
     e2e_ok = app->e2e_ready;
-    if (e2e_ok) {
+    if (e2e_ok && !gen_mismatch) {
         memcpy(my_sk, app->my_sk, E2E_SK_BYTES);
     }
     snprintf(cur_name, sizeof(cur_name), "%.*s", MAX_NAME - 1, app->my_name);
     pthread_mutex_unlock(&app->mtx);
 
-    if (cur_id <= 0) {
+    if (gen_mismatch || cur_id <= 0) {
         e2e_zero(my_sk, sizeof(my_sk));
         if (err_buf != NULL && err_size > 0) snprintf(err_buf, err_size, "login first");
         return -1;
@@ -266,12 +277,17 @@ static void on_file_download_clicked(GtkWidget *btn, gpointer data) {
     gtk_file_chooser_set_do_overwrite_confirmation(GTK_FILE_CHOOSER(dlg), TRUE);
     gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(dlg), (orig[0] != '\0') ? orig : stored);
 
+    int expected_gen = __atomic_load_n(&app->auth_gen, __ATOMIC_SEQ_CST);
     char *save_path = NULL;
-    if (ds_run_modal_dialog(dlg) == GTK_RESPONSE_ACCEPT) {
+    gint resp = ds_run_modal_dialog(dlg);
+    if (resp == GTK_RESPONSE_ACCEPT && app->running &&
+        GTK_IS_WIDGET(dlg) && !gtk_widget_in_destruction(dlg)) {
         save_path = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dlg));
     }
+    ds_finish_modal_dialog(dlg);
 
-    if (save_path == NULL || !app->running) {
+    if (save_path == NULL || !app->running ||
+        __atomic_load_n(&app->auth_gen, __ATOMIC_SEQ_CST) != expected_gen) {
         g_free(save_path);
         return;
     }
@@ -279,7 +295,7 @@ static void on_file_download_clicked(GtkWidget *btn, gpointer data) {
     uint8_t *plain_buf = NULL;
     size_t plain_len = 0;
     char err[MAX_TEXT + 64] = "";
-    if (fetch_and_decrypt_attachment(app, stored, is_e2e, peer, NULL, 1,
+    if (fetch_and_decrypt_attachment(app, expected_gen, stored, is_e2e, peer, NULL, 1,
                                      &plain_buf, &plain_len, err, sizeof(err)) != 0) {
         ui_append_error(app, err[0] != '\0' ? err : "Download failed.");
     } else if (ds_write_file_bytes(save_path, plain_buf, (long)plain_len, 0600) == 0) {
@@ -338,20 +354,60 @@ static void on_pixbuf_size_prepared(GdkPixbufLoader *loader, gint width, gint he
     }
 }
 
-static GdkPixbuf *conn_fetch_pixbuf(DsGuiApp *app, const char *stored, int is_e2e,
+static const char *pixbuf_type_for_filename(const char *name) {
+    if (name == NULL) {
+        return NULL;
+    }
+    const char *dot = strrchr(name, '.');
+    if (dot == NULL) {
+        return NULL;
+    }
+    if (strcasecmp(dot, ".png") == 0) return "png";
+    if (strcasecmp(dot, ".jpg") == 0 || strcasecmp(dot, ".jpeg") == 0) return "jpeg";
+    if (strcasecmp(dot, ".gif") == 0) return "gif";
+    if (strcasecmp(dot, ".webp") == 0) return "webp";
+    if (strcasecmp(dot, ".bmp") == 0) return "bmp";
+    return NULL;
+}
+
+static GdkPixbuf *conn_fetch_pixbuf(DsGuiApp *app, int expected_gen,
+                                    const char *stored, const char *orig, int is_e2e,
                                     const char *peer, const unsigned char *known_peer_pk) {
+    const char *img_type = pixbuf_type_for_filename(orig);
+    if (img_type == NULL) {
+        return NULL;
+    }
     uint8_t *file_buf = NULL;
     size_t fsize = 0;
-    if (fetch_and_decrypt_attachment(app, stored, is_e2e, peer, known_peer_pk, 0,
+    if (fetch_and_decrypt_attachment(app, expected_gen, stored, is_e2e, peer, known_peer_pk, 0,
                                      &file_buf, &fsize, NULL, 0) != 0) {
         return NULL;
     }
 
     struct pixbuf_load_ctx ctx = { 260, 220, 0 };
-    GdkPixbufLoader *loader = gdk_pixbuf_loader_new();
+    GdkPixbufLoader *loader = gdk_pixbuf_loader_new_with_type(img_type, NULL);
+    if (loader == NULL) {
+        e2e_zero(file_buf, fsize);
+        free(file_buf);
+        return NULL;
+    }
     g_signal_connect(loader, "size-prepared", G_CALLBACK(on_pixbuf_size_prepared), &ctx);
-    gboolean ok = gdk_pixbuf_loader_write(loader, (const guchar *)file_buf, (gsize)fsize, NULL);
-    if (!gdk_pixbuf_loader_close(loader, NULL)) {
+    gboolean ok = TRUE;
+    size_t off = 0;
+    while (off < fsize && ok && !ctx.rejected) {
+        size_t chunk = fsize - off;
+        if (chunk > 16384) {
+            chunk = 16384;
+        }
+        ok = gdk_pixbuf_loader_write(loader, (const guchar *)(file_buf + off), (gsize)chunk, NULL);
+        off += chunk;
+    }
+    if (ok && !ctx.rejected) {
+        if (!gdk_pixbuf_loader_close(loader, NULL)) {
+            ok = FALSE;
+        }
+    } else {
+        gdk_pixbuf_loader_close(loader, NULL);
         ok = FALSE;
     }
     e2e_zero(file_buf, fsize);
@@ -447,13 +503,17 @@ void *ds_gui_img_worker(void *arg) {
 
         if (app->running &&
             t->gen == __atomic_load_n(&app->auth_gen, __ATOMIC_SEQ_CST)) {
-            t->pixbuf = conn_fetch_pixbuf(app, t->stored, t->is_e2e, t->peer,
+            t->pixbuf = conn_fetch_pixbuf(app, t->gen, t->stored, t->orig, t->is_e2e, t->peer,
                                           t->has_peer_pk ? t->peer_pk : NULL);
         }
         if (app->running &&
             t->gen == __atomic_load_n(&app->auth_gen, __ATOMIC_SEQ_CST)) {
             g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, ui_on_pixbuf_ready, t, pixbuf_task_free);
         } else {
+            if (app->running && t->anchor != NULL) {
+                g_idle_add(ui_unref_anchor_idle, t->anchor);
+                t->anchor = NULL;
+            }
             pixbuf_task_free(t);
         }
     }
@@ -599,6 +659,13 @@ static GtkTextChildAnchor *ui_insert_file_or_text(DsGuiApp *app, struct dialog_e
     long fsize = 0;
     int is_e2e = 0;
     if (d != NULL && parse_file_marker_ex(body, stored, sizeof(stored), &fsize, orig, sizeof(orig), &is_e2e)) {
+        int is_dbg = 0;
+        pthread_mutex_lock(&app->mtx);
+        is_dbg = app->is_debug;
+        pthread_mutex_unlock(&app->mtx);
+        if (d->is_room || is_dbg || is_debug_username(d->peer)) {
+            is_e2e = 0;
+        }
         GtkTextChildAnchor *anchor = gtk_text_buffer_create_child_anchor(buf, end);
         g_object_set_data_full(G_OBJECT(anchor), "stored", g_strdup(stored), g_free);
         g_object_set_data_full(G_OBJECT(anchor), "orig", g_strdup(orig), g_free);
@@ -925,11 +992,11 @@ void ui_update_chat_header(DsGuiApp *app) {
         int online = is_user_online(app, app->active_peer);
 
         pthread_mutex_lock(&app->mtx);
-        int e2e_on = app->e2e_ready;
+        int e2e_on = app->e2e_ready && !app->is_debug;
         pthread_mutex_unlock(&app->mtx);
 
         const char *lock = "";
-        if (e2e_on && d != NULL && d->has_peer_pk) {
+        if (e2e_on && !is_debug_username(app->active_peer) && d != NULL && d->has_peer_pk) {
             lock = d->pk_mismatch ? "⚠ " : "🔒 ";
         }
         if (d != NULL && d->pk_mismatch) {
@@ -1528,7 +1595,8 @@ void on_chat_menu_clicked(GtkWidget *widget, gpointer data) {
 void on_enc_info_activate(GtkMenuItem *item, gpointer data) {
     (void)item;
     DsGuiApp *app = (DsGuiApp *)data;
-    if (app->active_is_room || app->active_peer[0] == '\0') {
+    if (app->active_is_room || app->active_peer[0] == '\0' ||
+        is_debug_username(app->active_peer)) {
         return;
     }
     struct dialog_entry *d = find_dialog(app, app->active_peer, 0);
@@ -1537,8 +1605,15 @@ void on_enc_info_activate(GtkMenuItem *item, gpointer data) {
     }
 
     unsigned char my_pk[E2E_PK_BYTES];
+    unsigned char peer_pk_copy[E2E_PK_BYTES];
     char cur_name[MAX_NAME];
+    char peer_copy[MAX_NAME];
     int ready = 0;
+    int mismatch_copy = d->pk_mismatch;
+    int expected_gen = __atomic_load_n(&app->auth_gen, __ATOMIC_SEQ_CST);
+    snprintf(peer_copy, sizeof(peer_copy), "%.*s", MAX_NAME - 1, d->peer);
+    memcpy(peer_pk_copy, d->peer_pk, E2E_PK_BYTES);
+
     pthread_mutex_lock(&app->mtx);
     ready = app->e2e_ready;
     snprintf(cur_name, sizeof(cur_name), "%.*s", MAX_NAME - 1, app->my_name);
@@ -1551,16 +1626,16 @@ void on_enc_info_activate(GtkMenuItem *item, gpointer data) {
     }
 
     char fp[32];
-    e2e_fingerprint(my_pk, d->peer_pk, fp, sizeof(fp));
+    e2e_fingerprint(my_pk, peer_pk_copy, fp, sizeof(fp));
 
-    if (d->pk_mismatch) {
+    if (mismatch_copy) {
         GtkWidget *dlg = gtk_message_dialog_new(
             GTK_WINDOW(app->w.window),
             GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
             GTK_MESSAGE_WARNING,
             GTK_BUTTONS_NONE,
             "Public key for %s has changed!",
-            d->peer
+            peer_copy
         );
         gtk_message_dialog_format_secondary_text(
             GTK_MESSAGE_DIALOG(dlg),
@@ -1573,18 +1648,29 @@ void on_enc_info_activate(GtkMenuItem *item, gpointer data) {
                                "_Trust New Key", GTK_RESPONSE_ACCEPT,
                                NULL);
         gint resp = ds_run_modal_dialog(dlg);
-        if (!app->running) {
+        ds_finish_modal_dialog(dlg);
+        if (!app->running || resp != GTK_RESPONSE_ACCEPT ||
+            __atomic_load_n(&app->auth_gen, __ATOMIC_SEQ_CST) != expected_gen) {
             return;
         }
-        if (resp == GTK_RESPONSE_ACCEPT) {
-            if (e2e_tofu_trust_for(ds_conn_tofu_server_id(app->conn),
-                                   cur_name, d->peer, d->peer_pk) == 0) {
-                d->pk_mismatch = 0;
+        pthread_mutex_lock(&app->mtx);
+        long now_id = app->my_id;
+        pthread_mutex_unlock(&app->mtx);
+        if (now_id <= 0) {
+            return;
+        }
+        if (e2e_tofu_trust_for(ds_conn_tofu_server_id(app->conn),
+                               cur_name, peer_copy, peer_pk_copy) == 0) {
+            struct dialog_entry *cur_d = find_dialog(app, peer_copy, 0);
+            if (cur_d != NULL) {
+                memcpy(cur_d->peer_pk, peer_pk_copy, E2E_PK_BYTES);
+                cur_d->has_peer_pk = 1;
+                cur_d->pk_mismatch = 0;
                 ui_update_chat_header(app);
-                char note[MAX_NAME + 48];
-                snprintf(note, sizeof(note), "Trusted new public key for %s.", d->peer);
-                ui_append_sys(app, "sys", note);
             }
+            char note[MAX_NAME + 48];
+            snprintf(note, sizeof(note), "Trusted new public key for %s.", peer_copy);
+            ui_append_sys(app, "sys", note);
         }
         return;
     }
@@ -1595,7 +1681,7 @@ void on_enc_info_activate(GtkMenuItem *item, gpointer data) {
         GTK_MESSAGE_INFO,
         GTK_BUTTONS_OK,
         "End-to-End Encryption with %s",
-        d->peer
+        peer_copy
     );
     gtk_message_dialog_format_secondary_text(
         GTK_MESSAGE_DIALOG(dlg),
@@ -1603,6 +1689,7 @@ void on_enc_info_activate(GtkMenuItem *item, gpointer data) {
         fp
     );
     ds_run_modal_dialog(dlg);
+    ds_finish_modal_dialog(dlg);
 }
 
 static int prepare_dm_wire_text(DsGuiApp *app, struct dialog_entry *d, const char *target,
@@ -1885,12 +1972,26 @@ static void do_send_attachment(DsGuiApp *app, int images_only) {
         gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dlg), all_filter);
     }
 
+    int expected_gen = __atomic_load_n(&app->auth_gen, __ATOMIC_SEQ_CST);
     char *fpath = NULL;
-    if (ds_run_modal_dialog(dlg) == GTK_RESPONSE_ACCEPT) {
+    gint resp = ds_run_modal_dialog(dlg);
+    if (resp == GTK_RESPONSE_ACCEPT && app->running &&
+        GTK_IS_WIDGET(dlg) && !gtk_widget_in_destruction(dlg)) {
         fpath = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dlg));
     }
+    ds_finish_modal_dialog(dlg);
 
-    if (fpath == NULL || !app->running) {
+    if (fpath == NULL || !app->running ||
+        __atomic_load_n(&app->auth_gen, __ATOMIC_SEQ_CST) != expected_gen) {
+        g_free(fpath);
+        return;
+    }
+
+    pthread_mutex_lock(&app->mtx);
+    long now_id = app->my_id;
+    uint64_t now_tok = app->session_token;
+    pthread_mutex_unlock(&app->mtx);
+    if (now_id <= 0 || now_id != cur_id || now_tok != cur_tok) {
         g_free(fpath);
         return;
     }

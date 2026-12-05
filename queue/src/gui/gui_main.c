@@ -45,6 +45,13 @@ void ui_set_connected_state(DsGuiApp *app, int connected, const char *name, long
     } else {
         __atomic_fetch_add(&app->auth_gen, 1, __ATOMIC_SEQ_CST);
         ds_gui_img_queue_clear(app);
+        app->edit_msg_id = 0;
+        app->edit_reply_prefix[0] = '\0';
+        app->reply_author[0] = '\0';
+        app->reply_snippet[0] = '\0';
+        app->ctx_msg_id = 0;
+        app->ctx_msg_sender[0] = '\0';
+        e2e_zero(app->ctx_msg_raw, sizeof(app->ctx_msg_raw));
         if (app->w.menu_popover != NULL) {
             gtk_popover_popdown(GTK_POPOVER(app->w.menu_popover));
         }
@@ -144,13 +151,33 @@ static void do_auth(DsGuiApp *app, int is_login) {
             saved_theme = 0;
         }
 
-        __atomic_fetch_add(&app->auth_gen, 1, __ATOMIC_SEQ_CST);
+        unsigned char pk[E2E_PK_BYTES];
+        unsigned char sk[E2E_SK_BYTES];
+        int e2e_ok = 0;
+        int e2e_failed = 0;
+        if (!is_dbg) {
+            if (e2e_load_or_create_keypair(name, pk, sk, NULL) == 0) {
+                e2e_ok = 1;
+            } else {
+                e2e_failed = 1;
+            }
+        }
+
         pthread_mutex_lock(&app->mtx);
+        __atomic_fetch_add(&app->auth_gen, 1, __ATOMIC_SEQ_CST);
         app->my_id = rep.target_id;
         app->is_debug = is_dbg;
         app->next_msg_id = 1;
         snprintf(app->my_name, sizeof(app->my_name), "%.*s", MAX_NAME - 1, name);
         app->session_token = rep.session_token;
+        app->e2e_ready = e2e_ok;
+        if (e2e_ok) {
+            memcpy(app->my_pk, pk, E2E_PK_BYTES);
+            memcpy(app->my_sk, sk, E2E_SK_BYTES);
+        } else {
+            e2e_zero(app->my_pk, sizeof(app->my_pk));
+            e2e_zero(app->my_sk, sizeof(app->my_sk));
+        }
         pthread_mutex_unlock(&app->mtx);
 
         app->suppress_theme_save = 1;
@@ -168,17 +195,9 @@ static void do_auth(DsGuiApp *app, int is_login) {
         ui_append_sys(app, "sys", info);
 
         if (!is_dbg) {
-            unsigned char pk[E2E_PK_BYTES];
-            unsigned char sk[E2E_SK_BYTES];
-            if (e2e_load_or_create_keypair(name, pk, sk, NULL) == 0) {
-                pthread_mutex_lock(&app->mtx);
-                memcpy(app->my_pk, pk, E2E_PK_BYTES);
-                memcpy(app->my_sk, sk, E2E_SK_BYTES);
-                app->e2e_ready = 1;
-                pthread_mutex_unlock(&app->mtx);
-
+            if (e2e_ok) {
                 client_ipc_send_pubkey_set(app->conn, rep.target_id, rep.session_token, pk);
-            } else {
+            } else if (e2e_failed) {
                 ui_append_error(app, "Failed to load/create E2EE keypair; encrypted messages cannot be decrypted.");
             }
             e2e_zero(pk, sizeof(pk));
@@ -190,6 +209,9 @@ static void do_auth(DsGuiApp *app, int is_login) {
             hreq.session_token = rep.session_token;
             hreq.sender_id = rep.target_id;
             ds_conn_send(app->conn, &hreq, NULL);
+        } else {
+            e2e_zero(pk, sizeof(pk));
+            e2e_zero(sk, sizeof(sk));
         }
     } else {
         ui_stop_auth_lock_timer(app);
@@ -887,6 +909,10 @@ int ds_gui_app_run(DsGuiApp *app, int argc, char *argv[]) {
     pthread_t t_hb;
     pthread_t t_img;
     if (pthread_create(&t_recv, NULL, recv_worker, app) != 0) {
+        app->running = 0;
+        if (app->w.window != NULL && !gtk_widget_in_destruction(app->w.window)) {
+            gtk_widget_destroy(app->w.window);
+        }
         perror("pthread_create");
         return 1;
     }
@@ -894,6 +920,9 @@ int ds_gui_app_run(DsGuiApp *app, int argc, char *argv[]) {
         app->running = 0;
         ds_conn_close(app->conn);
         pthread_join(t_recv, NULL);
+        if (app->w.window != NULL && !gtk_widget_in_destruction(app->w.window)) {
+            gtk_widget_destroy(app->w.window);
+        }
         perror("pthread_create");
         return 1;
     }
@@ -902,6 +931,9 @@ int ds_gui_app_run(DsGuiApp *app, int argc, char *argv[]) {
         ds_conn_close(app->conn);
         pthread_join(t_hb, NULL);
         pthread_join(t_recv, NULL);
+        if (app->w.window != NULL && !gtk_widget_in_destruction(app->w.window)) {
+            gtk_widget_destroy(app->w.window);
+        }
         perror("pthread_create");
         return 1;
     }
