@@ -198,7 +198,8 @@ static inline int is_valid_ident(const char *s, size_t max_len) {
     }
     for (size_t i = 0; s[i] != '\0'; i++) {
         unsigned char c = (unsigned char)s[i];
-        if (c <= 32 || c == 127 || c == '#' || c == ',' || c == '/' || c == '\\') {
+        if (c <= 32 || c == 127 || c == '#' || c == ',' || c == '/' || c == '\\' ||
+            c == '.' || c == '=') {
             return 0;
         }
     }
@@ -251,13 +252,17 @@ static inline void make_safe_storage_suffix(const char *orig, char *out, size_t 
     for (size_t i = 0; orig != NULL && orig[i] != '\0' && pos + 1 < out_size; i++) {
         unsigned char c = (unsigned char)orig[i];
         if (isalnum(c) || c == '.' || c == '-' || c == '_') {
-            out[pos++] = (char)c;
+            if (c == '.' && pos > 0 && out[pos - 1] == '.') {
+                out[pos++] = '_';
+            } else {
+                out[pos++] = (char)c;
+            }
         } else {
             out[pos++] = '_';
         }
     }
     out[pos] = '\0';
-    if (out[0] == '\0' || out[0] == '.') {
+    if (out[0] == '\0' || out[0] == '.' || strstr(out, "..") != NULL) {
         snprintf(out, out_size, "file.bin");
     }
 }

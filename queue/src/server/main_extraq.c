@@ -64,6 +64,40 @@ static long read_pid_from_lock(int fd) {
     return (pid > 1 && pid <= (long)INT_MAX) ? pid : -1;
 }
 
+static int acquire_arbiter_lock(int *out_fd, int *out_busy) {
+    if (out_busy != NULL) {
+        *out_busy = 0;
+    }
+    if (ds_ensure_parent_dir(g_cfg.lock_path, 0750) < 0) {
+        return -1;
+    }
+    int fd = open(g_cfg.lock_path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0640);
+    if (fd < 0) {
+        return -1;
+    }
+    fchmod(fd, 0640);
+    if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+        if (out_busy != NULL && errno == EWOULDBLOCK) {
+            *out_busy = 1;
+        }
+        close(fd);
+        return -1;
+    }
+    write_pid_to_lock(fd);
+    *out_fd = fd;
+    return 0;
+}
+
+static void release_arbiter_lock(int lock_fd) {
+    if (lock_fd >= 0) {
+        if (ftruncate(lock_fd, 0) != 0) {
+            /* ignore */
+        }
+        flock(lock_fd, LOCK_UN);
+        close(lock_fd);
+    }
+}
+
 static int bind_unix_socket(void) {
     if (g_cfg.socket_path[0] == '\0') {
         return -1;
@@ -339,31 +373,19 @@ static int daemonize_and_run(void) {
 
     umask(0077);
 
-    if (ds_ensure_parent_dir(g_cfg.lock_path, 0700) < 0) {
+    int lock_fd = -1;
+    if (acquire_arbiter_lock(&lock_fd, NULL) < 0) {
         long fail = -1;
         ssize_t w = write(pfd[1], &fail, sizeof(fail));
         (void)w;
         close(pfd[1]);
         _exit(1);
     }
-    int lock_fd = open(g_cfg.lock_path, O_CREAT | O_RDWR, 0600);
-    if (lock_fd < 0 || flock(lock_fd, LOCK_EX | LOCK_NB) < 0) {
-        if (lock_fd >= 0) {
-            close(lock_fd);
-        }
-        long fail = -1;
-        ssize_t w = write(pfd[1], &fail, sizeof(fail));
-        (void)w;
-        close(pfd[1]);
-        _exit(1);
-    }
-    write_pid_to_lock(lock_fd);
 
     int unix_listen_fd = -1;
     int tcp_listen_fd = -1;
     if (bind_server_listeners(&unix_listen_fd, &tcp_listen_fd) < 0) {
-        flock(lock_fd, LOCK_UN);
-        close(lock_fd);
+        release_arbiter_lock(lock_fd);
         long fail = -1;
         ssize_t w = write(pfd[1], &fail, sizeof(fail));
         (void)w;
@@ -408,9 +430,7 @@ static int daemonize_and_run(void) {
 
     int rc = run_arbiter_lifecycle(unix_listen_fd, tcp_listen_fd, pfd[1]);
 
-    flock(lock_fd, LOCK_UN);
-    close(lock_fd);
-    unlink(g_cfg.lock_path);
+    release_arbiter_lock(lock_fd);
     _exit(rc);
 }
 
@@ -520,41 +540,29 @@ int main(int argc, char *argv[]) {
 
     if (is_arbiter) {
         umask(0077);
-        if (ds_ensure_parent_dir(g_cfg.lock_path, 0700) < 0) {
-            fprintf(stderr, "prepare lock dir (%s): %s\n", g_cfg.lock_path, strerror(errno));
-            return 1;
-        }
-        int lock_fd = open(g_cfg.lock_path, O_CREAT | O_RDWR, 0600);
-        if (lock_fd < 0) {
-            fprintf(stderr, "open lock file (%s): %s\n", g_cfg.lock_path, strerror(errno));
-            return 1;
-        }
-        if (flock(lock_fd, LOCK_EX | LOCK_NB) < 0) {
-            if (errno == EWOULDBLOCK) {
+        int lock_fd = -1;
+        int lock_busy = 0;
+        if (acquire_arbiter_lock(&lock_fd, &lock_busy) < 0) {
+            if (lock_busy) {
                 fprintf(stderr, CLR_RED "! Arbiter is already running.\n" CLR_RESET);
             } else {
-                perror("flock");
+                fprintf(stderr, "lock file (%s): %s\n", g_cfg.lock_path, strerror(errno));
             }
-            close(lock_fd);
             return 1;
         }
-        write_pid_to_lock(lock_fd);
 
         int unix_listen_fd = -1;
         int tcp_listen_fd = -1;
         if (bind_server_listeners(&unix_listen_fd, &tcp_listen_fd) < 0) {
             fprintf(stderr, "bind arbiter listeners failed (sock='%s', tcp='%s:%d'): %s\n",
                     g_cfg.socket_path, g_cfg.tcp_bind, g_cfg.tcp_port, strerror(errno));
-            flock(lock_fd, LOCK_UN);
-            close(lock_fd);
+            release_arbiter_lock(lock_fd);
             return 1;
         }
 
         int rc = run_arbiter_lifecycle(unix_listen_fd, tcp_listen_fd, -1);
 
-        flock(lock_fd, LOCK_UN);
-        close(lock_fd);
-        unlink(g_cfg.lock_path);
+        release_arbiter_lock(lock_fd);
         return rc;
     }
 

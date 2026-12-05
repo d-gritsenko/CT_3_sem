@@ -281,6 +281,12 @@ int server_config_load(const char *path, struct server_config *cfg) {
 
     char line[512];
     while (fgets(line, sizeof(line), fp) != NULL) {
+        size_t llen = strlen(line);
+        if (llen > 0 && line[llen - 1] != '\n' && !feof(fp)) {
+            int ch;
+            while ((ch = fgetc(fp)) != EOF && ch != '\n') {
+            }
+        }
         char *p = trim_ws(line);
         if (p[0] == '\0' || p[0] == '#' || p[0] == ';') {
             continue;

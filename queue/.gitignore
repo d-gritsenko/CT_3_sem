@@ -20,6 +20,7 @@ users.db-shm
 uploads/
 downloads/
 arbiter.log
+arbiter.log.1
 deepspeak.conf
 server.crt
 server.key

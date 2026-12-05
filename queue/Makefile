@@ -89,6 +89,7 @@ test-e2e: $(EXTRAQ_BIN) $(TEST_E2E_BIN)
 
 sanitize:
 	$(CC) -O1 -g -Wall -Wextra -std=c11 -pthread -Iinclude -fsanitize=address,undefined $(TEST_SRCS) -o $(BUILD_DIR)/test_asan -lsqlite3 -lsodium -lssl -lcrypto
+	$(CC) -O1 -g -Wall -Wextra -std=c11 -pthread -Iinclude -fsanitize=address,undefined $(EXTRAQ_SRCS) -o $(BUILD_DIR)/extraq_asan -lsqlite3 -lsodium -lssl -lcrypto
 	./$(BUILD_DIR)/test_asan
 
 $(EXTRAQ_BIN): $(EXTRAQ_OBJS)
@@ -146,7 +147,8 @@ install: all
 	if [ ! -f $(SYSCONFDIR)/deepspeak.conf ]; then \
 		install -m 0640 -o root -g deepspeak deploy/deepspeak.conf.example $(SYSCONFDIR)/deepspeak.conf; \
 	fi
-	install -Dm644 deploy/deepspeak.service $(UNITDIR)/deepspeak.service
+	sed "s|/usr/local/bin/extraq|$(BINDIR)/extraq|g" deploy/deepspeak.service > $(BUILD_DIR)/deepspeak.service
+	install -Dm644 $(BUILD_DIR)/deepspeak.service $(UNITDIR)/deepspeak.service
 	-systemctl daemon-reload
 	@echo "Installed DeepSpeak. Next steps:"
 	@echo "  sudo usermod -aG deepspeak <your_user>"

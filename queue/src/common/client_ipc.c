@@ -485,8 +485,12 @@ static void *conn_reader_thread(void *arg) {
 }
 
 static int connect_unix_endpoint(const char *sock_path) {
-    if (sock_path == NULL || sock_path[0] == '\0' ||
-        strlen(sock_path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) {
+    if (sock_path == NULL || sock_path[0] == '\0') {
+        errno = EINVAL;
+        return -1;
+    }
+    size_t slen = strlen(sock_path);
+    if (slen >= sizeof(((struct sockaddr_un *)0)->sun_path)) {
         errno = EINVAL;
         return -1;
     }
@@ -497,7 +501,7 @@ static int connect_unix_endpoint(const char *sock_path) {
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
+    memcpy(addr.sun_path, sock_path, slen + 1);
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         int saved = errno;
         close(fd);

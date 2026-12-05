@@ -111,9 +111,9 @@ static void do_auth(DsGuiApp *app, int is_login) {
     const char *name = gtk_entry_get_text(GTK_ENTRY(app->w.auth_user));
     const char *pass = gtk_entry_get_text(GTK_ENTRY(app->w.auth_pass));
 
-    if (name == NULL || name[0] == '\0' || strchr(name, '#') != NULL ||
-        strchr(name, ',') != NULL || strchr(name, ' ') != NULL || strlen(name) >= MAX_NAME) {
-        gtk_label_set_text(GTK_LABEL(app->w.auth_err), "Invalid username (1..31 chars, no spaces, '#' or ',').");
+    if (!is_valid_ident(name, MAX_NAME)) {
+        gtk_label_set_text(GTK_LABEL(app->w.auth_err),
+                           "Invalid username (1..31 chars, no spaces or # , / \\ . =).");
         gtk_widget_grab_focus(app->w.auth_user);
         return;
     }

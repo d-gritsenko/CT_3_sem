@@ -79,6 +79,8 @@ static void test_protocol_helpers(void) {
     ASSERT_EQ_INT(is_valid_ident("bad/user", MAX_NAME), 0);
     ASSERT_EQ_INT(is_valid_ident("bad\\user", MAX_NAME), 0);
     ASSERT_EQ_INT(is_valid_ident("evil\033room", MAX_NAME), 0);
+    ASSERT_EQ_INT(is_valid_ident("bad.user", MAX_NAME), 0);
+    ASSERT_EQ_INT(is_valid_ident("bad=user", MAX_NAME), 0);
 
     ASSERT_EQ_INT(is_debug_username("user1"), 1);
     ASSERT_EQ_INT(is_debug_username("User42"), 1);
@@ -97,6 +99,11 @@ static void test_protocol_helpers(void) {
     char sfx[64];
     make_safe_storage_suffix("my report (1).pdf", sfx, sizeof(sfx));
     ASSERT_STREQ(sfx, "my_report__1_.pdf");
+    make_safe_storage_suffix("foo..bar.txt", sfx, sizeof(sfx));
+    ASSERT_TRUE(strstr(sfx, "..") == NULL);
+    ASSERT_EQ_INT(is_safe_stored_name(sfx), 1);
+    make_safe_storage_suffix("..", sfx, sizeof(sfx));
+    ASSERT_STREQ(sfx, "file.bin");
 
     char stored[64];
     char orig[64];
@@ -425,14 +432,16 @@ static void test_database_oop(void) {
     ASSERT_EQ_INT(n, 1);
     ASSERT_EQ_INT(recs[0].is_unread, 0);
 
-    ASSERT_EQ_INT(ds_db_edit_message(db, 0, dm_id, "bob", "hijack"), 0);
-    ASSERT_EQ_INT(ds_db_edit_message(db, 0, dm_id, "alice", "edited bob"), 1);
+    ASSERT_EQ_INT(ds_db_edit_message(db, 0, dm_id, "bob", "bob", "hijack"), 0);
+    ASSERT_EQ_INT(ds_db_edit_message(db, 0, dm_id, "alice", "charlie", "wrongtarget"), 0);
+    ASSERT_EQ_INT(ds_db_edit_message(db, 0, dm_id, "alice", "bob", "edited bob"), 1);
     n = ds_db_load_dm_history(db, "alice", "bob", recs, 8);
     ASSERT_EQ_INT(n, 1);
     ASSERT_EQ_INT(recs[0].is_edited, 1);
     ASSERT_STREQ(recs[0].text, "edited bob");
 
-    ASSERT_EQ_INT(ds_db_delete_message(db, 0, dm_id, "alice"), 1);
+    ASSERT_EQ_INT(ds_db_delete_message(db, 0, dm_id, "alice", "charlie"), 0);
+    ASSERT_EQ_INT(ds_db_delete_message(db, 0, dm_id, "alice", "bob"), 1);
     ASSERT_EQ_INT(ds_db_load_dm_history(db, "alice", "bob", recs, 8), 0);
 
     /* Rooms & ACL */
@@ -447,7 +456,11 @@ static void test_database_oop(void) {
     ASSERT_STREQ(meta.topic, "Welcome!");
     ASSERT_STREQ(meta.pinned_text, "Pinned msg");
 
-    ASSERT_EQ_INT(ds_db_register_file(db, "1_2_test.txt", 0, "alice", "bob", 1000), 0);
+    ASSERT_EQ_INT(ds_db_register_file(db, "1_2_test.txt", 0, "alice", "bob", 4096, 1000), 0);
+    uint64_t u_bytes = 0, t_bytes = 0;
+    ASSERT_EQ_INT(ds_db_get_upload_usage(db, "alice", &u_bytes, &t_bytes), 0);
+    ASSERT_EQ_INT((long)u_bytes, 4096);
+    ASSERT_EQ_INT((long)t_bytes, 4096);
     int f_is_room = -1;
     char f_owner[MAX_NAME], f_target[MAX_NAME];
     ASSERT_EQ_INT(ds_db_get_file_acl(db, "1_2_test.txt", &f_is_room,
@@ -460,6 +473,20 @@ static void test_database_oop(void) {
     ASSERT_TRUE(ds_db_get_file_acl(db, "1_2_test.txt", &f_is_room,
                                    f_owner, sizeof(f_owner),
                                    f_target, sizeof(f_target)) < 0);
+
+    /* File purge returned when both DM peers clear conversation */
+    ASSERT_TRUE(ds_db_save_dm(db, "alice", "bob", "before wipe", 1100) > 0);
+    ASSERT_EQ_INT(ds_db_register_file(db, "1_3_wipe.bin", 0, "alice", "bob", 2048, 1100), 0);
+    char (*purged_dm)[96] = NULL;
+    int purged_dm_cnt = 0;
+    ASSERT_EQ_INT(ds_db_delete_dm_for_user(db, "alice", "bob", &purged_dm, &purged_dm_cnt), 0);
+    ASSERT_EQ_INT(purged_dm_cnt, 0);
+    free(purged_dm);
+    purged_dm = NULL;
+    ASSERT_EQ_INT(ds_db_delete_dm_for_user(db, "bob", "alice", &purged_dm, &purged_dm_cnt), 0);
+    ASSERT_EQ_INT(purged_dm_cnt, 1);
+    ASSERT_STREQ(purged_dm[0], "1_3_wipe.bin");
+    free(purged_dm);
 
     /* Dynamic DB loaders beyond old 16/32/64 static limits */
     for (int i = 0; i < 80; i++) {
@@ -496,6 +523,31 @@ static void test_database_oop(void) {
     ASSERT_EQ_INT(dyn_rm_cnt, 45);
     ASSERT_STREQ(dyn_rms[44].text, "room msg 44");
     free(dyn_rms);
+
+    /* Same-second room clear must keep messages inserted after clear (ID-based) */
+    ASSERT_EQ_INT(ds_db_delete_room_for_user(db, "alice", "general", 1, NULL, NULL), 0);
+    ASSERT_EQ_INT(ds_db_room_add_member(db, "general", "alice"), 0);
+    ASSERT_TRUE(ds_db_save_room_msg(db, "general", "bob", "post-clear msg", 1) > 0);
+    dyn_rms = NULL;
+    dyn_rm_cnt = 0;
+    ASSERT_EQ_INT(ds_db_load_room_history_dyn(db, "general", "alice", 0, &dyn_rms, &dyn_rm_cnt), 0);
+    ASSERT_EQ_INT(dyn_rm_cnt, 1);
+    ASSERT_STREQ(dyn_rms[0].text, "post-clear msg");
+    free(dyn_rms);
+
+    /* Async-split registration/verify helpers match sync behavior */
+    char async_err[128] = "";
+    ASSERT_EQ_INT(ds_db_validate_register(db, "charlie", "pass1234", async_err, sizeof(async_err)), 0);
+    char async_hash[DB_AUTH_HASH_MAX];
+    ASSERT_EQ_INT(crypto_pwhash_str(async_hash, "pass1234", 8,
+                                    crypto_pwhash_OPSLIMIT_INTERACTIVE,
+                                    crypto_pwhash_MEMLIMIT_INTERACTIVE), 0);
+    ASSERT_EQ_INT(ds_db_insert_user_with_hash(db, "charlie", async_hash, async_err, sizeof(async_err)), 0);
+    struct db_auth_lookup alookup;
+    ASSERT_EQ_INT(ds_db_prepare_verify_user(db, "charlie", &alookup, async_err, sizeof(async_err)), 0);
+    int need_upg = 0;
+    ASSERT_EQ_INT(ds_db_verify_password_work(&alookup, "pass1234", NULL, 0, &need_upg), 0);
+    ASSERT_TRUE(ds_db_verify_password_work(&alookup, "wrongpass", NULL, 0, &need_upg) != 0);
 
     ds_db_close(db);
 

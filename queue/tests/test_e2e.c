@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -18,6 +19,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -693,6 +695,134 @@ int main(void) {
         free(big_plain);
         free(bgpay);
         free(big_dec);
+    }
+    g_checks++;
+
+    /* 17c. Non-member cannot query CMD_ROOM_INFO */
+    {
+        struct qmsg ireq, irep;
+        memset(&ireq, 0, sizeof(ireq));
+        ireq.cmd = CMD_ROOM_INFO;
+        ireq.sender_id = id_e;
+        ireq.session_token = tok_e;
+        snprintf(ireq.name, sizeof(ireq.name), "ownerroom");
+        uint8_t *ipay = NULL;
+        if (ds_conn_request(c_eve, &ireq, NULL, &irep, &ipay, 3000) < 0 || irep.target_id >= 0) {
+            free(ipay);
+            fprintf(stderr, "FAIL: non-member allowed CMD_ROOM_INFO (%ld)\n", irep.target_id);
+            goto cleanup;
+        }
+        free(ipay);
+    }
+    g_checks++;
+
+    /* 17d. Filename with '..' uploads/downloads cleanly and file is unlinked when both DM peers delete */
+    {
+        const uint8_t dpay[] = "dotdot-payload";
+        struct qmsg dfreq, dfrep;
+        memset(&dfreq, 0, sizeof(dfreq));
+        dfreq.cmd = CMD_FILE_SEND;
+        dfreq.sender_id = id_a;
+        dfreq.session_token = tok_a;
+        dfreq.target_id = 1;
+        dfreq.payload_len = (uint32_t)(sizeof(dpay) - 1);
+        snprintf(dfreq.name, sizeof(dfreq.name), "evee2e");
+        snprintf(dfreq.text, sizeof(dfreq.text), "evil..name.bin");
+        uint8_t *dfp = NULL;
+        if (ds_conn_request(c_alice, &dfreq, dpay, &dfrep, &dfp, 3000) < 0 || dfrep.target_id <= 0 ||
+            strstr(dfrep.text, "..") != NULL) {
+            free(dfp);
+            fprintf(stderr, "FAIL: dotdot upload rejected or unsafe name (%s)\n", dfrep.text);
+            goto cleanup;
+        }
+        char saved_dot[96];
+        snprintf(saved_dot, sizeof(saved_dot), "%.*s", (int)sizeof(saved_dot) - 1, dfrep.text);
+        free(dfp);
+
+        struct qmsg dgreq, dgrep;
+        memset(&dgreq, 0, sizeof(dgreq));
+        dgreq.cmd = CMD_FILE_GET;
+        dgreq.sender_id = id_e;
+        dgreq.session_token = tok_e;
+        snprintf(dgreq.text, sizeof(dgreq.text), "%s", saved_dot);
+        uint8_t *dgp = NULL;
+        if (ds_conn_request(c_eve, &dgreq, NULL, &dgrep, &dgp, 3000) < 0 || dgrep.target_id <= 0 ||
+            dgp == NULL || dgrep.payload_len != sizeof(dpay) - 1 ||
+            memcmp(dgp, dpay, sizeof(dpay) - 1) != 0) {
+            free(dgp);
+            fprintf(stderr, "FAIL: dotdot download failed\n");
+            goto cleanup;
+        }
+        free(dgp);
+
+        char upath[512];
+        snprintf(upath, sizeof(upath), "%s/uploads/%s", srv_dir, saved_dot);
+        if (!file_exists(upath)) {
+            fprintf(stderr, "FAIL: uploaded file missing on disk before delete\n");
+            goto cleanup;
+        }
+
+        struct qmsg delc_req, delc_rep;
+        memset(&delc_req, 0, sizeof(delc_req));
+        delc_req.cmd = CMD_DELETE_CHAT;
+        delc_req.sender_id = id_a;
+        delc_req.session_token = tok_a;
+        snprintf(delc_req.name, sizeof(delc_req.name), "evee2e");
+        uint8_t *delcp = NULL;
+        if (ds_conn_request(c_alice, &delc_req, NULL, &delc_rep, &delcp, 3000) < 0 || delc_rep.target_id <= 0) {
+            free(delcp);
+            fprintf(stderr, "FAIL: alice delete chat with eve\n");
+            goto cleanup;
+        }
+        free(delcp);
+
+        delc_req.sender_id = id_e;
+        delc_req.session_token = tok_e;
+        snprintf(delc_req.name, sizeof(delc_req.name), "alicee2e");
+        delcp = NULL;
+        if (ds_conn_request(c_eve, &delc_req, NULL, &delc_rep, &delcp, 3000) < 0 || delc_rep.target_id <= 0) {
+            free(delcp);
+            fprintf(stderr, "FAIL: eve delete chat with alice\n");
+            goto cleanup;
+        }
+        free(delcp);
+
+        if (file_exists(upath)) {
+            fprintf(stderr, "FAIL: uploaded file was not unlinked after mutual DM delete!\n");
+            goto cleanup;
+        }
+    }
+    g_checks++;
+
+    /* 17e. Pre-auth connection sending oversized frame prefix (>8192 B) is dropped immediately */
+    {
+        int raw_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (raw_fd < 0) {
+            fprintf(stderr, "FAIL: socket preauth test\n");
+            goto cleanup;
+        }
+        struct sockaddr_un uaddr;
+        memset(&uaddr, 0, sizeof(uaddr));
+        uaddr.sun_family = AF_UNIX;
+        snprintf(uaddr.sun_path, sizeof(uaddr.sun_path), "%.*s",
+                 (int)sizeof(uaddr.sun_path) - 1, sock_path);
+        if (connect(raw_fd, (struct sockaddr *)&uaddr, sizeof(uaddr)) != 0) {
+            close(raw_fd);
+            fprintf(stderr, "FAIL: connect preauth test\n");
+            goto cleanup;
+        }
+        uint8_t big_hdr[9] = { 'D', 'S', 'W', '1', 0x00, 0x01, 0x00, 0x00, 0x41 }; /* len = 65536 > 8192 */
+        ssize_t nw = write(raw_fd, big_hdr, sizeof(big_hdr));
+        (void)nw;
+        struct pollfd pfd = { raw_fd, POLLIN | POLLHUP, 0 };
+        int prc = poll(&pfd, 1, 1000);
+        uint8_t rbuf[16];
+        ssize_t nr = (prc > 0) ? read(raw_fd, rbuf, sizeof(rbuf)) : -1;
+        close(raw_fd);
+        if (prc <= 0 || nr > 0) {
+            fprintf(stderr, "FAIL: server did not drop oversized pre-auth frame (prc=%d, nr=%zd)\n", prc, nr);
+            goto cleanup;
+        }
     }
     g_checks++;
 
